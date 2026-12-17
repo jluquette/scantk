@@ -217,3 +217,32 @@ Checks: `tests/crev/run.sh` (ZIP structure, reads via htsjdk and htslib,
 samtools depth, binned-count read selection, count-cigars, with and without
 ZIP64) passes; `make e2e` now also runs `scantk hc` on CREVs (one ZIP64):
 68 and 73 records identical to GATK.
+
+## W0 and W CREV schemes (2026-12-17)
+
+Joe's requirement: depth, binned counts and CIGAR counts must come from the
+CREV exactly, even with W0/W qualities, or those steps keep reading BAMs.
+
+- **Definitions** are the ones the accuracy tests used (`pena/trim2.py`):
+  same reads and fields as K; a base below Q10 becomes Q2, below Q18 Q11,
+  else the strong value (`--strong-q`, default 37, NovaSeq's top bin).
+  Bases that differ from the reference keep their exact quality (the test
+  script kept them exactly with `--exact-mm`; that is what scantk does), and
+  W also keeps inserted bases exact. Q11/Q2 keep HaplotypeCaller's
+  `--min-base-quality-score 10` and its Q18 floor behaving as before.
+- **Mismatches** are found against the reference given with `-T`, one
+  contig loaded at a time (input is coordinate-sorted), not from MD tags,
+  which BAMs may lack and K drops.
+- **Why the three readers stay exact:** none of them reads base qualities.
+  The pipeline's `samtools depth` has no `-q` (minimum base quality 0); the
+  binned-count selection filters on flags and MAPQ; count_cigars.py on MAPQ
+  and flags. W0/W change nothing else.
+- **Pipeline:** `--crev-scheme K|W0|W` (default K). `--hc-input crev`
+  requires K, since HaplotypeCaller's output depends on qualities.
+- **Tests:** `tests/crev/run.sh` builds W0 and W CREVs of the three slice
+  BAMs. Their reads, through htsjdk, must equal the K reads with qualities
+  rewritten by `tests/crev/expect_quals.py` (pure Python from the SAM text
+  and the reference, written apart from the C code); depth, binned counts
+  and CIGAR counts from W0/W must equal the BAMs'. On the slice every read's
+  qualities changed and W differs from W0 in 130-160 reads per cell, so the
+  check is not trivially passing.

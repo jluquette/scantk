@@ -15,7 +15,7 @@ parklab/SCAN2 with its history).
 | Command | What it does | Status |
 |---|---|---|
 | `scantk hc` | Variant discovery for SCAN2. Replaces GATK HaplotypeCaller in the pipeline's cross-sample panel and call_mutations steps; output must be identical to GATK HaplotypeCaller run with SCAN2's arguments. | GATK's HaplotypeCaller engine driven by scantk's own walker; several MAPQ thresholds from one pass over the reads; output identical |
-| `scantk crev make` | Writes a cell's CREV file from its BAM (see below). | scheme K (lossless for SCAN2) only |
+| `scantk crev make` | Writes a cell's CREV file from its BAM (see below). | schemes K (lossless for SCAN2), W0 and W (weak/strong qualities) |
 | `scantk count-cigars` | SCAN2's `count_cigars.py` in C, reading BAM, CRAM or CREV. | output identical to the script's |
 | `scantk gatk` | Any GATK tool, able to read CREV files. | |
 
@@ -91,11 +91,20 @@ programs read each member in place:
 `scantk crev make` writes scheme **K**, lossless for SCAN2: it keeps every
 read that HaplotypeCaller, the depth profile, the binned counts or the CIGAR
 counts can use, every field unchanged, and drops unmapped, secondary, QC-fail,
-duplicate and MAPQ-0 reads and every tag except `RG`. Lossy quality schemes
-for production (W0, W) come later.
+duplicate and MAPQ-0 reads and every tag except `RG`.
+
+`--scheme W0` and `--scheme W` keep the same reads and fields but store base
+qualities in two levels, which makes the file several times smaller: a base
+below Q18 becomes Q11 (Q2 if below Q10), any other becomes Q37
+(`--strong-q`). Bases that differ from the reference keep their exact
+quality, and in W so do inserted bases. HaplotypeCaller's output on W0/W
+CREVs is close to, not identical to, its output on the BAM, so discovery
+reads BAMs (or K CREVs). The depth profile, binned counts and CIGAR counts do
+not look at base qualities and are identical from every scheme.
 
 ```bash
 bin/scantk crev make -@ 4 -T ref.fa -o cell.crev cell.bam
+bin/scantk crev make -@ 4 --scheme W0 -T ref.fa -o cell.w0.crev cell.bam
 
 # Java (scantk hc, scantk gatk): a crev: URI naming the reads member
 bin/scantk hc -R ref.fa -I crev:/data/cell.crev!/reads.cram ...

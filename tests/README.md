@@ -2,7 +2,7 @@
 
 | Command | What it checks | Time |
 |---|---|---|
-| `make test` | unit tests (`java/hc/test`): the one-pass sample split against GATK's `splitBySample`, random-state save/restore, the read splitter; then `tests/crev/run.sh`: CREV files made from the bundled slice (with and without ZIP64 records) hold exactly the reads SCAN2 can use, read through htsjdk and through htslib's plugin, and samtools depth, binned-count read selection and `scantk count-cigars` give the same results from CREVs as from BAMs | about a minute |
+| `make test` | unit tests (`java/hc/test`): the one-pass sample split against GATK's `splitBySample`, random-state save/restore, the read splitter; then `tests/crev/run.sh`: CREV files made from the bundled slice (with and without ZIP64 records) hold exactly the reads SCAN2 can use, read through htsjdk and through htslib's plugin; W0 and W CREVs hold the same reads with qualities rewritten as `tests/crev/expect_quals.py` computes them; and samtools depth, binned-count read selection and `scantk count-cigars` give the same results from K, W0 and W CREVs as from BAMs | about a minute |
 | `make e2e` | `tests/e2e/run.sh`: on a bundled NA12878 slice, `scantk hc` on the BAMs and on CREV files, each against two `gatk HaplotypeCaller` runs (MAPQ 60 and 1), record for record | about a minute |
 | `tests/pipeline/compare_runs.sh A B` | two runs of `scwga-pipeline`, output by output (R objects slot by slot, tables, VCF records) | minutes |
 | `tests/exact/run.sh` | the exactness harness below, on large local data | up to an hour per set |
