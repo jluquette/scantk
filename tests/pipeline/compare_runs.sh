@@ -4,7 +4,11 @@
 #   tests/pipeline/compare_runs.sh RUN_A RUN_B
 #
 # Every result file in RUN_A is compared with the same path in RUN_B:
-#   .rda          object by object, slot by slot (compare_rda.R)
+#   .rda          object by object, slot by slot (compare_rda.R); the run's
+#                 identity and the settings that choose the code path
+#                 (@config: analysis_uuid, create_time, gatk, crev, hc_input)
+#                 are reported but do not count as differences
+#   .vcf.gz       records (decompressed, lines not starting with ##)
 #   .gz           decompressed contents
 #   .bcf          records (bcftools view -H)
 #   .vcf          records (lines not starting with ##)
@@ -38,7 +42,9 @@ while read -r f; do
     [ -f "$B/$f" ] || continue
     n=$((n + 1))
     case $f in
-        *.rda) res=$(Rscript "$HERE/compare_rda.R" "$A/$f" "$B/$f" 2>&1) ;;
+        *.rda) res=$(Rscript "$HERE/compare_rda.R" "$A/$f" "$B/$f" \
+                     '$analysis_uuid' '$create_time' '$gatk' '$crev' '$hc_input' 2>&1) ;;
+        *.vcf.gz) res=$(cmp <(bgzip -dc "$A/$f" | grep -v '^##') <(bgzip -dc "$B/$f" | grep -v '^##') 2>&1 && echo identical) ;;
         *.gz)  res=$(cmp <(bgzip -dc "$A/$f") <(bgzip -dc "$B/$f") 2>&1 && echo identical) ;;
         *.bcf) res=$(cmp <(bcftools view -H "$A/$f") <(bcftools view -H "$B/$f") 2>&1 && echo identical) ;;
         *.vcf) res=$(cmp <(grep -v '^##' "$A/$f") <(grep -v '^##' "$B/$f") 2>&1 && echo identical) ;;
