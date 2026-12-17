@@ -32,6 +32,13 @@ make
 This compiles the Java tools with `javac` against the GATK jar and writes
 `build/scantk-hc.jar`. No other downloads are needed.
 
+```bash
+make test   # unit tests, seconds
+make e2e    # one scantk hc pass vs two GATK runs on a bundled NA12878 slice, about a minute
+```
+
+CI runs both on Linux x86-64 and macOS Apple silicon; see `tests/README.md`.
+
 ## Usage
 
 ```bash

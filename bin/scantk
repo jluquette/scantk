@@ -75,7 +75,7 @@ run_java() {  # run_java <main class> <tool> args...
         -Dsamjdk.use_async_io_write_tribble=false \
         -Dsamjdk.compression_level=2 \
         $opens $user_opts \
-        -cp "$HC_JAR:$gj" "$main" "$@"
+        -cp "$HC_JAR${SCANTK_EXTRA_CP:+:$SCANTK_EXTRA_CP}:$gj" "$main" "$@"
 }
 
 cmd=${1:-help}; [ $# -gt 0 ] && shift
@@ -87,6 +87,8 @@ case $cmd in
         echo "requires GATK $GATK_REQUIRED; using $(find_gatk_jar 2>/dev/null || echo 'none found')" ;;
     --print-gatk-jar)
         find_gatk_jar ;;
+    _test)  # unit tests (make test); not a user command
+        SCANTK_EXTRA_CP=$ROOT/build/test-classes run_java io.github.jluquette.scantk.hc.TestMain test "$@" ;;
     help|-h|--help)
         sed -n '2,13p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' ;;
     *)
