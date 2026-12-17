@@ -25,6 +25,7 @@ struct crev_zip {
     entry *e;
     size_t n, cap;
     uint16_t dos_time, dos_date;
+    int force64;   /* ZIP64 records even when not needed (tests) */
 };
 
 static unsigned char *put16(unsigned char *p, uint16_t v) { p[0] = v & 0xff; p[1] = v >> 8; return p + 2; }
@@ -60,6 +61,9 @@ crev_zip *crev_zip_create(const char *path)
     localtime_r(&now, &tm);
     z->dos_time = (uint16_t)(tm.tm_hour << 11 | tm.tm_min << 5 | tm.tm_sec / 2);
     z->dos_date = (uint16_t)((tm.tm_year - 80) << 9 | (tm.tm_mon + 1) << 5 | tm.tm_mday);
+    /* Test hook: real CREVs pass 4 GB, so ZIP64 must be exercised on small files. */
+    const char *f = getenv("SCANTK_CREV_FORCE_ZIP64");
+    z->force64 = f && *f && strcmp(f, "0") != 0;
     return z;
 }
 
@@ -79,7 +83,7 @@ static int start_entry(crev_zip *z, const char *name, uint64_t size)
     e->crc = 0;
     z->n++;
     size_t nlen = strlen(name);
-    int z64 = size >= Z32;
+    int z64 = z->force64 || size >= Z32;
     unsigned char h[30 + 20], *p = h;
     p = put32(p, 0x04034b50u);
     p = put16(p, z64 ? 45 : 20);           /* version needed */
@@ -164,7 +168,7 @@ int crev_zip_close(crev_zip *z)
     for (size_t i = 0; i < z->n && ret == 0; i++) {
         entry *e = &z->e[i];
         size_t nlen = strlen(e->name);
-        int zsize = e->size >= Z32, zoff = e->offset >= Z32;
+        int zsize = z->force64 || e->size >= Z32, zoff = z->force64 || e->offset >= Z32;
         uint16_t xlen = (zsize || zoff) ? (uint16_t)(4 + 16 * zsize + 8 * zoff) : 0;
         unsigned char h[46 + 28], *p = h;
         p = put32(p, 0x02014b50u);
@@ -194,7 +198,7 @@ int crev_zip_close(crev_zip *z)
         }
     }
     uint64_t cd_size = z->pos - cd_start;
-    int z64 = cd_start >= Z32 || cd_size >= Z32 || z->n >= 0xffff;
+    int z64 = z->force64 || cd_start >= Z32 || cd_size >= Z32 || z->n >= 0xffff;
     if (ret == 0 && z64) {
         uint64_t z64_pos = z->pos;
         unsigned char h[56 + 20], *p = h;

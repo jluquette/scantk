@@ -113,9 +113,13 @@ static const struct hFILE_scheme_handler crev_handler = {
     crev_open, hfile_always_local, "scantk crev", 2000 + 50, crev_vopen
 };
 
-/* For scantk's own programs. */
+/* For scantk's own programs. htslib builds its table of URL schemes (and
+ * loads plugins from HTS_PATH) on first use, and refuses registrations made
+ * before then, so make it build the table first. If the plugin has already
+ * registered "crev", this registration of the same priority is ignored. */
 void crev_register(void)
 {
+    (void)hfile_has_plugin("crev");
     hfile_add_scheme_handler("crev", &crev_handler);
 }
 

@@ -76,11 +76,13 @@ $(NATIVE_LIB): java/hc/native/pairhmm.c
 	$(CC) $(NATIVE_CFLAGS) -I"$(JAVA_HOME)/include" -I"$(JAVA_HOME)/include/$(JNI_OS)" $(SHARED) -o $@ $<
 
 .PHONY: all test e2e clean
-test: build/test-classes/.built $(NATIVE_LIB)
+# Unit tests, then the CREV checks (tests/crev/run.sh; needs samtools).
+test: build/test-classes/.built $(NATIVE_LIB) build/scantk-tools $(PLUGIN)
 	bin/scantk _test
+	tests/crev/run.sh
 
 # End-to-end check on the bundled NA12878 slice (about a minute).
-e2e: build/scantk-hc.jar $(NATIVE_LIB)
+e2e: build/scantk-hc.jar $(NATIVE_LIB) build/scantk-tools
 	tests/e2e/run.sh
 
 clean:

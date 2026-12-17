@@ -6,6 +6,7 @@
 #   scantk crev url FILE.crev       print the crev: URL htslib programs read
 #   scantk crev htspath             print an HTS_PATH that loads the crev: plugin
 #   scantk count-cigars ...         SCAN2's count_cigars.py, reading CREVs too
+#   scantk gatk TOOL ARGS...        any GATK tool, reading crev: inputs too
 #   scantk version
 #   scantk help
 #
@@ -109,6 +110,10 @@ case $cmd in
     count-cigars)
         [ -x "$ROOT/build/scantk-tools" ] || die "$ROOT/build/scantk-tools not built: run 'make' in $ROOT"
         exec "$ROOT/build/scantk-tools" count-cigars "$@" ;;
+    gatk)  # any GATK tool, with scantk's jar on the class path so it reads crev: inputs
+        [ $# -ge 1 ] || die "usage: scantk gatk TOOL [--java-options \"...\"] ARGS..."
+        tool=$1; shift
+        run_java org.broadinstitute.hellbender.Main "$tool" "$@" ;;
     version|--version)
         echo "scantk (development)"
         echo "requires GATK $GATK_REQUIRED; using $(find_gatk_jar 2>/dev/null || echo 'none found')" ;;
@@ -117,7 +122,7 @@ case $cmd in
     _test)  # unit tests (make test); not a user command
         SCANTK_EXTRA_CP=$ROOT/build/test-classes run_java io.github.jluquette.scantk.hc.TestMain test "$@" ;;
     help|-h|--help)
-        sed -n '2,17p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' ;;
+        sed -n '2,18p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' ;;
     *)
         die "unknown command '$cmd' (try: scantk help)" ;;
 esac
