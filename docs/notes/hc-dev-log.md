@@ -45,3 +45,16 @@ everything under `isActive` as activity detection:
 So skipping output QUAL/PL/annotations in favour of DP/AD cutoffs would save
 1–3%: not worth giving up exactness for. AD itself
 needs assembly and PairHMM, which are most of the time.
+
+**S4: one-pass per-sample pileup split (exact).** Activity detection called
+GATK's `ReadPileup.splitBySample`, which filters the whole pileup once per
+sample (~11% of CPU, even with 2 samples). `SampleSplitEvaluator` rewraps
+each locus's pileup as a `SampleSplitPileup`, whose `splitBySample` looks up
+each read's sample once and builds the same map: samples collected into a
+HashSet in pileup order, a HashMap filled in that set's order, each sample's
+elements in pileup order, and the same `ReadMissingReadGroup` error. No GATK
+internals patched; only a public method overridden. Full harness 120/120
+identical (run with all four sets at once on a loaded machine: 75 min; one set
+at a time fits within the hour). Speedup is measured in S5 on an idle machine.
+Undo: pass `b.engine` instead of `new SampleSplitEvaluator(b.engine)` in
+`ScantkHC.traverse`.

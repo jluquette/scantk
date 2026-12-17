@@ -69,6 +69,10 @@ import org.broadinstitute.hellbender.utils.read.GATKRead;
  *  - The engine furthest behind always advances next, which keeps the reads
  *    buffered between engines to about one assembly region's worth.
  *
+ * Activity detection splits each locus's pileup by sample in one pass
+ * (SampleSplitEvaluator) instead of GATK's one pass per sample; the engine's
+ * computation and its results are unchanged.
+ *
  * DRAGEN and flow-based modes are refused: SCAN2 uses neither, and the
  * exactness tests do not cover them.
  */
@@ -284,7 +288,7 @@ public final class ScantkHC extends AssemblyRegionWalker {
                 b.random.restore();
                 b.regions = new AssemblyRegionIterator(
                         new BranchShard(shard.getIntervals(), shard.getPaddedIntervals(), reads),
-                        header, reference, features, b.engine, assemblyRegionArgs,
+                        header, reference, features, new SampleSplitEvaluator(b.engine), assemblyRegionArgs,
                         shouldTrackPileupsForAssemblyRegions());
                 b.random = RandomState.capture();
                 b.position = -1;
