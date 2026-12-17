@@ -265,3 +265,36 @@ CREV exactly, even with W0/W qualities, or those steps keep reading BAMs.
   and store the recalibration table, re-applied on reading). That is the
   next branch (`crev make --bqsr-table`, approved 2026-12-17). Depth,
   binned counts and CIGAR counts are exact either way.
+
+## crev make --bqsr-table (2026-12-17)
+
+The tested design for recalibrated data (earlier MDA test: K + BQSR exact,
+W0 + BQSR 0.02% of ref AD differ) bins the *original* qualities and stores
+the recalibration table. W0 as first built binned QUAL, which in a
+recalibrated BAM is the recalibrated quality. Joe approved this follow-up.
+
+- **What it does:** with `--bqsr-table`, every scheme starts from each read's
+  `OQ`; the table is stored unchanged as `bqsr.recal.table`; the manifest
+  records `quality_source` and the ApplyBQSR command line and GATK version
+  from the header's `@PG` (`--apply-bqsr-command` if absent). GATK writes the
+  full command with defaults; `--quantize-quals` and `--round-down-quantized`
+  cannot be passed together, so a reader re-applies with the settings that
+  were set, not the line verbatim.
+- **Refusals:** a read group missing from the table; a read without `OQ` (the
+  originals of such data are gone: the Gonzalez-Pena downloads are like
+  this). Without `--bqsr-table`, a BAM with `OQ` gets a warning.
+- **Exact:** Lodato 1465_neuron8 chr22:20.0-20.5 Mb, K CREV with the table,
+  ApplyBQSR (GATK 4.7.0.0) with the stored table and
+  `--preserve-qscores-less-than 6 --quantize-quals 0`: 0 of 1,065,954 bases
+  differ from the BAM's QUAL (the table was made by 4.6.2.0). The CREV test
+  does the same on a recalibrated copy of the PTA slice. W0 re-applied
+  differs on 78% of bases on Lodato, expected: HiSeq originals use many
+  values and W0 merges them; its accuracy for HaplotypeCaller is what the
+  earlier test measured.
+- **Sizes, whole chr22 (MB), recalibrated QUAL -> original OQ + table:**
+  1465_neuron8 K 366 -> 295, W0 47.6 -> 53.0; 1465_heart K 488 -> 403,
+  W0 58.1 -> 65.0. K shrinks about 20%. W0 grows by about the table (5 MB,
+  stored uncompressed like every member), which is negligible per genome.
+- **Not done:** the pipeline does not pass tables yet (it has no per-sample
+  table input), and `scantk hc` does not apply a stored table on reading.
+  Both belong to the stage where discovery reads W0 CREVs.
