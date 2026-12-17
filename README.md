@@ -13,7 +13,7 @@ also move here.
 
 | Command | What it does | Status |
 |---|---|---|
-| `scantk hc` | Variant discovery for SCAN2. Replaces GATK HaplotypeCaller in the pipeline's cross-sample panel and call_mutations steps; output must be identical to GATK HaplotypeCaller run with SCAN2's arguments. | GATK's HaplotypeCaller engine driven by scantk's own walker; output identical |
+| `scantk hc` | Variant discovery for SCAN2. Replaces GATK HaplotypeCaller in the pipeline's cross-sample panel and call_mutations steps; output must be identical to GATK HaplotypeCaller run with SCAN2's arguments. | GATK's HaplotypeCaller engine driven by scantk's own walker; several MAPQ thresholds from one pass over the reads; output identical |
 
 ## Requirements
 
@@ -36,6 +36,11 @@ This compiles the Java tools with `javac` against the GATK jar and writes
 
 ```bash
 bin/scantk hc [--java-options "-Xmx8g"] -R ref.fa -I cell.bam -I bulk.bam -L 22 -O out.vcf.gz [HaplotypeCaller arguments]
+
+# SCAN2's two calls (MAPQ 1 and 60) from one pass over the reads; each output
+# is identical to a separate run at that threshold
+bin/scantk hc -R ref.fa -I cell.bam -I bulk.bam -L 22 \
+    --minimum-mapping-quality 1 -O mmq1.vcf.gz --mmq-output 60:mmq60.vcf.gz
 bin/scantk version
 ```
 
