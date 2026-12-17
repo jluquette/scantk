@@ -4,13 +4,27 @@
  * samtools depth, the binned read counts or the CIGAR counts can use, with
  * bases, qualities, CIGAR, flags, mate fields and names unchanged; drops
  * unmapped, secondary, QC-fail, duplicate and MAPQ-0 reads, and every tag
- * except RG. Members:
+ * except RG.
+ *
+ * Schemes W0 and W keep the same reads and fields, and store base qualities
+ * in two levels, to make the file several times smaller:
+ *
+ *   weak     the base's quality is below 18: Q2 if below 10, else Q11 (so
+ *            HaplotypeCaller's --min-base-quality-score 10 and its Q18 floor
+ *            treat it as before);
+ *   strong   Q18 or above: stored as --strong-q (default 37, NovaSeq's top bin).
+ *
+ * Bases that differ from the reference keep their exact quality in both, and
+ * so do inserted bases in W. HaplotypeCaller on W0/W CREVs is no longer
+ * identical to its run on the BAM; depth, binned counts and CIGAR counts are,
+ * since none of them looks at base qualities. Members:
  *
  *   manifest.json     what the file holds and how it was made
  *   reads.cram        the kept reads, CRAM 3.1 against the given reference
  *   reads.cram.crai   its index
  */
 #define _POSIX_C_SOURCE 200809L
+#include <ctype.h>
 #include <errno.h>
 #include <getopt.h>
 #include <limits.h>
@@ -21,6 +35,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <htslib/faidx.h>
 #include <htslib/hts.h>
 #include <htslib/kstring.h>
 #include <htslib/thread_pool.h>
@@ -32,12 +47,17 @@
 static void usage(FILE *f)
 {
     fprintf(f,
-        "Usage: scantk crev make [-@ THREADS] -T REF.fa -o OUT.crev IN.bam\n"
+        "Usage: scantk crev make [-@ THREADS] [--scheme K|W0|W] -T REF.fa -o OUT.crev IN.bam\n"
         "\n"
-        "Writes the CREV file for one cell (scheme K: lossless for SCAN2).\n"
+        "Writes the CREV file for one cell.\n"
         "  -T, --reference FILE   reference FASTA (with .fai); also used to read IN if it is a CRAM\n"
         "  -o, --output FILE      the CREV file to write; written whole, then renamed into place\n"
-        "  -@, --threads INT      extra threads for CRAM compression [0]\n");
+        "  -@, --threads INT      extra threads for CRAM compression [0]\n"
+        "  -s, --scheme NAME      K: qualities unchanged (lossless for SCAN2) [K]\n"
+        "                         W0: weak/strong qualities; bases that differ from the\n"
+        "                             reference keep their exact quality\n"
+        "                         W: W0, and inserted bases keep their exact quality too\n"
+        "      --strong-q INT     the quality stored for strong bases (Q18 or above) in W0/W [37]\n");
 }
 
 static void json_str(kstring_t *s, const char *v)
@@ -57,7 +77,83 @@ static char *abspath(const char *p)
     return r ? r : strdup(p);
 }
 
-enum { N_INPUT, N_KEPT, N_UNMAPPED, N_SECONDARY, N_QCFAIL, N_DUP, N_MAPQ0, N_COUNTS };
+enum { N_INPUT, N_KEPT, N_UNMAPPED, N_SECONDARY, N_QCFAIL, N_DUP, N_MAPQ0,
+       N_BASES, N_EXACT, N_COUNTS };
+
+enum scheme { SCHEME_K, SCHEME_W0, SCHEME_W };
+static const char *scheme_name[] = {"K", "W0", "W"};
+
+/* The reference sequence of the contig being written; reads arrive sorted,
+ * so each contig is loaded once. */
+typedef struct {
+    faidx_t *fai;
+    int tid;
+    char *seq;
+    hts_pos_t len;
+} refcache;
+
+static int ref_load(refcache *rc, const sam_hdr_t *hdr, int tid)
+{
+    if (rc->tid == tid) return 0;
+    free(rc->seq);
+    rc->seq = NULL;
+    rc->tid = -1;
+    const char *name = sam_hdr_tid2name(hdr, tid);
+    hts_pos_t len = 0;
+    rc->seq = faidx_fetch_seq64(rc->fai, name, 0, HTS_POS_MAX, &len);
+    if (!rc->seq) return -1;
+    for (hts_pos_t i = 0; i < len; i++) rc->seq[i] = (char)toupper((unsigned char)rc->seq[i]);
+    rc->len = len;
+    rc->tid = tid;
+    return 0;
+}
+
+static inline uint8_t level(uint8_t q, uint8_t strong)
+{
+    return q < 10 ? 2 : q < 18 ? 11 : strong;
+}
+
+/* W0/W: rewrite one read's qualities in place. Returns the number of bases
+ * that kept their exact quality, or -1 if the reference is missing. */
+static long long rewrite_quals(bam1_t *b, const sam_hdr_t *hdr, refcache *rc,
+                               enum scheme sch, uint8_t strong)
+{
+    uint8_t *q = bam_get_qual(b);
+    int n = b->core.l_qseq;
+    if (n == 0 || q[0] == 0xff) return 0;   /* no qualities stored */
+    if (ref_load(rc, hdr, b->core.tid) < 0) return -1;
+    static uint8_t *keep = NULL;
+    static int keep_cap = 0;
+    if (n > keep_cap) {
+        keep_cap = n;
+        if (!(keep = realloc(keep, (size_t)keep_cap))) { keep_cap = 0; return -1; }
+    }
+    memset(keep, 0, (size_t)n);
+    const uint8_t *seq = bam_get_seq(b);
+    const uint32_t *cig = bam_get_cigar(b);
+    hts_pos_t rp = b->core.pos;
+    int qp = 0;
+    for (uint32_t i = 0; i < b->core.n_cigar; i++) {
+        int op = bam_cigar_op(cig[i]), len = bam_cigar_oplen(cig[i]);
+        int t = bam_cigar_type(op);   /* bit 1: consumes query, bit 2: consumes reference */
+        if ((t & 3) == 3) {           /* M, =, X: compare with the reference */
+            for (int k = 0; k < len; k++) {
+                char rb = rp + k < rc->len ? rc->seq[rp + k] : 'N';
+                if (seq_nt16_str[bam_seqi(seq, qp + k)] != rb) keep[qp + k] = 1;
+            }
+        } else if (op == BAM_CINS && sch == SCHEME_W) {
+            memset(keep + qp, 1, (size_t)len);
+        }
+        if (t & 1) qp += len;
+        if (t & 2) rp += len;
+    }
+    long long exact = 0;
+    for (int k = 0; k < n; k++) {
+        if (keep[k]) exact++;
+        else q[k] = level(q[k], strong);
+    }
+    return exact;
+}
 
 int crev_make_main(int argc, char **argv)
 {
@@ -65,16 +161,29 @@ int crev_make_main(int argc, char **argv)
         {"reference", required_argument, NULL, 'T'},
         {"output", required_argument, NULL, 'o'},
         {"threads", required_argument, NULL, '@'},
+        {"scheme", required_argument, NULL, 's'},
+        {"strong-q", required_argument, NULL, 1},
         {"help", no_argument, NULL, 'h'},
         {NULL, 0, NULL, 0}
     };
     const char *ref = NULL, *out = NULL;
-    int threads = 0, c;
-    while ((c = getopt_long(argc, argv, "T:o:@:h", lopts, NULL)) >= 0) {
+    int threads = 0, c, strong = 37;
+    enum scheme sch = SCHEME_K;
+    while ((c = getopt_long(argc, argv, "T:o:@:s:h", lopts, NULL)) >= 0) {
         switch (c) {
         case 'T': ref = optarg; break;
         case 'o': out = optarg; break;
         case '@': threads = atoi(optarg); break;
+        case 's':
+            if (strcmp(optarg, "K") == 0) sch = SCHEME_K;
+            else if (strcmp(optarg, "W0") == 0) sch = SCHEME_W0;
+            else if (strcmp(optarg, "W") == 0) sch = SCHEME_W;
+            else { tool_err("crev make", "unknown scheme %s (K, W0 or W)", optarg); return 2; }
+            break;
+        case 1:
+            strong = atoi(optarg);
+            if (strong < 18 || strong > 93) { tool_err("crev make", "--strong-q must be 18 to 93"); return 2; }
+            break;
         case 'h': usage(stdout); return 0;
         default: usage(stderr); return 2;
         }
@@ -92,6 +201,10 @@ int crev_make_main(int argc, char **argv)
     bam1_t *b = bam_init1();
     long long n[N_COUNTS] = {0};
     htsThreadPool pool = {NULL, 0};
+    refcache rc = {NULL, -1, NULL, 0};
+    if (sch != SCHEME_K && !(rc.fai = fai_load(ref))) {
+        tool_err("crev make", "cannot load the index of reference %s", ref); return 1;
+    }
 
     if (!(fin = sam_open(in, "r"))) { tool_err("crev make", "cannot open %s: %s", in, strerror(errno)); goto done; }
     if (hts_set_fai_filename(fin, ref) < 0) { tool_err("crev make", "cannot use reference %s", ref); goto done; }
@@ -125,6 +238,16 @@ int crev_make_main(int argc, char **argv)
             free(rgv);
             if (!ok) { tool_err("crev make", "out of memory"); goto done; }
         }
+        if (sch != SCHEME_K) {
+            long long e = rewrite_quals(b, hdr, &rc, sch, (uint8_t)strong);
+            if (e < 0) {
+                tool_err("crev make", "cannot read contig %s from reference %s",
+                         sam_hdr_tid2name(hdr, b->core.tid), ref);
+                goto done;
+            }
+            n[N_EXACT] += e;
+            n[N_BASES] += b->core.l_qseq;
+        }
         if (sam_write1(fout, hdr, b) < 0) { tool_err("crev make", "cannot write %s", tmp_cram.s); goto done; }
         n[N_KEPT]++;
     }
@@ -144,7 +267,14 @@ int crev_make_main(int argc, char **argv)
     struct tm tm;
     gmtime_r(&now, &tm);
     strftime(when, sizeof(when), "%Y-%m-%dT%H:%M:%SZ", &tm);
-    kputs("{\n  \"format\": \"crev\",\n  \"format_version\": 1,\n  \"scheme\": \"K\",\n", &manifest);
+    kputs("{\n  \"format\": \"crev\",\n  \"format_version\": 1,\n  \"scheme\": ", &manifest);
+    json_str(&manifest, scheme_name[sch]);
+    kputs(",\n", &manifest);
+    if (sch != SCHEME_K)
+        ksprintf(&manifest,
+            "  \"qualities\": {\"below_10\": 2, \"below_18\": 11, \"strong\": %d, "
+            "\"exact\": [\"mismatches\"%s], \"bases\": %lld, \"bases_exact\": %lld},\n",
+            strong, sch == SCHEME_W ? ", \"insertions\"" : "", n[N_BASES], n[N_EXACT]);
     kputs("  \"made_by\": \"scantk crev make\",\n  \"scantk_version\": ", &manifest);
     json_str(&manifest, SCANTK_VERSION);
     kputs(",\n  \"created\": ", &manifest); json_str(&manifest, when);
@@ -172,7 +302,7 @@ int crev_make_main(int argc, char **argv)
     }
     if (crev_zip_close(z) < 0) { tool_err("crev make", "cannot finish %s: %s", tmp_out.s, strerror(errno)); goto done; }
     if (rename(tmp_out.s, out) < 0) { tool_err("crev make", "cannot rename %s to %s: %s", tmp_out.s, out, strerror(errno)); goto done; }
-    fprintf(stderr, "crev make: %s: kept %lld of %lld reads\n", out, n[N_KEPT], n[N_INPUT]);
+    fprintf(stderr, "crev make: %s: scheme %s, kept %lld of %lld reads\n", out, scheme_name[sch], n[N_KEPT], n[N_INPUT]);
     ret = 0;
 
  done:
@@ -181,6 +311,8 @@ int crev_make_main(int argc, char **argv)
     if (hdr) sam_hdr_destroy(hdr);
     bam_destroy1(b);
     if (pool.pool) hts_tpool_destroy(pool.pool);
+    if (rc.fai) fai_destroy(rc.fai);
+    free(rc.seq);
     unlink(tmp_cram.s);
     unlink(tmp_crai.s);
     if (ret != 0) unlink(tmp_out.s);

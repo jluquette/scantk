@@ -16,6 +16,10 @@
 #      output from the BAMs and from the CREVs (the SCAN2 pipeline's commands).
 #   4. scantk count-cigars gives output identical to SCAN2's count_cigars.py,
 #      from the BAMs and from the CREVs (skipped if python3 lacks pysam).
+# Checks 2-4 also run on W0 and W CREVs: their reads must equal the K reads
+# with qualities rewritten as expect_quals.py computes them (written apart
+# from the C code), and depth, binned counts and CIGAR counts, which do not
+# look at base qualities, must still equal the BAMs'.
 # Needs samtools and python3 on PATH, and `make` run first. Exits 1 on failure.
 set -euo pipefail
 
@@ -44,7 +48,10 @@ echo "crev make"
 for s in "${samples[@]}"; do
     "$SCANTK" crev make -T "$REF" -o $s.crev "$DATA/$s.bam" 2> $s.make.log
     SCANTK_CREV_FORCE_ZIP64=1 "$SCANTK" crev make -T "$REF" -o $s.z64.crev "$DATA/$s.bam" 2> $s.z64.make.log
-    echo "  $(tail -1 $s.make.log)"
+    for sc in W0 W; do
+        "$SCANTK" crev make --scheme $sc -T "$REF" -o $s.$sc.crev "$DATA/$s.bam" 2> $s.$sc.make.log
+    done
+    echo "  $(tail -1 $s.make.log); sizes K/W0/W: $(wc -c < $s.crev | tr -d ' ')/$(wc -c < $s.W0.crev | tr -d ' ')/$(wc -c < $s.W.crev | tr -d ' ') bytes"
 done
 
 echo "ZIP structure (Python zipfile)"
@@ -52,7 +59,8 @@ python3 - "${samples[@]}" <<'EOF' || status=1
 import json, struct, sys, zipfile
 ok = True
 for s in sys.argv[1:]:
-    for f, want64 in ((s + '.crev', False), (s + '.z64.crev', True)):
+    for f, want64, scheme in ((s + '.crev', False, 'K'), (s + '.z64.crev', True, 'K'),
+                              (s + '.W0.crev', False, 'W0'), (s + '.W.crev', False, 'W')):
         with zipfile.ZipFile(f) as z:
             names = z.namelist()
             if names != ['manifest.json', 'reads.cram.crai', 'reads.cram']:
@@ -71,29 +79,37 @@ for s in sys.argv[1:]:
             if z.testzip() is not None:
                 print('  %s: CRC error' % f); ok = False
             m = json.loads(z.read('manifest.json'))
-            if m['format'] != 'crev' or m['scheme'] != 'K':
+            if m['format'] != 'crev' or m['scheme'] != scheme:
                 print('  %s: bad manifest' % f); ok = False
-print('  %d files: members stored, CRCs good, ZIP64 records where forced' % (2 * len(sys.argv[1:])) if ok else '  FAILED')
+print('  %d files: members stored, CRCs good, ZIP64 records where forced, schemes recorded' % (4 * len(sys.argv[1:])) if ok else '  FAILED')
 sys.exit(0 if ok else 1)
 EOF
 
 echo "reads through htsjdk (scantk gatk PrintReads) vs samtools' filter of the BAM"
 for s in "${samples[@]}"; do
     samtools view -F 0x704 -q 1 --keep-tag RG "$DATA/$s.bam" > $s.bam.sam
-    for c in $s.crev $s.z64.crev; do
+    for sc in W0 W; do
+        python3 "$ROOT/tests/crev/expect_quals.py" $sc 37 "$REF" 22 < $s.bam.sam > $s.$sc.expected.sam
+    done
+    for c in $s.crev $s.z64.crev $s.W0.crev $s.W.crev; do
+        case $c in *.W0.crev) want=$s.W0.expected.sam ;; *.W.crev) want=$s.W.expected.sam ;; *) want=$s.bam.sam ;; esac
         "$SCANTK" gatk PrintReads --java-options "-Xmx1g -XX:ParallelGCThreads=1" -R "$REF" -L 22 \
             --disable-sequence-dictionary-validation true -I "crev:$PWD/$c!/reads.cram" -O $c.htsjdk.sam > $c.htsjdk.log 2>&1 \
             || { echo "  $c: PrintReads failed; see $OUT/$c.htsjdk.log"; status=1; continue; }
         samtools view $c.htsjdk.sam > $c.htsjdk.body
-        check "$c" $s.bam.sam $c.htsjdk.body
+        check "$c" $want $c.htsjdk.body
     done
 done
 
 # Inputs as the SCAN2 pipeline names them: BAM paths, and CREV URLs.
-bams=(); crevs=()
-for s in "${samples[@]}"; do bams+=("$DATA/$s.bam"); crevs+=("$("$SCANTK" crev url $s.crev)"); done
+schemes=(K W0 W)
+cfile() { if [ "$2" = K ]; then echo "$1.crev"; else echo "$1.$2.crev"; fi; }   # cfile SAMPLE SCHEME
+bams=()
+for s in "${samples[@]}"; do bams+=("$DATA/$s.bam"); done
 printf '%s\n' "${bams[@]}" > bams.txt
-printf '%s\n' "${crevs[@]}" > crevs.txt
+for sc in "${schemes[@]}"; do
+    for s in "${samples[@]}"; do "$SCANTK" crev url "$(cfile $s $sc)"; done > crevs.$sc.txt
+done
 
 # samtools reads CREVs through scantk's plugin only if its htslib was built
 # with plugin support (plugins=yes in samtools --version); Homebrew's is not.
@@ -123,16 +139,19 @@ done
 
 # The SCAN2 pipeline's read selections (snakefile.depth_profile).
 echo "samtools depth"
-for f in bams crevs; do
+for f in bams crevs.K crevs.W0 crevs.W; do
     samtools depth -a -f $f.txt --reference "$REF" -r $REGION --min-MQ 60 \
         --excl-flags UNMAP,SECONDARY,QCFAIL,DUP,SUPPLEMENTARY > $f.depth
 done
-check "depth, all samples" bams.depth crevs.depth
+for sc in "${schemes[@]}"; do check "depth, all samples, $sc" bams.depth crevs.$sc.depth; done
 echo "binned counts read selection"
 for i in "${!samples[@]}"; do
     samtools view -f 2 -F 3856 --min-MQ 60 "${bams[$i]}" 22 | awk '{print $3, $4}' > ${samples[$i]}.bam.starts
-    samtools view -f 2 -F 3856 --min-MQ 60 --reference "$REF" "${crevs[$i]}" 22 | awk '{print $3, $4}' > ${samples[$i]}.crev.starts
-    check "${samples[$i]}" ${samples[$i]}.bam.starts ${samples[$i]}.crev.starts
+    for sc in "${schemes[@]}"; do
+        samtools view -f 2 -F 3856 --min-MQ 60 --reference "$REF" "$("$SCANTK" crev url "$(cfile ${samples[$i]} $sc)")" 22 \
+            | awk '{print $3, $4}' > ${samples[$i]}.$sc.starts
+        check "${samples[$i]}, $sc" ${samples[$i]}.bam.starts ${samples[$i]}.$sc.starts
+    done
 done
 
 else
@@ -145,9 +164,11 @@ if python3 -c 'import pysam' 2> /dev/null; then
         s=${samples[$i]}
         python3 "$ROOT/scwga-pipeline/scripts/count_cigars.py" "${bams[$i]}" "$DATA/dbsnp.vcf.gz" $s.py.cigars --chrom 22
         "$SCANTK" count-cigars "${bams[$i]}" "$DATA/dbsnp.vcf.gz" $s.bam.cigars --chrom 22
-        "$SCANTK" count-cigars -T "$REF" "${crevs[$i]}" "$DATA/dbsnp.vcf.gz" $s.crev.cigars --chrom 22
         check "$s: script vs C on BAM" $s.py.cigars $s.bam.cigars
-        check "$s: script vs C on CREV" $s.py.cigars $s.crev.cigars
+        for sc in "${schemes[@]}"; do
+            "$SCANTK" count-cigars -T "$REF" "$("$SCANTK" crev url "$(cfile $s $sc)")" "$DATA/dbsnp.vcf.gz" $s.$sc.cigars --chrom 22
+            check "$s: script vs C on CREV $sc" $s.py.cigars $s.$sc.cigars
+        done
     done
 else
     echo "  skipped: python3 has no pysam"

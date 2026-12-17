@@ -217,3 +217,51 @@ Checks: `tests/crev/run.sh` (ZIP structure, reads via htsjdk and htslib,
 samtools depth, binned-count read selection, count-cigars, with and without
 ZIP64) passes; `make e2e` now also runs `scantk hc` on CREVs (one ZIP64):
 68 and 73 records identical to GATK.
+
+## W0 and W CREV schemes (2026-12-17)
+
+Joe's requirement: depth, binned counts and CIGAR counts must come from the
+CREV exactly, even with W0/W qualities, or those steps keep reading BAMs.
+
+- **Definitions** are the ones the accuracy tests used (`pena/trim2.py`):
+  same reads and fields as K; a base below Q10 becomes Q2, below Q18 Q11,
+  else the strong value (`--strong-q`, default 37, NovaSeq's top bin).
+  Bases that differ from the reference keep their exact quality (the test
+  script kept them exactly with `--exact-mm`; that is what scantk does), and
+  W also keeps inserted bases exact. Q11/Q2 keep HaplotypeCaller's
+  `--min-base-quality-score 10` and its Q18 floor behaving as before.
+- **Mismatches** are found against the reference given with `-T`, one
+  contig loaded at a time (input is coordinate-sorted), not from MD tags,
+  which BAMs may lack and K drops.
+- **Why the three readers stay exact:** none of them reads base qualities.
+  The pipeline's `samtools depth` has no `-q` (minimum base quality 0); the
+  binned-count selection filters on flags and MAPQ; count_cigars.py on MAPQ
+  and flags. W0/W change nothing else.
+- **Pipeline:** `--crev-scheme K|W0|W` (default K). `--hc-input crev`
+  requires K, since HaplotypeCaller's output depends on qualities.
+- **Tests:** `tests/crev/run.sh` builds W0 and W CREVs of the three slice
+  BAMs. Their reads, through htsjdk, must equal the K reads with qualities
+  rewritten by `tests/crev/expect_quals.py` (pure Python from the SAM text
+  and the reference, written apart from the C code); depth, binned counts
+  and CIGAR counts from W0/W must equal the BAMs'. On the slice every read's
+  qualities changed and W differs from W0 in 130-160 reads per cell, so the
+  check is not trivially passing.
+- **Pipeline check:** Lodato 1465 chr22:20-30 Mb, `call_mutations` with
+  `--crev --crev-scheme W0` (HC on the BAMs): 33 of 33 outputs identical to
+  the GATK run, as with K. `compare_rda.R` now compares named lists key by
+  key, and `compare_runs.sh` also skips `create_date`, `scripts` and
+  `resources` (when and from which checkout the run started).
+- **Sizes, whole chr22 (MB), BAM / K / W0 / W:** Gonzalez-Pena PTA C1
+  408/166/46.3/46.5; MDA C1 201/48.1/28.6/28.7; bulk 412/154/36.7/36.9;
+  Lodato 1465_neuron8 1396/366/47.6/47.8; 1465_heart 1844/488/58.1/58.3.
+  W0 is 12-59% of K and 3-14% of the BAM; W costs about 0.5% more; 0.2-0.6%
+  of bases keep an exact quality. All five BAMs hold recalibrated
+  full-range qualities, which K stores badly; raw NovaSeq 4-bin data would
+  give a smaller K and a less extreme ratio (not measured). `crev make`: at
+  most 66 s on one thread, peak RSS 0.65-1.4 GB; W0/W hold one reference
+  contig in memory (about 250 MB for chr1).
+- **Known limit:** W0/W bin QUAL as stored. In a recalibrated BAM that is
+  the recalibrated quality, not the tested design (bin the original `OQ`
+  and store the recalibration table, re-applied on reading). That is the
+  next branch (`crev make --bqsr-table`, approved 2026-12-17). Depth,
+  binned counts and CIGAR counts are exact either way.

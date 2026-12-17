@@ -53,6 +53,10 @@ This directory is the SCAN2 pipeline as imported into
   2 is no faster, 3 or more shorten each job).
 * `--hc-input crev` (with `--gatk scantk_joint --crev`) makes `scantk hc` read
   the CREV files too, again with identical results.
+* `--crev-scheme W0` or `W` stores base qualities in CREV files as weak or
+  strong (exact at bases that differ from the reference), for several times
+  smaller files. Depth, binned counts and CIGAR counts are still identical;
+  `--hc-input crev` needs the exact scheme, K (the default).
 * `--dbsnp` must be bgzipped and tabix-indexed (`.vcf.gz` with `.vcf.gz.tbi`):
   the tribble index of a plain VCF is loaded whole into every HaplotypeCaller
   run, which costs memory. See [Indexing dbSNP](#indexing-dbsnp).
