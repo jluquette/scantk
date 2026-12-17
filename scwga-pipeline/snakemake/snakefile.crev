@@ -56,10 +56,11 @@ rule crev_make:
         "crev/{sample}.log"
     benchmark:
         "crev/{sample}.benchmark.txt"
-    threads: 4
+    # scan2 call_mutations --crev-n-cores (default 2). -@ counts extra threads.
+    threads: 2
     resources:
         mem_mb=4000
     shell:
         """
-        scantk crev make -@ {threads} -T {input.ref} -o {output.crev} {input.bam} >& {log}
+        scantk crev make -@ $(( {threads} - 1 )) -T {input.ref} -o {output.crev} {input.bam} >& {log}
         """

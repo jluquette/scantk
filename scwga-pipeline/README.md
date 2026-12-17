@@ -49,6 +49,7 @@ This directory is the SCAN2 pipeline as imported into
   then read the CREV files, with identical results. samtools reads them
   through scantk's htslib plugin, so its htslib must support plugins
   (bioconda's does, Homebrew's does not); `scan2 validate` checks this.
+  `scan2 call_mutations --crev-n-cores` sets the cores per `crev make` job (default 2).
 * `--hc-input crev` (with `--gatk scantk_joint --crev`) makes `scantk hc` read
   the CREV files too, again with identical results.
 * `--dbsnp` must be bgzipped and tabix-indexed (`.vcf.gz` with `.vcf.gz.tbi`):

@@ -770,6 +770,7 @@ def do_run(args):
         '--set-threads', 'abmodel_scatter=' + str(args.abmodel_n_cores),
         'abmodel_gradient_scatter=' + str(args.abmodel_gradient_n_cores),
         'genotype=' + str(args.genotype_n_cores),
+        'crev_make=' + str(args.crev_n_cores),
         'integrate_tables=' + str(args.integrate_table_n_cores),
         'depth_profile_region_summarize_per_sample=' + str(args.digest_depth_n_cores),
         'scatter_compute_ab_ests_and_models=' + str(args.abests_and_mutmodels_n_cores),
@@ -1330,6 +1331,11 @@ if __name__ == "__main__":
         help='Multithread with INT cores when fitting the AB model parameters using gradient descent.  This is an experimental method for fitting the model.')
     run_threading.add_argument('--genotype-n-cores', default=1, type=int, metavar='INT',
         help="Use INT cores in the final genotyping step.")
+    run_threading.add_argument('--crev-n-cores', default=2, type=int, metavar='INT',
+        help="Use INT cores for each sample's scantk crev make (with --crev). It is "
+             "CPU bound (CRAM encoding) and runs one job per sample, so a run with "
+             "many samples keeps cores busy with few threads per job; more threads "
+             "shorten each job at nearly the same total CPU.")
     run_threading.add_argument('--integrate-table-n-cores', default=10, type=int, metavar='INT',
         help="Use INT cores when creating the integrated table.")
     run_threading.add_argument('--digest-depth-n-cores', default=10, type=int, metavar='INT',
