@@ -20,3 +20,28 @@ engines fails all of its comparisons.
 **No idle-machine timing for S3.** One pass over the reads is expected to cost
 about the same as two separate runs (input decoding is a small share);
 measured timing is deferred to S5.
+
+**Separate worktree per stage while tests run.** Building S4 in the S3
+checkout replaced `build/scantk-hc.jar` under the running S3 full checks for
+about a minute (02:53:50–02:54:43). S4 now builds in its own git worktree
+(`scantk-s4`). The two S3 one-pass jobs that started in that window
+(hg38_call chr22:29000001-30000000, lodato_b37 22:20000001-20200000) were rerun
+with the S3 jar: identical at both thresholds (1,572/1,613 and 747/780
+records), so every S3 result comes from the S3 build alone.
+
+**Profile of `scantk hc` (S3 code, MAPQ 60, Java PairHMM).** Share of CPU
+samples (JFR); `s4prof/stages.py` assigns each sample to a stage, counting
+everything under `isActive` as activity detection:
+
+| Stage | Lodato, 12 samples, 200 kb | hg38, 2 samples, 1 Mb |
+|---|---|---|
+| PairHMM read likelihoods | 65.2% | 41.8% |
+| assembly | 12.8% | 22.7% |
+| isActive: per-sample pileup split | 11.5% | 10.5% |
+| isActive: its own genotyping (AF/QUAL per locus) | 3.6% | 9.5% |
+| output QUAL/AF, PL, marginalization, annotations | 1.3% | 2.9% |
+| everything else (I/O, locus iteration, trimming, realignment) | 5.6% | 12.6% |
+
+So skipping output QUAL/PL/annotations in favour of DP/AD cutoffs would save
+1–3%: not worth giving up exactness for. AD itself
+needs assembly and PairHMM, which are most of the time.
