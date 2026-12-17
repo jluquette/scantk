@@ -45,3 +45,42 @@ everything under `isActive` as activity detection:
 So skipping output QUAL/PL/annotations in favour of DP/AD cutoffs would save
 1–3%: not worth giving up exactness for. AD itself
 needs assembly and PairHMM, which are most of the time.
+
+**S4: one-pass per-sample pileup split (exact).** Activity detection called
+GATK's `ReadPileup.splitBySample`, which filters the whole pileup once per
+sample (~11% of CPU, even with 2 samples). `SampleSplitEvaluator` rewraps
+each locus's pileup as a `SampleSplitPileup`, whose `splitBySample` looks up
+each read's sample once and builds the same map: samples collected into a
+HashSet in pileup order, a HashMap filled in that set's order, each sample's
+elements in pileup order, and the same `ReadMissingReadGroup` error. No GATK
+internals patched; only a public method overridden. Full harness 120/120
+identical (run with all four sets at once on a loaded machine: 75 min; one set
+at a time fits within the hour). Speedup is measured in S5 on an idle machine.
+Undo: pass `b.engine` instead of `new SampleSplitEvaluator(b.engine)` in
+`ScantkHC.traverse`.
+
+**S5 timing (idle machine, one run each, seconds; outputs all identical).**
+
+| | GATK MAPQ 60 + MAPQ 1 | S3 one pass | S4 one pass |
+|---|---|---|---|
+| hg38 chr22:20.0–21.0 Mb, 2 samples | 82 + 93 = 175 | 166 (−5%) | 152 (−13%) |
+| Lodato 22:20.0–20.2 Mb, 12 samples | 168 + 187 = 355 | 346 (−3%) | 336 (−5%) |
+
+An S4 profile of the Lodato region puts the split at 2.0% of CPU samples (was
+11.5%). The wall-time gain over S3 on Lodato (3%) is below that difference;
+the S3 Lodato profile ran on a heavily loaded machine, which may have inflated
+the split's share, and each timing is a single run. The remaining split cost
+is mostly the HashSet of sample names and the read-group lookup per read;
+not worth more work now. The big costs are PairHMM and assembly, which only
+the non-exact phase (MAPQ 1 reads at PairHMM only) can cut.
+
+**S5 repeats (three runs each of S3 and S4, same machine, sequential).**
+
+| Region | GATK MAPQ 60 + 1 (1 run) | S3 mean (range) | S4 mean (range) | S4 vs S3 |
+|---|---|---|---|---|
+| hg38, 1 Mb, 2 samples | 175 s | 168 s (162–175) | 158 s (152–165) | −6% |
+| Lodato, 200 kb, 12 samples | 355 s | 372 s (346–392) | 343 s (329–363) | −8% |
+
+S4 was faster than S3 in all six paired runs. Run-to-run spread is about ±6%
+and later runs were slower (possibly thermal), so one pass vs GATK's two runs
+is "about the same", as expected. All outputs identical.
