@@ -1,22 +1,34 @@
 package io.github.jluquette.scantk.hc;
 
+import java.util.ArrayList;
 import java.util.Collection;
+import java.util.HashSet;
+import java.util.Iterator;
 import java.util.List;
+import java.util.Set;
 
+import htsjdk.samtools.SAMFileHeader;
 import htsjdk.samtools.SAMSequenceDictionary;
 import htsjdk.variant.variantcontext.VariantContext;
 import htsjdk.variant.variantcontext.writer.VariantContextWriter;
 import org.broadinstitute.barclay.argparser.Argument;
 import org.broadinstitute.barclay.argparser.ArgumentCollection;
 import org.broadinstitute.barclay.argparser.CommandLineProgramProperties;
+import org.broadinstitute.hellbender.cmdline.GATKPlugin.GATKReadFilterPluginDescriptor;
 import org.broadinstitute.hellbender.cmdline.StandardArgumentDefinitions;
 import org.broadinstitute.hellbender.cmdline.programgroups.ShortVariantDiscoveryProgramGroup;
 import org.broadinstitute.hellbender.engine.AssemblyRegion;
 import org.broadinstitute.hellbender.engine.AssemblyRegionEvaluator;
+import org.broadinstitute.hellbender.engine.AssemblyRegionIterator;
 import org.broadinstitute.hellbender.engine.AssemblyRegionWalker;
 import org.broadinstitute.hellbender.engine.FeatureContext;
 import org.broadinstitute.hellbender.engine.GATKPath;
+import org.broadinstitute.hellbender.engine.MultiIntervalLocalReadShard;
 import org.broadinstitute.hellbender.engine.ReferenceContext;
+import org.broadinstitute.hellbender.engine.ReferenceDataSource;
+import org.broadinstitute.hellbender.engine.ScantkEngineAccess;
+import org.broadinstitute.hellbender.engine.filters.CountingReadFilter;
+import org.broadinstitute.hellbender.engine.filters.MappingQualityReadFilter;
 import org.broadinstitute.hellbender.engine.filters.ReadFilter;
 import org.broadinstitute.hellbender.exceptions.UserException;
 import org.broadinstitute.hellbender.tools.walkers.annotator.Annotation;
@@ -27,22 +39,43 @@ import org.broadinstitute.hellbender.tools.walkers.haplotypecaller.HaplotypeCall
 import org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ReferenceConfidenceMode;
 import org.broadinstitute.hellbender.transformers.DRAGENMappingQualityReadTransformer;
 import org.broadinstitute.hellbender.transformers.ReadTransformer;
+import org.broadinstitute.hellbender.utils.IntervalUtils;
+import org.broadinstitute.hellbender.utils.SimpleInterval;
+import org.broadinstitute.hellbender.utils.downsampling.ReadsDownsampler;
+import org.broadinstitute.hellbender.utils.downsampling.ReadsDownsamplingIterator;
 import org.broadinstitute.hellbender.utils.fasta.CachingIndexedFastaSequenceFile;
+import org.broadinstitute.hellbender.utils.iterators.ReadFilteringIterator;
+import org.broadinstitute.hellbender.utils.iterators.ReadTransformingIterator;
+import org.broadinstitute.hellbender.utils.read.GATKRead;
 
 /**
  * scantk hc: SCAN2's replacement for GATK HaplotypeCaller.
  *
- * A walker of its own that creates and drives GATK's HaplotypeCallerEngine,
- * wired exactly as GATK 4.7.0.0's HaplotypeCaller wires it: same read filters
- * and transformers, same annotations, same engine construction, same VCF
- * writer and header. Owning the engine is what lets later stages run more than
- * one engine from a single pass over the reads.
+ * Creates and drives GATK's HaplotypeCallerEngine, wired exactly as GATK
+ * 4.7.0.0's HaplotypeCaller wires it. With --mmq-output it calls at several
+ * minimum mapping qualities from a single pass over the reads: one engine per
+ * threshold, each writing its own VCF, each identical to a separate
+ * HaplotypeCaller run at that threshold.
  *
- * Accepts HaplotypeCaller's arguments. DRAGEN and flow-based modes are
- * refused: SCAN2 uses neither, and the exactness tests do not cover them.
+ * How one pass stays identical to separate runs:
+ *  - Each contig's reads are read once and split (ReadTee) into one stream per
+ *    engine; each engine gets its own copy of every read.
+ *  - Each stream goes through GATK's read pipeline in GATK's order: pre-filter
+ *    transformer, read filters plus the engine's MAPQ threshold, post-filter
+ *    transformer, a positional downsampler of its own, then GATK's
+ *    AssemblyRegionIterator.
+ *  - GATK's global random generators (downsampling, QD jitter) are swapped per
+ *    engine (RandomState), so each engine sees the draws a solo run would.
+ *  - The engine furthest behind always advances next, which keeps the reads
+ *    buffered between engines to about one assembly region's worth.
+ *
+ * DRAGEN and flow-based modes are refused: SCAN2 uses neither, and the
+ * exactness tests do not cover them.
  */
 @CommandLineProgramProperties(
-        summary = "SCAN2 variant discovery: GATK HaplotypeCaller's engine driven by scantk (output identical to GATK HaplotypeCaller)",
+        summary = "SCAN2 variant discovery: GATK HaplotypeCaller's engine driven by scantk, "
+                + "optionally at several minimum mapping qualities from one pass over the reads "
+                + "(each output identical to GATK HaplotypeCaller at that threshold)",
         oneLineSummary = "SCAN2 variant discovery (HaplotypeCaller-compatible)",
         programGroup = ShortVariantDiscoveryProgramGroup.class
 )
@@ -53,11 +86,35 @@ public final class ScantkHC extends AssemblyRegionWalker {
 
     @Argument(fullName = StandardArgumentDefinitions.OUTPUT_LONG_NAME,
               shortName = StandardArgumentDefinitions.OUTPUT_SHORT_NAME,
-              doc = "File to which variants should be written")
+              doc = "File to which variants should be written (calls at --minimum-mapping-quality)")
     public GATKPath outputVCF;
 
-    private VariantContextWriter vcfWriter;
-    private HaplotypeCallerEngine hcEngine;
+    @Argument(fullName = "mmq-output",
+              doc = "Also call at a higher minimum mapping quality, from the same pass over the reads: "
+                    + "MMQ:PATH. May be repeated. Each output is identical to a separate run with "
+                    + "--minimum-mapping-quality MMQ. MMQ must be at least --minimum-mapping-quality.",
+              optional = true)
+    public List<String> mmqOutputs = new ArrayList<>();
+
+    /** One engine: a mapping-quality threshold and everything that calls at it. */
+    private static final class Branch {
+        final int mmq;
+        final GATKPath path;
+        HaplotypeCallerEngine engine;
+        VariantContextWriter writer;
+        CountingReadFilter readFilter;
+        RandomState random;
+        AssemblyRegionIterator regions;
+        int position;
+        boolean done;
+
+        Branch(final int mmq, final GATKPath path) {
+            this.mmq = mmq;
+            this.path = path;
+        }
+    }
+
+    private final List<Branch> branches = new ArrayList<>();
 
     @Override
     public List<ReadFilter> getDefaultReadFilters() {
@@ -114,7 +171,7 @@ public final class ScantkHC extends AssemblyRegionWalker {
 
     @Override
     public AssemblyRegionEvaluator assemblyRegionEvaluator() {
-        return hcEngine;
+        return branches.get(0).engine;
     }
 
     @Override
@@ -122,37 +179,175 @@ public final class ScantkHC extends AssemblyRegionWalker {
         return hcArgs.pileupDetectionArgs.usePileupDetection;
     }
 
+    /** The --minimum-mapping-quality in force (GATK's MappingQualityReadFilter, default 20 for HaplotypeCaller). */
+    private int baseMinimumMappingQuality() {
+        final GATKReadFilterPluginDescriptor rfp =
+                getCommandLineParser().getPluginDescriptor(GATKReadFilterPluginDescriptor.class);
+        for (final ReadFilter f : rfp.getResolvedInstances()) {
+            if (f instanceof MappingQualityReadFilter) {
+                return ((MappingQualityReadFilter) f).minMappingQualityScore;
+            }
+        }
+        throw new UserException("scantk hc requires the MappingQualityReadFilter (it is on by default)");
+    }
+
+    private void makeBranches() {
+        final int base = baseMinimumMappingQuality();
+        branches.add(new Branch(base, outputVCF));
+        final Set<String> paths = new HashSet<>();
+        paths.add(outputVCF.toString());
+        for (final String spec : mmqOutputs) {
+            final int colon = spec.indexOf(':');
+            final int mmq;
+            try {
+                mmq = Integer.parseInt(spec.substring(0, Math.max(colon, 0)));
+            } catch (final NumberFormatException ex) {
+                throw new UserException.BadInput("--mmq-output must be MMQ:PATH, got '" + spec + "'");
+            }
+            final String path = spec.substring(colon + 1);
+            if (mmq < base) {
+                throw new UserException.BadInput("--mmq-output " + spec + ": MMQ " + mmq
+                        + " is below --minimum-mapping-quality " + base);
+            }
+            if (path.isEmpty() || !paths.add(path)) {
+                throw new UserException.BadInput("--mmq-output " + spec + ": missing or repeated output path");
+            }
+            branches.add(new Branch(mmq, new GATKPath(path)));
+        }
+        if (assemblyRegionOut != null) {
+            throw new UserException("scantk hc does not support --assembly-region-out");
+        }
+    }
+
     @Override
     public void onTraversalStart() {
+        makeBranches();
         if (referenceConfidenceMode() && hcArgs.maxMnpDistance > 0) {
             logger.warn("MNP support enabled in GVCF mode: generated GVCFs that contain MNPs can only be genotyped individually");
         }
-        final VariantAnnotatorEngine annotatorEngine = new VariantAnnotatorEngine(
-                makeVariantAnnotations(), hcArgs.dbsnp.dbsnp, hcArgs.comps, referenceConfidenceMode(), false);
-        hcEngine = new HaplotypeCallerEngine(hcArgs, assemblyRegionArgs, createOutputBamIndex, createOutputBamMD5,
-                getHeaderForReads(),
-                new CachingIndexedFastaSequenceFile(referenceArguments.getReferenceSpecifier()),
-                annotatorEngine);
-        final SAMSequenceDictionary dict = getHeaderForReads().getSequenceDictionary();
-        vcfWriter = hcEngine.makeVCFWriter(outputVCF, dict, createOutputVariantIndex, createOutputVariantMD5,
-                outputSitesOnlyVCFs);
-        hcEngine.writeHeader(vcfWriter, dict, getDefaultToolVCFHeaderLines());
+        final SAMFileHeader header = getHeaderForReads();
+        final SAMSequenceDictionary dict = header.getSequenceDictionary();
+        // Every engine starts from the random state a solo run would have here.
+        final RandomState start = RandomState.capture();
+        for (final Branch b : branches) {
+            start.restore();
+            final VariantAnnotatorEngine annotatorEngine = new VariantAnnotatorEngine(
+                    makeVariantAnnotations(), hcArgs.dbsnp.dbsnp, hcArgs.comps, referenceConfidenceMode(), false);
+            b.engine = new HaplotypeCallerEngine(hcArgs, assemblyRegionArgs, createOutputBamIndex, createOutputBamMD5,
+                    header,
+                    new CachingIndexedFastaSequenceFile(referenceArguments.getReferenceSpecifier()),
+                    annotatorEngine);
+            b.writer = b.engine.makeVCFWriter(b.path, dict, createOutputVariantIndex, createOutputVariantMD5,
+                    outputSitesOnlyVCFs);
+            b.engine.writeHeader(b.writer, dict, getDefaultToolVCFHeaderLines());
+            b.readFilter = makeReadFilter();
+            b.random = RandomState.capture();
+            logger.info("scantk hc: calling at minimum mapping quality " + b.mmq + " -> " + b.path);
+        }
+    }
+
+    /** One pass over each contig's reads, feeding every engine (see the class comment). */
+    @Override
+    public void traverse() {
+        final SAMFileHeader header = getHeaderForReads();
+        final ReferenceDataSource reference = ScantkEngineAccess.reference(this);
+        final List<SimpleInterval> intervals = hasUserSuppliedIntervals()
+                ? ScantkEngineAccess.userIntervals(this)
+                : IntervalUtils.getAllIntervalsForReference(header.getSequenceDictionary());
+
+        for (final List<SimpleInterval> contigIntervals : IntervalUtils.groupIntervalsByContig(intervals)) {
+            // No transformers, filter or downsampler: raw reads in the shard's padded intervals.
+            final MultiIntervalLocalReadShard shard = new MultiIntervalLocalReadShard(
+                    contigIntervals, assemblyRegionArgs.assemblyRegionPadding, ScantkEngineAccess.reads(this));
+            final ReadTee tee = new ReadTee(shard.iterator(), branches.size());
+
+            for (int k = 0; k < branches.size(); k++) {
+                final Branch b = branches.get(k);
+                // GATK's order (MultiIntervalLocalReadShard.iterator): pre-transform,
+                // filter, post-transform, downsample.
+                Iterator<GATKRead> reads = tee.branch(k);
+                reads = new ReadTransformingIterator(reads, makePreReadFilterTransformer());
+                final int mmq = b.mmq;
+                reads = new ReadFilteringIterator(reads,
+                        b.readFilter.and(new ReadFilter() {
+                            private static final long serialVersionUID = 1L;
+                            @Override
+                            public boolean test(final GATKRead read) {
+                                return read.getMappingQuality() >= mmq;
+                            }
+                        }));
+                reads = new ReadTransformingIterator(reads, makePostReadFilterTransformer());
+                final ReadsDownsampler downsampler = createDownsampler();
+                if (downsampler != null) {
+                    reads = new ReadsDownsamplingIterator(reads, downsampler);
+                }
+                b.random.restore();
+                b.regions = new AssemblyRegionIterator(
+                        new BranchShard(shard.getIntervals(), shard.getPaddedIntervals(), reads),
+                        header, reference, features, b.engine, assemblyRegionArgs,
+                        shouldTrackPileupsForAssemblyRegions());
+                b.random = RandomState.capture();
+                b.position = -1;
+                b.done = false;
+            }
+
+            Branch next;
+            while ((next = furthestBehind()) != null) {
+                step(next, reference);
+            }
+        }
+        for (final Branch b : branches) {
+            logger.info("MAPQ " + b.mmq + ": " + b.readFilter.getSummaryLine());
+        }
+    }
+
+    private Branch furthestBehind() {
+        Branch best = null;
+        for (final Branch b : branches) {
+            if (!b.done && (best == null || b.position < best.position)) {
+                best = b;
+            }
+        }
+        return best;
+    }
+
+    /** Calls one assembly region for one engine, with that engine's random state in place. */
+    private void step(final Branch b, final ReferenceDataSource reference) {
+        b.random.restore();
+        if (!b.regions.hasNext()) {
+            b.done = true;
+        } else {
+            final AssemblyRegion region = b.regions.next();
+            if (assemblyRegionArgs.forceActive) {
+                ScantkEngineAccess.setIsActive(region, true);
+            }
+            final ReferenceContext referenceContext = new ReferenceContext(reference, region.getPaddedSpan());
+            final FeatureContext featureContext = new FeatureContext(features, region.getPaddedSpan());
+            final List<VariantContext> calls = b.engine.callRegion(region, featureContext, referenceContext);
+            calls.forEach(b.writer::add);
+            b.position = region.getStart();
+            if (b == branches.get(0)) {
+                progressMeter.update(region.getSpan());
+            }
+        }
+        b.random = RandomState.capture();
     }
 
     @Override
     public void apply(final AssemblyRegion region, final ReferenceContext referenceContext,
                       final FeatureContext featureContext) {
-        final List<VariantContext> calls = hcEngine.callRegion(region, featureContext, referenceContext);
-        calls.forEach(vcfWriter::add);
+        throw new IllegalStateException("scantk hc runs its own traversal");
     }
 
     @Override
     public void closeTool() {
-        if (vcfWriter != null) {
-            vcfWriter.close();
-        }
-        if (hcEngine != null) {
-            hcEngine.shutdown();
+        for (final Branch b : branches) {
+            if (b.writer != null) {
+                b.writer.close();
+            }
+            if (b.engine != null) {
+                b.engine.shutdown();
+            }
         }
     }
 }

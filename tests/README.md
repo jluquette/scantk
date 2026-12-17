@@ -12,7 +12,12 @@ source tests/exact/env.local
 tests/exact/run.sh tests/exact/sets/hg38_call.conf   out/hg38call            # quick, MAPQ 60 and 1
 tests/exact/run.sh -m 60 tests/exact/sets/hg38_panel.conf out/hg38panel      # makepanel uses MAPQ 60 only
 tests/exact/run.sh -s full tests/exact/sets/lodato_b37.conf out/lodato       # 1 Mb regions
+tests/exact/run.sh -1 tests/exact/sets/hg38_call.conf out/hg38call           # one pass for both thresholds
 ```
+
+With `-1`, a single `scantk hc` run per region calls at every threshold
+(`--minimum-mapping-quality <lowest> --mmq-output <other>:<path>`), and each
+output is compared with its own separate GATK run.
 
 For each region and mapping-quality threshold, both programs get the
 arguments of the pipeline's `gatk_scatter` rule (`snakemake/snakefile.gatk4_joint`):
@@ -24,13 +29,21 @@ compares the outputs: the `#CHROM` line and every record must match byte for
 byte; `##` header lines may differ (they name the program and command line).
 
 GATK baselines are cached in `OUTDIR/baseline`; delete them to re-record.
-`gatk` on `PATH` must be 4.7.0.0.
+`gatk` on `PATH` must be 4.7.0.0. The harness exits 1 if any comparison fails.
+
+`hg38_downsample` is the negative control for one-pass calling: a build in
+which the engines share GATK's global random state (instead of each keeping
+its own) gives different records on every region of this set.
 
 | Set | Samples | Reference | Purpose |
 |---|---|---|---|
 | `hg38_call` | h25 (cell) + hunamp (bulk) | hg38, chr22 | the call_mutations step; the run behind r-scan2's hg38_tiny test data |
 | `hg38_panel` | h24, h25 + hunamp | hg38, chr22 | the makepanel step (MAPQ 60) |
 | `lodato_b37` | 12 samples (3 bulks, 9 MDA neurons), 3 brains | hs37d5, chr22 | a panel-sized joint call |
+| `hg38_downsample` | h25 + hunamp, at most 3 reads per alignment start | hg38, chr22 | forces GATK's downsampler to draw random numbers; with `-1`, checks each engine keeps its own random state |
 
-Quick mode uses three 200 kb regions per set; full mode uses 1 Mb regions
-(for the hg38 sets, all 34 analysis regions of the pipeline run).
+Quick mode uses two or three 200 kb regions per set. Full mode uses all 34
+1 Mb analysis regions of the hg38 pipeline run for the hg38 sets, six 200 kb
+regions for `lodato_b37` (12 samples are slow), and three 1 Mb regions for
+`hg38_downsample`. Each set is sized to finish within about an hour with
+GATK baselines cached; keep new sets within that.
