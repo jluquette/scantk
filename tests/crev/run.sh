@@ -20,6 +20,11 @@
 # with qualities rewritten as expect_quals.py computes them (written apart
 # from the C code), and depth, binned counts and CIGAR counts, which do not
 # look at base qualities, must still equal the BAMs'.
+#   5. --bqsr-table: the PTA slice is recalibrated here (BaseRecalibrator,
+#      then ApplyBQSR --emit-original-quals); a K CREV of it made with the
+#      table holds the table, and ApplyBQSR with that stored table on the
+#      CREV gives back the recalibrated BAM's qualities exactly. crev make
+#      refuses a BAM without OQ tags or without an ApplyBQSR @PG line.
 # Needs samtools and python3 on PATH, and `make` run first. Exits 1 on failure.
 set -euo pipefail
 
@@ -173,6 +178,48 @@ if python3 -c 'import pysam' 2> /dev/null; then
 else
     echo "  skipped: python3 has no pysam"
 fi
+
+echo "--bqsr-table: re-applying the stored table gives the recalibrated qualities"
+s=PTA_NA12878_C1
+J=(--java-options "-Xmx1g -XX:ParallelGCThreads=1")
+if "$SCANTK" gatk BaseRecalibrator "${J[@]}" -R "$REF" -I "$DATA/$s.bam" --known-sites "$DATA/dbsnp.vcf.gz" \
+        -O $s.recal.table > $s.bqsr.log 2>&1 &&
+   "$SCANTK" gatk ApplyBQSR "${J[@]}" -R "$REF" -I "$DATA/$s.bam" --bqsr-recal-file $s.recal.table \
+        --emit-original-quals true --preserve-qscores-less-than 6 --quantize-quals 0 \
+        -O $s.recal.bam >> $s.bqsr.log 2>&1 &&
+   "$SCANTK" crev make -T "$REF" --bqsr-table $s.recal.table -o $s.bqsr.crev $s.recal.bam 2>> $s.bqsr.log &&
+   python3 - $s.bqsr.crev $s.recal.table <<'PY' &&
+import json, sys, zipfile
+z = zipfile.ZipFile(sys.argv[1])
+m = json.loads(z.read("manifest.json"))
+assert m["quality_source"].startswith("OQ"), m["quality_source"]
+assert m["bqsr"]["apply_bqsr_command"].startswith("ApplyBQSR"), m["bqsr"]
+assert z.getinfo("bqsr.recal.table").compress_type == zipfile.ZIP_STORED
+assert z.read("bqsr.recal.table") == open(sys.argv[2], "rb").read(), "stored table differs"
+open("stored.recal.table", "wb").write(z.read("bqsr.recal.table"))
+PY
+   "$SCANTK" gatk ApplyBQSR "${J[@]}" -R "$REF" --disable-sequence-dictionary-validation true -I "crev:$PWD/$s.bqsr.crev!/reads.cram" \
+        --bqsr-recal-file stored.recal.table --preserve-qscores-less-than 6 --quantize-quals 0 \
+        -O $s.reapplied.bam >> $s.bqsr.log 2>&1; then
+    samtools view -F 0x704 -q 1 $s.recal.bam | cut -f 1,2,4,11 > $s.recal.quals
+    samtools view $s.reapplied.bam | cut -f 1,2,4,11 > $s.reapplied.quals
+    check "$s: qualities, BAM vs re-applied" $s.recal.quals $s.reapplied.quals
+    if cmp -s <(cut -f 4 $s.recal.quals) <(samtools view -F 0x704 -q 1 "$DATA/$s.bam" | cut -f 11); then
+        echo "  recalibration changed no quality, so the check above proves nothing"; status=1
+    fi
+else
+    echo "  FAILED; see $OUT/$s.bqsr.log"; status=1
+fi
+if "$SCANTK" crev make -T "$REF" --bqsr-table $s.recal.table -o no.crev "$DATA/$s.bam" 2> nopg.log ||
+   ! grep -q "no @PG line for ApplyBQSR" nopg.log; then
+    echo "  a BAM without an ApplyBQSR @PG line was not refused"; status=1
+fi
+if "$SCANTK" crev make -T "$REF" --bqsr-table $s.recal.table --apply-bqsr-command ApplyBQSR \
+        -o no.crev "$DATA/$s.bam" 2> nooq.log || ! grep -q "no OQ tag" nooq.log; then
+    echo "  a BAM without OQ tags was not refused"; status=1
+fi
+[ -e no.crev ] && { echo "  a refused crev make left no.crev behind"; status=1; }
+echo "  refusals: no ApplyBQSR @PG line, no OQ tags"
 
 if [ $status -eq 0 ]; then echo "crev: PASS"; else echo "crev: FAIL"; fi
 exit $status

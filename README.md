@@ -15,7 +15,7 @@ parklab/SCAN2 with its history).
 | Command | What it does | Status |
 |---|---|---|
 | `scantk hc` | Variant discovery for SCAN2. Replaces GATK HaplotypeCaller in the pipeline's cross-sample panel and call_mutations steps; output must be identical to GATK HaplotypeCaller run with SCAN2's arguments. | GATK's HaplotypeCaller engine driven by scantk's own walker; several MAPQ thresholds from one pass over the reads; output identical |
-| `scantk crev make` | Writes a cell's CREV file from its BAM (see below). | schemes K (lossless for SCAN2), W0 and W (weak/strong qualities) |
+| `scantk crev make` | Writes a cell's CREV file from its BAM (see below). | schemes K (lossless for SCAN2), W0 and W (weak/strong qualities); `--bqsr-table` stores original qualities plus the recalibration table |
 | `scantk count-cigars` | SCAN2's `count_cigars.py` in C, reading BAM, CRAM or CREV. | output identical to the script's |
 | `scantk gatk` | Any GATK tool, able to read CREV files. | |
 
@@ -102,9 +102,21 @@ CREVs is close to, not identical to, its output on the BAM, so discovery
 reads BAMs (or K CREVs). The depth profile, binned counts and CIGAR counts do
 not look at base qualities and are identical from every scheme.
 
+A recalibrated BAM (GATK ApplyBQSR with `--emit-original-quals`) holds its
+original qualities in `OQ` tags. Given the recalibration table with
+`--bqsr-table`, `crev make` starts every scheme from those originals, which
+compress far better, and stores the table as the member `bqsr.recal.table`,
+with the ApplyBQSR command from the BAM header in the manifest. ApplyBQSR
+with the stored table and that command's settings then rebuilds the BAM's
+qualities exactly from a K CREV. Readers that do not apply the table see the
+original qualities; depth, binned counts and CIGAR counts are unaffected.
+`crev make` refuses a BAM with reads lacking `OQ`, and warns when a BAM has
+`OQ` tags but no table was given.
+
 ```bash
 bin/scantk crev make -@ 4 -T ref.fa -o cell.crev cell.bam
 bin/scantk crev make -@ 4 --scheme W0 -T ref.fa -o cell.w0.crev cell.bam
+bin/scantk crev make -@ 4 -T ref.fa --bqsr-table cell.recal_table.txt -o cell.crev cell.bam
 
 # Java (scantk hc, scantk gatk): a crev: URI naming the reads member
 bin/scantk hc -R ref.fa -I crev:/data/cell.crev!/reads.cram ...

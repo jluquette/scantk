@@ -17,11 +17,20 @@
  * Bases that differ from the reference keep their exact quality in both, and
  * so do inserted bases in W. HaplotypeCaller on W0/W CREVs is no longer
  * identical to its run on the BAM; depth, binned counts and CIGAR counts are,
- * since none of them looks at base qualities. Members:
+ * since none of them looks at base qualities.
+ *
+ * With --bqsr-table, the input was recalibrated (GATK ApplyBQSR with
+ * --emit-original-quals): every scheme then starts from the original
+ * qualities in each read's OQ tag instead of the recalibrated QUAL, and the
+ * CREV keeps the recalibration table, plus the ApplyBQSR command from the
+ * BAM header, so readers can re-apply it. With K this rebuilds the BAM's
+ * qualities exactly; originals compress far better than recalibrated ones.
+ * Members:
  *
  *   manifest.json     what the file holds and how it was made
  *   reads.cram        the kept reads, CRAM 3.1 against the given reference
  *   reads.cram.crai   its index
+ *   bqsr.recal.table  the recalibration table, with --bqsr-table
  */
 #define _POSIX_C_SOURCE 200809L
 #include <ctype.h>
@@ -57,7 +66,11 @@ static void usage(FILE *f)
         "                         W0: weak/strong qualities; bases that differ from the\n"
         "                             reference keep their exact quality\n"
         "                         W: W0, and inserted bases keep their exact quality too\n"
-        "      --strong-q INT     the quality stored for strong bases (Q18 or above) in W0/W [37]\n");
+        "      --strong-q INT     the quality stored for strong bases (Q18 or above) in W0/W [37]\n"
+        "      --bqsr-table FILE  IN was recalibrated with this BaseRecalibrator table: store the\n"
+        "                         original qualities (OQ tags) and the table, for readers to re-apply\n"
+        "      --apply-bqsr-command STR  the ApplyBQSR command line, when IN's header has no\n"
+        "                         @PG line for it\n");
 }
 
 static void json_str(kstring_t *s, const char *v)
@@ -105,6 +118,45 @@ static int ref_load(refcache *rc, const sam_hdr_t *hdr, int tid)
     for (hts_pos_t i = 0; i < len; i++) rc->seq[i] = (char)toupper((unsigned char)rc->seq[i]);
     rc->len = len;
     rc->tid = tid;
+    return 0;
+}
+
+/* The read groups of a BaseRecalibrator table (its RecalTable0), one per line
+ * in *out. Returns the number found, or -1 if the file cannot be read. */
+static int table_read_groups(const char *path, kstring_t *out)
+{
+    FILE *f = fopen(path, "r");
+    if (!f) return -1;
+    char *line = NULL;
+    size_t cap = 0;
+    int state = 0, n = 0;   /* 0: before the table, 1: its header line next, 2: rows */
+    while (getline(&line, &cap, f) > 0) {
+        if (state == 0) {
+            if (strncmp(line, "#:GATKTable:RecalTable0", 23) == 0) state = 1;
+        } else if (state == 1) {
+            state = 2;
+        } else {
+            const char *id = line + strspn(line, " \t");   /* rows are right-aligned */
+            size_t k = strcspn(id, " \t\r\n");
+            if (k == 0) break;
+            kputsn(id, k, out);
+            kputc('\n', out);
+            n++;
+        }
+    }
+    free(line);
+    fclose(f);
+    return n;
+}
+
+static int in_list(const char *list, const char *id)
+{
+    size_t k = strlen(id);
+    for (const char *p = list; *p; ) {
+        const char *e = strchr(p, '\n');
+        if ((size_t)(e - p) == k && strncmp(p, id, k) == 0) return 1;
+        p = e + 1;
+    }
     return 0;
 }
 
@@ -163,10 +215,12 @@ int crev_make_main(int argc, char **argv)
         {"threads", required_argument, NULL, '@'},
         {"scheme", required_argument, NULL, 's'},
         {"strong-q", required_argument, NULL, 1},
+        {"bqsr-table", required_argument, NULL, 2},
+        {"apply-bqsr-command", required_argument, NULL, 3},
         {"help", no_argument, NULL, 'h'},
         {NULL, 0, NULL, 0}
     };
-    const char *ref = NULL, *out = NULL;
+    const char *ref = NULL, *out = NULL, *bqsr_table = NULL, *apply_cmd_opt = NULL;
     int threads = 0, c, strong = 37;
     enum scheme sch = SCHEME_K;
     while ((c = getopt_long(argc, argv, "T:o:@:s:h", lopts, NULL)) >= 0) {
@@ -184,6 +238,8 @@ int crev_make_main(int argc, char **argv)
             strong = atoi(optarg);
             if (strong < 18 || strong > 93) { tool_err("crev make", "--strong-q must be 18 to 93"); return 2; }
             break;
+        case 2: bqsr_table = optarg; break;
+        case 3: apply_cmd_opt = optarg; break;
         case 'h': usage(stdout); return 0;
         default: usage(stderr); return 2;
         }
@@ -191,7 +247,10 @@ int crev_make_main(int argc, char **argv)
     if (!ref || !out || optind != argc - 1) { usage(stderr); return 2; }
     const char *in = argv[optind];
 
+    if (apply_cmd_opt && !bqsr_table) { tool_err("crev make", "--apply-bqsr-command needs --bqsr-table"); return 2; }
     kstring_t tmp_cram = {0}, tmp_crai = {0}, tmp_out = {0}, manifest = {0};
+    kstring_t table_rgs = {0}, apply_cmd = {0}, apply_vn = {0};
+    int warned_oq = 0;
     ksprintf(&tmp_cram, "%s.tmp.reads.cram", out);
     ksprintf(&tmp_crai, "%s.crai", tmp_cram.s);
     ksprintf(&tmp_out, "%s.tmp", out);
@@ -218,6 +277,40 @@ int crev_make_main(int argc, char **argv)
         hts_set_opt(fin, HTS_OPT_THREAD_POOL, &pool);
         hts_set_opt(fout, HTS_OPT_THREAD_POOL, &pool);
     }
+    if (bqsr_table) {
+        /* Every read group must be in the table: recalibration is per read group. */
+        if (table_read_groups(bqsr_table, &table_rgs) <= 0) {
+            tool_err("crev make", "cannot read the read groups of BQSR table %s", bqsr_table); goto done;
+        }
+        int nrg = sam_hdr_count_lines(hdr, "RG");
+        for (int i = 0; i < nrg; i++) {
+            const char *id = sam_hdr_line_name(hdr, "RG", i);
+            if (id && !in_list(table_rgs.s, id)) {
+                tool_err("crev make", "read group %s of %s is not in BQSR table %s", id, in, bqsr_table); goto done;
+            }
+        }
+        /* How the table was applied: the ApplyBQSR @PG line, or the option. */
+        if (apply_cmd_opt) {
+            kputs(apply_cmd_opt, &apply_cmd);
+        } else {
+            int npg = sam_hdr_count_lines(hdr, "PG");
+            for (int i = 0; i < npg; i++) {
+                kstring_t cl = {0};
+                if (sam_hdr_find_tag_pos(hdr, "PG", i, "CL", &cl) == 0 && strncmp(cl.s, "ApplyBQSR", 9) == 0) {
+                    apply_cmd.l = 0; kputs(cl.s, &apply_cmd);
+                    apply_vn.l = 0;
+                    kstring_t vn = {0};
+                    if (sam_hdr_find_tag_pos(hdr, "PG", i, "VN", &vn) == 0) kputs(vn.s, &apply_vn);
+                    free(vn.s);
+                }
+                free(cl.s);
+            }
+            if (apply_cmd.l == 0) {
+                tool_err("crev make", "%s has no @PG line for ApplyBQSR; give its command with --apply-bqsr-command", in);
+                goto done;
+            }
+        }
+    }
     if (sam_hdr_write(fout, hdr) < 0) { tool_err("crev make", "cannot write the header"); goto done; }
 
     int r;
@@ -229,6 +322,24 @@ int crev_make_main(int argc, char **argv)
         if (f & BAM_FQCFAIL) { n[N_QCFAIL]++; continue; }
         if (f & BAM_FDUP) { n[N_DUP]++; continue; }
         if (b->core.qual == 0) { n[N_MAPQ0]++; continue; }
+        if (!bqsr_table && !warned_oq && bam_aux_get(b, "OQ")) {
+            fprintf(stderr, "scantk crev make: warning: %s has OQ tags (it was recalibrated); without "
+                    "--bqsr-table the CREV stores the recalibrated qualities\n", in);
+            warned_oq = 1;
+        }
+        if (bqsr_table && b->core.l_qseq > 0 && bam_get_qual(b)[0] != 0xff) {
+            /* Start from the original qualities. */
+            uint8_t *oq = bam_aux_get(b, "OQ");
+            const char *oqs = oq ? bam_aux2Z(oq) : NULL;
+            if (!oqs || (int)strlen(oqs) != b->core.l_qseq) {
+                tool_err("crev make", "read %s has %s; --bqsr-table needs the original qualities "
+                         "of every read (ApplyBQSR --emit-original-quals)", bam_get_qname(b),
+                         oqs ? "an OQ tag of the wrong length" : "no OQ tag");
+                goto done;
+            }
+            uint8_t *q = bam_get_qual(b);
+            for (int k = 0; k < b->core.l_qseq; k++) q[k] = (uint8_t)(oqs[k] - 33);
+        }
         /* Keep RG only. */
         uint8_t *rg = bam_aux_get(b, "RG");
         char *rgv = rg ? strdup(bam_aux2Z(rg)) : NULL;
@@ -287,7 +398,23 @@ int crev_make_main(int argc, char **argv)
         "\"secondary\": %lld, \"qc_fail\": %lld, \"duplicate\": %lld, \"mapq_0\": %lld}},\n",
         n[N_INPUT], n[N_KEPT], n[N_UNMAPPED], n[N_SECONDARY], n[N_QCFAIL], n[N_DUP], n[N_MAPQ0]);
     kputs("  \"tags_kept\": [\"RG\"],\n", &manifest);
-    kputs("  \"members\": {\"reads\": \"reads.cram\", \"reads_index\": \"reads.cram.crai\"},\n", &manifest);
+    kputs("  \"quality_source\": ", &manifest);
+    json_str(&manifest, bqsr_table ? "OQ (original, before BQSR)" : "QUAL");
+    kputs(",\n", &manifest);
+    if (bqsr_table) {
+        char *atab = abspath(bqsr_table);
+        kputs("  \"bqsr\": {\"table\": \"bqsr.recal.table\", \"source\": ", &manifest);
+        json_str(&manifest, atab);
+        kputs(", \"apply_bqsr_command\": ", &manifest);
+        json_str(&manifest, apply_cmd.s);
+        kputs(", \"gatk_version\": ", &manifest);
+        json_str(&manifest, apply_vn.l ? apply_vn.s : "unknown");
+        kputs("},\n", &manifest);
+        free(atab);
+    }
+    kputs("  \"members\": {\"reads\": \"reads.cram\", \"reads_index\": \"reads.cram.crai\"", &manifest);
+    if (bqsr_table) kputs(", \"bqsr_table\": \"bqsr.recal.table\"", &manifest);
+    kputs("},\n", &manifest);
     kputs("  \"cram_version\": \"3.1\"\n}\n", &manifest);
     free(ain); free(aref);
 
@@ -295,7 +422,8 @@ int crev_make_main(int argc, char **argv)
     if (!z) { tool_err("crev make", "cannot create %s: %s", tmp_out.s, strerror(errno)); goto done; }
     if (crev_zip_add_bytes(z, "manifest.json", manifest.s, manifest.l) < 0 ||
         crev_zip_add_file(z, "reads.cram.crai", tmp_crai.s) < 0 ||
-        crev_zip_add_file(z, "reads.cram", tmp_cram.s) < 0) {
+        crev_zip_add_file(z, "reads.cram", tmp_cram.s) < 0 ||
+        (bqsr_table && crev_zip_add_file(z, "bqsr.recal.table", bqsr_table) < 0)) {
         tool_err("crev make", "cannot write %s: %s", tmp_out.s, strerror(errno));
         crev_zip_abort(z);
         goto done;
@@ -317,5 +445,6 @@ int crev_make_main(int argc, char **argv)
     unlink(tmp_crai.s);
     if (ret != 0) unlink(tmp_out.s);
     free(tmp_cram.s); free(tmp_crai.s); free(tmp_out.s); free(manifest.s);
+    free(table_rgs.s); free(apply_cmd.s); free(apply_vn.s);
     return ret;
 }
