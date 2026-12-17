@@ -56,8 +56,8 @@ rule crev_make:
         "crev/{sample}.log"
     benchmark:
         "crev/{sample}.benchmark.txt"
-    # scan2 call_mutations --crev-n-cores (default 2). -@ counts extra threads.
-    threads: 2
+    # scan2 call_mutations --crev-n-cores (default 1). -@ counts extra threads.
+    threads: 1
     resources:
         mem_mb=4000
     shell:

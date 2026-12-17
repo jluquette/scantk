@@ -1331,11 +1331,11 @@ if __name__ == "__main__":
         help='Multithread with INT cores when fitting the AB model parameters using gradient descent.  This is an experimental method for fitting the model.')
     run_threading.add_argument('--genotype-n-cores', default=1, type=int, metavar='INT',
         help="Use INT cores in the final genotyping step.")
-    run_threading.add_argument('--crev-n-cores', default=2, type=int, metavar='INT',
+    run_threading.add_argument('--crev-n-cores', default=1, type=int, metavar='INT',
         help="Use INT cores for each sample's scantk crev make (with --crev). It is "
              "CPU bound (CRAM encoding) and runs one job per sample, so a run with "
-             "many samples keeps cores busy with few threads per job; more threads "
-             "shorten each job at nearly the same total CPU.")
+             "many samples keeps cores busy with one thread per job. 3 or more "
+             "shorten each job at nearly the same total CPU; 2 is no faster than 1.")
     run_threading.add_argument('--integrate-table-n-cores', default=10, type=int, metavar='INT',
         help="Use INT cores when creating the integrated table.")
     run_threading.add_argument('--digest-depth-n-cores', default=10, type=int, metavar='INT',
