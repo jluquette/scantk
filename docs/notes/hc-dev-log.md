@@ -246,3 +246,22 @@ CREV exactly, even with W0/W qualities, or those steps keep reading BAMs.
   and CIGAR counts from W0/W must equal the BAMs'. On the slice every read's
   qualities changed and W differs from W0 in 130-160 reads per cell, so the
   check is not trivially passing.
+- **Pipeline check:** Lodato 1465 chr22:20-30 Mb, `call_mutations` with
+  `--crev --crev-scheme W0` (HC on the BAMs): 33 of 33 outputs identical to
+  the GATK run, as with K. `compare_rda.R` now compares named lists key by
+  key, and `compare_runs.sh` also skips `create_date`, `scripts` and
+  `resources` (when and from which checkout the run started).
+- **Sizes, whole chr22 (MB), BAM / K / W0 / W:** Gonzalez-Pena PTA C1
+  408/166/46.3/46.5; MDA C1 201/48.1/28.6/28.7; bulk 412/154/36.7/36.9;
+  Lodato 1465_neuron8 1396/366/47.6/47.8; 1465_heart 1844/488/58.1/58.3.
+  W0 is 12-59% of K and 3-14% of the BAM; W costs about 0.5% more; 0.2-0.6%
+  of bases keep an exact quality. All five BAMs hold recalibrated
+  full-range qualities, which K stores badly; raw NovaSeq 4-bin data would
+  give a smaller K and a less extreme ratio (not measured). `crev make`: at
+  most 66 s on one thread, peak RSS 0.65-1.4 GB; W0/W hold one reference
+  contig in memory (about 250 MB for chr1).
+- **Known limit:** W0/W bin QUAL as stored. In a recalibrated BAM that is
+  the recalibrated quality, not the tested design (bin the original `OQ`
+  and store the recalibration table, re-applied on reading). That is the
+  next branch (`crev make --bqsr-table`, approved 2026-12-17). Depth,
+  binned counts and CIGAR counts are exact either way.

@@ -37,6 +37,21 @@ report <- function(path, x, y, depth) {
         for (n in names(px)) report(paste0(path, n), px[[n]], py[[n]], depth + 1)
         return(invisible(FALSE))
     }
+    # Named lists with different keys (one run records a setting the other
+    # lacks): compare the common keys, and report each key found in only one.
+    if (depth < 3 && !is.null(px) && !is.null(py) && !isS4(x) && !isS4(y)) {
+        for (n in union(names(px), names(py))) {
+            if (n %in% names(px) && n %in% names(py)) {
+                report(paste0(path, n), px[[n]], py[[n]], depth + 1)
+            } else {
+                ignored <- n %in% ignore
+                cat(sprintf("  %s%s%s: only in %s\n", path, n, if (ignored) " (ignored)" else "",
+                    if (n %in% names(px)) "the first" else "the second"))
+                if (!ignored) bad <<- TRUE
+            }
+        }
+        return(invisible(FALSE))
+    }
     last <- sub(".*([@$][^@$]*)$", "\\1", path)
     ignored <- last %in% ignore
     ae <- all.equal(x, y)
