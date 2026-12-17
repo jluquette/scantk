@@ -134,3 +134,25 @@ difference at trial 30) and on an arm64 build without NEON.
 arm64 Java as the reference): 22/22 identical (hg38call 6, hg38panel 6,
 hg38ds 4, lodato 6). Rough times with the four sets running at once: Lodato
 regions 94/149/227 s for scantk against 325/516/927 s for GATK's two runs.
+
+**S7 timing and memory (idle machine, 2026-12-17).** Same regions and settings
+as S5 (`-Xmx4g`, one GC thread). Seconds; GATK is MAPQ 60 + MAPQ 1 (two
+runs); scantk is one pass, 3 runs each (mean, range). Peak RSS from
+`/usr/bin/time -l`; live heap = largest heap occupancy after a GC (GC log).
+
+| Region | GATK, Rosetta Java | GATK, arm64 Java | scantk S4, arm64 | scantk S7 (NEON), arm64 |
+|---|---|---|---|---|
+| hg38 1 Mb (2 samples) | 83 + 95 = 178 | 51 + 59 = 110 | 104 (98-110) | **61** (61-61) |
+| Lodato 200 kb (12 samples) | 184 + 203 = 387 | 111 + 124 = 235 | 217 (202-243) | **89** (88-89) |
+
+- S7 vs GATK on the same arm64 Java: 1.8x (hg38), 2.65x (Lodato); vs the
+  Rosetta GATK used so far: 2.9x and 4.4x. NEON alone (S7 vs S4): 1.7x, 2.45x,
+  as expected from PairHMM's share of the profile (42%, 65%).
+- arm64 Java alone makes GATK 1.6x faster than under Rosetta, and GATK's calls
+  were identical on the two Javas on both regions.
+- Memory: live heap is small: GATK 75-88 MB (hg38) and 145-158 MB (Lodato) per
+  run; scantk's one pass 107-113 MB on both (one engine per threshold). Peak
+  RSS was 0.7-1.25 GB for every program, mostly heap the JVM grew into under
+  -Xmx4g rather than needed; S7 does not change memory use. Next: the smallest
+  -Xmx with identical output.
+- All 24 scantk outputs identical to GATK on the arm64 Java.
