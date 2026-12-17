@@ -58,3 +58,18 @@ identical (run with all four sets at once on a loaded machine: 75 min; one set
 at a time fits within the hour). Speedup is measured in S5 on an idle machine.
 Undo: pass `b.engine` instead of `new SampleSplitEvaluator(b.engine)` in
 `ScantkHC.traverse`.
+
+**S5 timing (idle machine, one run each, seconds; outputs all identical).**
+
+| | GATK MAPQ 60 + MAPQ 1 | S3 one pass | S4 one pass |
+|---|---|---|---|
+| hg38 chr22:20.0–21.0 Mb, 2 samples | 82 + 93 = 175 | 166 (−5%) | 152 (−13%) |
+| Lodato 22:20.0–20.2 Mb, 12 samples | 168 + 187 = 355 | 346 (−3%) | 336 (−5%) |
+
+An S4 profile of the Lodato region puts the split at 2.0% of CPU samples (was
+11.5%). The wall-time gain over S3 on Lodato (3%) is below that difference;
+the S3 Lodato profile ran on a heavily loaded machine, which may have inflated
+the split's share, and each timing is a single run. The remaining split cost
+is mostly the HashSet of sample names and the read-group lookup per read;
+not worth more work now. The big costs are PairHMM and assembly, which only
+the non-exact phase (MAPQ 1 reads at PairHMM only) can cut.
