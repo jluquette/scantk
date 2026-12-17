@@ -46,7 +46,9 @@ This directory is the SCAN2 pipeline as imported into
   `PATH` after running `make` in scantk.
 * `--crev` makes a CREV file for each sample from its BAM as the first step
   (`scantk crev make`). The depth profile, binned read counts and CIGAR counts
-  then read the CREV files, with identical results.
+  then read the CREV files, with identical results. samtools reads them
+  through scantk's htslib plugin, so its htslib must support plugins
+  (bioconda's does, Homebrew's does not); `scan2 validate` checks this.
 * `--hc-input crev` (with `--gatk scantk_joint --crev`) makes `scantk hc` read
   the CREV files too, again with identical results.
 * `--dbsnp` must be bgzipped and tabix-indexed (`.vcf.gz` with `.vcf.gz.tbi`):

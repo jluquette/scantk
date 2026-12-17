@@ -597,6 +597,17 @@ def check_crev_options(cfg):
         check_scantk()
         if cfg['depth_method'] != 'samtoolsdepth':
             error("--crev needs the samtoolsdepth depth method")
+        # samtools reads CREVs through scantk's htslib plugin, which needs an
+        # htslib built with plugin support (bioconda's is; Homebrew's is not).
+        try:
+            v = subprocess.run(['samtools', '--version'], capture_output=True,
+                               text=True, check=True).stdout
+        except (OSError, subprocess.CalledProcessError):
+            error("--crev needs samtools on PATH")
+        if 'plugins=yes' not in v:
+            error("--crev needs a samtools whose htslib supports plugins "
+                  "('plugins=yes' in samtools --version), to read CREV files "
+                  "through scantk's plugin; bioconda's samtools does")
     if cfg.get('hc_input', 'bam') == 'crev':
         if cfg['gatk'] != 'scantk_joint' or not cfg.get('crev', False):
             error("--hc-input crev needs --gatk scantk_joint and --crev")
