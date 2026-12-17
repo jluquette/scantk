@@ -35,6 +35,29 @@ mutation burden.
 
 This restriction may be removed in the future after further testing.
 
+## In scantk (scwga-pipeline)
+
+This directory is the SCAN2 pipeline as imported into
+[scantk](..) from parklab/SCAN2 (commit f0c8f3f), with these changes:
+
+* `--gatk scantk_joint` runs `scantk hc` in place of GATK 4 HaplotypeCaller:
+  output identical to `--gatk gatk4_joint`, with both mapping quality
+  thresholds (1 and 60) from one run per region. Needs scantk's `bin/` on
+  `PATH` after running `make` in scantk.
+* `--crev` makes a CREV file for each sample from its BAM as the first step
+  (`scantk crev make`). The depth profile, binned read counts and CIGAR counts
+  then read the CREV files, with identical results.
+* `--hc-input crev` (with `--gatk scantk_joint --crev`) makes `scantk hc` read
+  the CREV files too, again with identical results.
+* `--dbsnp` must be bgzipped and tabix-indexed (`.vcf.gz` with `.vcf.gz.tbi`):
+  the tribble index of a plain VCF is loaded whole into every HaplotypeCaller
+  run, which costs memory. See [Indexing dbSNP](#indexing-dbsnp).
+* `summarize_depth_gather.R` accepts a single chromosome, and Eagle2 phasing
+  works on hs37d5.
+
+License: this directory keeps SCAN2's terms below until its license is
+decided; scantk's LICENSE file does not cover it.
+
 
 # License
 SCAN2 is freely available for non-commercial use.
@@ -111,11 +134,13 @@ gunzip *.gz
 
 ### dbSNP **common variants**
 dbSNP build 147 (common variants only) was used in the publication. It is critical to use the database of **common variants**; the full dbSNP often intersects with somatic mutations and will cause reduced sensitivity. 
-Instructions for generating the required tribble index are provided at the bottom of this page.
+It must be bgzipped and tabix-indexed (see [Indexing dbSNP](#indexing-dbsnp)).
 ```
 wget https://ftp.ncbi.nih.gov/snp/pre_build152/organisms/human_9606_b151_GRCh37p13/VCF/common_all_20180423.vcf.gz
 gunzip common_all_20180423.vcf.gz
-# Create Tribble index (see bottom of this page)
+# bgzip and index (see the bottom of this page)
+bgzip common_all_20180423.vcf
+tabix -p vcf common_all_20180423.vcf.gz
 ```
 This VCF can be filtered to match build 147 (used in Luquette et al. 2022).
 Each line contains a dbSNPBuildID=XXX tag; simply filter for XXX <= 147.
@@ -163,7 +188,7 @@ wget https://storage.googleapis.com/genomics-public-data/resources/broad/hg38/v0
 ```
 
 ### dbSNP **common variants**
-Instructions for generating the required tribble index are provided at the bottom of this page.
+It must be bgzipped and tabix-indexed (see [Indexing dbSNP](#indexing-dbsnp)).
 ```
 wget https://ftp.ncbi.nih.gov/snp/pre_build152/organisms/human_9606_b151_GRCh38p7/VCF/common_all_20180418.vcf.gz
 gunzip common_all_20180418.vcf.gz
@@ -171,7 +196,9 @@ gunzip common_all_20180418.vcf.gz
 # does not contain ##contig=<ID=chrXXX... header lines, so we only need
 # to update sites. This may change in the future.
 sed  -e 's/\(^[^#]\)/chr\1/' common_all_20180418.vcf > common_all_20180418.chrprefix.vcf
-# Create Tribble index (see bottom of this page)
+# bgzip and index (see the bottom of this page)
+bgzip common_all_20180418.chrprefix.vcf
+tabix -p vcf common_all_20180418.chrprefix.vcf.gz
 ```
 
 ### Eagle2 phasing panel
@@ -238,7 +265,7 @@ cd demo
 scan2 config \
     --verbose \
     --ref /path/to/human_g1k_v37_decoy.fasta \
-    --dbsnp /path/to/dbsnp_138_b37.vcf \
+    --dbsnp /path/to/dbsnp_138_b37.vcf.gz \
     --shapeit-refpanel  /path/to/1000GP_Phase3 \
     --regions 22:30000000-30999999,22:31000000-31999999 \
     --bulk-bam /path/to/hunamp.chr22.bam \
@@ -375,21 +402,19 @@ Snakemake to offer parallelization via any of the following:
 See Snakemake's documentation for more details on cluster and cloud execution: https://snakemake.readthedocs.io/en/stable/.
 
 
-# Generating a Tribble index for dbSNP
-dbSNP VCFs must be indexed by Tribble (*not* tabix) for GATK. The dbSNP
-found in the GATK's resource bundle is already indexed. If you wish to use
-a different dbSNP version (as in the above section on downloading external
-data dependencies), use IGVtools as detailed below:
+# Indexing dbSNP
+The dbSNP VCF must be compressed with bgzip and indexed with tabix
+(`.vcf.gz` with `.vcf.gz.tbi`); `scan2 validate` refuses a plain VCF. Both
+tools come with htslib, which the SCAN2 environment includes:
 
 ```
-# IMPORTANT! IMPORTANT! Do not install igvtools into your SCAN2 conda
-# environment. Create a new environment for igvtools! At the time of this writing,
-# igvtools depends on an incompatible version of the JDK and will break the
-# GATK installation.
-conda deactivate                               # exit the SCAN2 environment
-conda create -n igvtools -c bioconda igvtools  # create a new environment with only igvtools installed
-conda activate igvtools
-igvtools index /path/to/your/dbsnp.vcf
-conda deactivate                               # exit the igvtools environment
-conda activate scan2                           # reactivate the SCAN2 environment
+bgzip dbsnp.vcf                 # writes dbsnp.vcf.gz
+tabix -p vcf dbsnp.vcf.gz       # writes dbsnp.vcf.gz.tbi
 ```
+
+Earlier versions used a plain VCF with a tribble (`.idx`) index. GATK loads
+a tribble index whole into every HaplotypeCaller run: for the whole-genome
+dbSNP it held 35-75 MB of the Java heap for the whole run, and set the
+smallest heap that works (192 MB instead of 96 MB on a 12-sample test). A
+tabix index is read only for the region being called. The calls are identical
+either way.

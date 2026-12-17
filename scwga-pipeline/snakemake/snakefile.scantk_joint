@@ -1,0 +1,62 @@
+# vim: syntax=python
+#
+# --gatk scantk_joint: scantk hc in place of GATK HaplotypeCaller. One run per
+# analysis region writes both call sets, MAPQ >= 1 and MAPQ >= 60, with output
+# identical to the two gatk4_joint runs (GATK 4.7.0.0 on the same machine).
+# With --hc-input crev it reads every sample's CREV instead of its BAM.
+
+hc_from_crev = config.get('hc_input', 'bam') == 'crev'
+
+
+rule make_scantk_hc_arg_file:
+    input:
+        reads=[ crev_file(s) if hc_from_crev else config['bam_map'][s]
+                for s in config['bam_map'].keys() ]
+    output:
+        listfile="gatk/arg_file_scantk_hc.list"
+    resources:
+        mem_mb=100
+    localrule: True
+    run:
+        with open(output.listfile, 'w') as f:
+            for s in config['bam_map'].keys():
+                path = crev_member_url(s, "reads.cram") if hc_from_crev else config['bam_map'][s]
+                f.write("-I " + str(path) + '\n')
+
+
+rule scantk_hc_scatter:
+    input:
+        argfile="gatk/arg_file_scantk_hc.list",
+        dbsnp=config['dbsnp'],
+        ref=config['ref']
+    output:
+        vcf1=temp("gatk/hc_raw.mmq1.region_{analysis_region}.vcf"),
+        vcfidx1=temp("gatk/hc_raw.mmq1.region_{analysis_region}.vcf.idx"),
+        vcf60=temp("gatk/hc_raw.mmq60.region_{analysis_region}.vcf"),
+        vcfidx60=temp("gatk/hc_raw.mmq60.region_{analysis_region}.vcf.idx")
+    log:
+        "gatk/scantk_hc.region_{analysis_region}.log"
+    benchmark:
+        "gatk/scatter_benchmark.scantk.region_{analysis_region}.tsv"
+    params:
+        min_base_quality_score=config['min_base_quality_score']
+    retries: 2
+    resources:
+        # Live heap measured at 75-115 MB for 1 Mb regions, with spikes to
+        # ~0.7 GB; non-heap needs about 1 GB more.
+        mem_mb=lambda wildcards, input, threads, attempt: 3000 + (attempt-1)*6000
+    shell:
+        """
+        scantk hc \
+            --java-options "-Xmx$(({resources.mem_mb} - 1500))M" \
+            --arguments_file {input.argfile} \
+            --dont-use-soft-clipped-bases \
+            --dbsnp {input.dbsnp} \
+            --minimum-mapping-quality 1 \
+            --mmq-output 60:{output.vcf60} \
+            --min-base-quality-score {params.min_base_quality_score} \
+            --emit-ref-confidence NONE \
+            -L {wildcards.analysis_region} \
+            -R {input.ref} \
+            -O {output.vcf1} >& {log}
+        """

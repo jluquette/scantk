@@ -4,6 +4,7 @@
 import math
 import glob
 import subprocess
+import shutil
 import argparse
 import os.path
 import re
@@ -37,6 +38,8 @@ scan2_param_defaults = {
     'chrY': None,
     'is_started': False,
     'gatk': 'gatk3_joint',
+    'crev': False,          # make CREV files; depth, binned counts and CIGAR counts read them
+    'hc_input': 'bam',      # what scantk hc reads: bam or crev
     'abmodel_method': 'grid_search',    # or gradient_descent
     'depth_method': 'samtoolsdepth',
     'parsimony_phasing': False,
@@ -440,6 +443,8 @@ class Analysis:
             check_refgenome(self.cfg['ref'])
             print("Checking dbSNP VCF..")
             check_dbsnp(self.cfg['dbsnp'])
+            print("Checking scantk and CREV options..")
+            check_crev_options(self.cfg)
     
 
             if self.cfg['analysis'] == 'call_mutations':
@@ -557,12 +562,44 @@ def get_chrY_from_ref(refpath):
 
 
 def check_dbsnp(dbsnp):
-    """Check for the VCF index file (.idx).  Assumes dbsnp has already
-       been checked."""
+    """Require a bgzipped, tabix-indexed dbSNP VCF (.vcf.gz + .tbi).
+
+    A plain VCF's tribble index (.idx) is loaded whole by every
+    HaplotypeCaller run: for a whole-genome dbSNP it held 35-75 MB of live
+    heap for the whole run and set the smallest heap that works (192 MB
+    instead of 96 MB on a 12-sample test). The tabix index is read only for
+    the region being called. Calls are identical either way."""
     if dbsnp is None:
         error("please provide a dbSNP VCF (--dbsnp)")
     readable_file(dbsnp)
-    readable_file(dbsnp + '.idx')
+    if not dbsnp.endswith('.vcf.gz'):
+        error("--dbsnp must be a bgzipped, tabix-indexed VCF (.vcf.gz with .vcf.gz.tbi), "
+              "but got " + dbsnp + ". To convert a plain VCF:\n"
+              "    bgzip -c dbsnp.vcf > dbsnp.vcf.gz && tabix -p vcf dbsnp.vcf.gz\n"
+              "The plain VCF's .idx index is loaded whole into every HaplotypeCaller "
+              "run and costs memory; calls are identical.")
+    readable_file(dbsnp + '.tbi')
+
+
+def check_scantk():
+    """scantk must be on PATH for --gatk scantk_joint and --crev."""
+    if shutil.which('scantk') is None:
+        error("--gatk scantk_joint and --crev need scantk on PATH "
+              "(scantk's bin/ directory, after running make in scantk)")
+
+
+def check_crev_options(cfg):
+    if cfg['gatk'] == 'scantk_joint':
+        check_scantk()
+        if cfg['gatk_vcf'] is not None:
+            error("--gatk-vcf cannot be used with --gatk scantk_joint")
+    if cfg.get('crev', False):
+        check_scantk()
+        if cfg['depth_method'] != 'samtoolsdepth':
+            error("--crev needs the samtoolsdepth depth method")
+    if cfg.get('hc_input', 'bam') == 'crev':
+        if cfg['gatk'] != 'scantk_joint' or not cfg.get('crev', False):
+            error("--hc-input crev needs --gatk scantk_joint and --crev")
 
 
 def check_user_supplied_phasing(user_supplied_phasing):
@@ -1006,7 +1043,7 @@ if __name__ == "__main__":
         help='Path to SCAN2 resource.  Usually points to an installed '
             'set of files.')
     config_parser.add_argument('--gatk', default='gatk3_joint',
-        choices=[ 'gatk3_joint', 'gatk4_joint', 'gatk4_gvcf', 'sentieon_joint', 'sentieon_gvcf' ],
+        choices=[ 'gatk3_joint', 'gatk4_joint', 'gatk4_gvcf', 'sentieon_joint', 'sentieon_gvcf', 'scantk_joint' ],
         help='GATK version and strategy for generating candidate somatic '
              'mutations and cross-sample support. '
              'In SCAN2, "joint" calling refers to the case when BAMs from all samples '
@@ -1021,7 +1058,18 @@ if __name__ == "__main__":
              'and that the environment variable SENTIEON_LICENSE points to a running'
              'sentieon license server.'
              'When --gatk-vcf VCF is used, the user must ensure that the chosen --gatk '
-             'strategy matches the strategy used to generate VCF.')
+             'strategy matches the strategy used to generate VCF. '
+             'scantk_joint runs scantk hc (scantk must be on PATH) in place of GATK 4 '
+             'HaplotypeCaller: output identical to gatk4_joint, with both mapping '
+             'quality thresholds in one run.')
+    config_parser.add_argument('--crev', action='store_true', default=False,
+        help='Make a CREV file for each sample from its BAM as the first step '
+             '(scantk crev make; scantk must be on PATH). The depth profile, '
+             'binned read counts and CIGAR counts then read the CREV files, '
+             'with identical results. Needs the samtoolsdepth depth method (the default).')
+    config_parser.add_argument('--hc-input', choices=[ 'bam', 'crev' ], default='bam',
+        help='What scantk hc (--gatk scantk_joint) reads: the BAMs, or with --crev '
+             'the CREV files. Results are identical. [bam]')
 
     config_parser.add_argument('--gatk-vcf', type=str, metavar='VCF',
         help='SCAN2 runs GATK twice internally: once with a high read mapping quality '
@@ -1077,7 +1125,7 @@ if __name__ == "__main__":
              'values must match those recognized by the R SCAN2 package '
              '(see the genome.string.to.bsgenome.object function).')
     req.add_argument('--dbsnp', type=readable_file, metavar='PATH',
-        help='Path to a tribble-indexed (NOT tabix indexed) dbSNP VCF.')
+        help='Path to a bgzipped, tabix-indexed dbSNP VCF (.vcf.gz with a .tbi index).')
     
     infiles = config_parser.add_argument_group('Input sequencing data',
         'At least two BAM files must be specified: one via --bulk-bam'

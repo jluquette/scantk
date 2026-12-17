@@ -9,6 +9,9 @@ wildcard_constraints:
     muttype='snv|indel',
     passtype='pass|rescue'
 
+# CREV files and the helpers that choose BAM or CREV input for each rule.
+include: "snakefile.crev"
+
 print("SCAN2 version=" + config['scan2_version'] + ", buildnum=" + str(config['scan2_buildnum']) + ", githash=" + config['scan2_githash'])
 
 if config['analysis'] == 'call_mutations':
