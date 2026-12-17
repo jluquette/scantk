@@ -1,5 +1,18 @@
 # Tests
 
+| Command | What it checks | Time |
+|---|---|---|
+| `make test` | unit tests (`java/hc/test`): the one-pass sample split against GATK's `splitBySample`, random-state save/restore, the read splitter | seconds |
+| `make e2e` | `tests/e2e/run.sh`: on a bundled NA12878 slice, one `scantk hc` pass against two `gatk HaplotypeCaller` runs (MAPQ 60 and 1), record for record | about a minute |
+| `tests/exact/run.sh` | the exactness harness below, on large local data | up to an hour per set |
+
+CI (`.github/workflows/ci.yml`) runs `make`, `make test` and `make e2e` on
+Linux x86-64 and macOS Apple silicon for every pull request and push to main.
+GATK is the reference on the machine running the test: on Linux it picks its
+AVX PairHMM, on Apple silicon the Java one. The test data is described in
+`tests/data/na12878/README.md`.
+
+
 ## Exactness harness (`tests/exact`)
 
 `scantk hc` must produce exactly the variant records that GATK 4.7.0.0

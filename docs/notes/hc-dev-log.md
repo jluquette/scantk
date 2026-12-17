@@ -84,3 +84,14 @@ the non-exact phase (MAPQ 1 reads at PairHMM only) can cut.
 S4 was faster than S3 in all six paired runs. Run-to-run spread is about ±6%
 and later runs were slower (possibly thermal), so one pass vs GATK's two runs
 is "about the same", as expected. All outputs identical.
+
+**CI before S7 (Joe, 2026-12-17).** GitHub Actions on Linux x86-64 and macOS
+Apple silicon: build, unit tests (`make test`), and an end-to-end check
+(`make e2e`) kept under 2 minutes at Joe's request: a 25 kb NA12878 window
+(b37 22:25,300,001-25,325,000; bulk, PTA C1, MDA C1 from Gonzalez-Pena 2021),
+68 records at MAPQ 60 and 73 at MAPQ 1 with 25 indels; 32 s on the M3 Pro with
+all three runs at once. The reference is GATK on the machine running the test
+(Joe's definition of exact), so no baselines are stored. The reference slice
+keeps contig 22 at full length with N outside a 45 kb window; GATK calls
+identically on the slices and the full files. Each unit test was checked to
+fail on a deliberately broken copy of the code it tests.
