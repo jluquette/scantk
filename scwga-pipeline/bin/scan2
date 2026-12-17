@@ -40,6 +40,7 @@ scan2_param_defaults = {
     'gatk': 'gatk3_joint',
     'crev': False,          # make CREV files; depth, binned counts and CIGAR counts read them
     'hc_input': 'bam',      # what scantk hc reads: bam or crev
+    'crev_scheme': 'K',     # CREV base qualities: K (exact), W0 or W (weak/strong)
     'abmodel_method': 'grid_search',    # or gradient_descent
     'depth_method': 'samtoolsdepth',
     'parsimony_phasing': False,
@@ -611,6 +612,9 @@ def check_crev_options(cfg):
     if cfg.get('hc_input', 'bam') == 'crev':
         if cfg['gatk'] != 'scantk_joint' or not cfg.get('crev', False):
             error("--hc-input crev needs --gatk scantk_joint and --crev")
+        if cfg.get('crev_scheme', 'K') != 'K':
+            error("--hc-input crev needs --crev-scheme K: HaplotypeCaller's "
+                  "output depends on base qualities, which W0 and W change")
 
 
 def check_user_supplied_phasing(user_supplied_phasing):
@@ -1082,6 +1086,12 @@ if __name__ == "__main__":
     config_parser.add_argument('--hc-input', choices=[ 'bam', 'crev' ], default='bam',
         help='What scantk hc (--gatk scantk_joint) reads: the BAMs, or with --crev '
              'the CREV files. Results are identical. [bam]')
+    config_parser.add_argument('--crev-scheme', choices=[ 'K', 'W0', 'W' ], default='K',
+        help='How CREV files store base qualities. K: exactly. W0: weak (below Q18) '
+             'or strong, except at bases that differ from the reference; several '
+             'times smaller. W: W0, keeping inserted bases exact too. Depth, binned '
+             'counts and CIGAR counts are identical with every scheme; --hc-input '
+             'crev needs K. [K]')
 
     config_parser.add_argument('--gatk-vcf', type=str, metavar='VCF',
         help='SCAN2 runs GATK twice internally: once with a high read mapping quality '
