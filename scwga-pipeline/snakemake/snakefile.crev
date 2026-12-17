@@ -1,0 +1,66 @@
+# vim: syntax=python
+#
+# CREV files (scantk crev make): one per sample, made from its BAM as the
+# first step when --crev is given. The depth profile, binned counts and CIGAR
+# counts then read the CREVs instead of the BAMs, and scantk hc reads them too
+# with --hc-input crev. See scantk's README for the format.
+#
+# htslib programs (samtools) read a CREV through scantk's crev: plugin, found
+# on HTS_PATH, by a URL naming the reads and their index:
+#     crev:/abs/path/crev/SAMPLE.crev!/reads.cram##idx##crev:/abs/...!/reads.cram.crai
+# Java (scantk hc) takes the reads member alone and finds the index itself.
+
+import os
+import subprocess
+
+use_crev = config.get('crev', False)
+
+if use_crev:
+    # Jobs inherit the environment: every samtools sees the plugin.
+    os.environ['HTS_PATH'] = subprocess.run(['scantk', 'crev', 'htspath'],
+        check=True, capture_output=True, text=True).stdout.strip()
+
+
+def crev_file(sample):
+    return "crev/" + sample + ".crev"
+
+
+def crev_member_url(sample, member):
+    return "crev:" + os.path.abspath(crev_file(sample)) + "!/" + member
+
+
+def reads_input(sample):
+    """The file a rule reading this sample's reads depends on."""
+    return crev_file(sample) if use_crev else config['bam_map'][sample]
+
+
+def reads_path(sample):
+    """How htslib programs (samtools, count-cigars) open this sample's reads."""
+    if use_crev:
+        return crev_member_url(sample, "reads.cram") + "##idx##" + \
+            crev_member_url(sample, "reads.cram.crai")
+    return config['bam_map'][sample]
+
+
+def all_reads_inputs():
+    return [ reads_input(s) for s in config['bam_map'].keys() ]
+
+
+rule crev_make:
+    input:
+        bam=lambda wildcards: config['bam_map'][wildcards.sample],
+        ref=config['ref']
+    output:
+        crev="crev/{sample}.crev"
+    log:
+        "crev/{sample}.log"
+    benchmark:
+        "crev/{sample}.benchmark.txt"
+    # scan2 call_mutations --crev-n-cores (default 1). -@ counts extra threads.
+    threads: 1
+    resources:
+        mem_mb=4000
+    shell:
+        """
+        scantk crev make -@ $(( {threads} - 1 )) -T {input.ref} -o {output.crev} {input.bam} >& {log}
+        """

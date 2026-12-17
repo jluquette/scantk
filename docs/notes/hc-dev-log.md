@@ -156,3 +156,64 @@ runs); scantk is one pass, 3 runs each (mean, range). Peak RSS from
   -Xmx4g rather than needed; S7 does not change memory use. Next: the smallest
   -Xmx with identical output.
 - All 24 scantk outputs identical to GATK on the arm64 Java.
+
+## C1: CREV files and the pipeline (2026-12-17)
+
+Joe's decisions: C1 is the pipeline integration (absorbing S6), a parallel
+path through the SCAN2 pipeline using `scantk hc` and CREV files, identical
+to the GATK path. The pipeline moves into this repository as
+`scwga-pipeline/` (git subtree of parklab/SCAN2 f0c8f3f, history kept).
+dbSNP must be bgzipped and tabixed. Discovery (`scantk hc`) reads the full
+BAMs in production; `--hc-input crev` exists to test that a K CREV loses
+nothing. Depth, binned counts and CIGAR counts read CREVs, and must stay
+exact for W/W0 CREVs later or they go back to BAMs.
+
+Decisions made while building it:
+
+- **Format.** A stored (uncompressed) ZIP: `manifest.json`, `reads.cram`
+  (CRAM 3.1), `reads.cram.crai`. Stored members can be read in place with
+  pread, no extraction. ZIP64 records are written when needed;
+  `SCANTK_CREV_FORCE_ZIP64=1` forces them so tests exercise that path on
+  small files. The zip is assembled by copying the finished CRAM into it
+  (temp file + copy); writing the CRAM straight into the zip would save one
+  pass of I/O, left for later.
+- **Scheme K** keeps names and soft clips (both can change HC output) and
+  supplementary reads; it drops unmapped, secondary, QC-fail, duplicate and
+  MAPQ-0 reads and all tags but RG. No SCAN2 step can see the dropped reads.
+- **htslib reading.** An hFILE plugin for `crev:PATH!/MEMBER` URLs
+  (`build/hfile_crev.bundle`/`.so`, loaded through HTS_PATH; scantk's own C
+  tools also register it directly). htslib's `cram_index_load` only looks
+  for a local index file or downloads remote ones, so the URL names the index
+  member with `##idx##` (`scantk crev url`).
+- **Java reading.** A read-only NIO filesystem provider for `crev:` URIs;
+  htsjdk finds `reads.cram.crai` as the sibling path. `scantk gatk TOOL`
+  runs any GATK tool with it on the class path.
+- **MD/NM.** htslib adds MD and NM tags when decoding CRAM; comparisons use
+  `--input-fmt-option decode_md=0`. htsjdk does not add them.
+- **TLEN.** htslib's CRAM decoder breaks one tie differently from its
+  encoder: for mates starting at the same position but ending apart, the
+  encoder makes the READ1 mate positive and the decoder (cram_decode.c) may
+  give the sign to the other. Such pairs are stored "attached" (TLEN
+  recomputed, not stored), so samtools reading the CREV shows a flipped TLEN
+  sign for them: 20 reads in the PTA slice, 240 in the MDA slice, nothing
+  else different. htsjdk's `computeInsertSize` uses the READ1 tie rule and
+  returns every field exactly, so `scantk hc` and GATK see the original
+  reads. Nothing SCAN2 runs through htslib (samtools depth, binned counts,
+  count-cigars) reads TLEN. `tests/crev/run.sh` checks htsjdk for exact
+  equality and htslib for equality except exactly that. A plain CRAM written by `samtools view -C`
+  from the PTA slice flips the same 20 signs, so this is htslib's CRAM
+  round trip, not the CREV; a report to htslib needs Joe's approval.
+- **count_cigars.py** was ported to C (`scantk count-cigars`) because pysam
+  bundles its own htslib built without plugins, so it cannot read CREVs.
+  Output identical to the script's on all test data.
+- **Plugin registration.** htslib ignores a scheme registered before its
+  scheme table exists (it warned "Couldn't register scheme handler").
+  `crev_register` now calls `hfile_has_plugin` first so the table (and any
+  HTS_PATH plugins) are loaded.
+- **Eagle on hs37d5** works now (commit "Allow Eagle2 phasing on hs37d5");
+  a genome-aware option and README notes for the b37 panel remain to do.
+
+Checks: `tests/crev/run.sh` (ZIP structure, reads via htsjdk and htslib,
+samtools depth, binned-count read selection, count-cigars, with and without
+ZIP64) passes; `make e2e` now also runs `scantk hc` on CREVs (one ZIP64):
+68 and 73 records identical to GATK.

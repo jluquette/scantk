@@ -47,6 +47,26 @@ jobs:
       - name: Put GATK on PATH
         run: echo "$HOME/gatk-$GATK_VERSION" >> "$GITHUB_PATH"
 
+      # htslib for the C tools and the crev: plugin; samtools and pysam for
+      # the CREV checks (tests/crev/run.sh).
+      - name: Install htslib and samtools (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q libhts-dev samtools tabix python3-pysam
+          echo "HTSLIB_PREFIX=/usr" >> "$GITHUB_ENV"
+
+      - name: Install htslib and samtools (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          brew install htslib samtools
+          echo "HTSLIB_PREFIX=$(brew --prefix htslib)" >> "$GITHUB_ENV"
+
+      - name: Tool versions
+        run: |
+          samtools --version | head -2
+          python3 -c 'import pysam; print("pysam", pysam.__version__)' || echo "no pysam: count-cigars comparison skipped"
+
       - name: Build
         run: make
 

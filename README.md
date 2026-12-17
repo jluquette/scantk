@@ -4,8 +4,9 @@ Tools for SCAN2 somatic mutation calling in single cells.
 
 scantk is where SCAN2's heavy computation is moving: fast command-line tools
 for each step, with the R package [r-scan2](https://github.com/jluquette/r-scan2)
-kept for plotting, quality control and exploration. The SCAN2 pipeline will
-also move here.
+kept for plotting, quality control and exploration. The SCAN2 pipeline has
+moved here too, as [`scwga-pipeline/`](scwga-pipeline) (imported from
+parklab/SCAN2 with its history).
 
 **Status: early development.** Nothing here is ready for production use.
 
@@ -14,6 +15,9 @@ also move here.
 | Command | What it does | Status |
 |---|---|---|
 | `scantk hc` | Variant discovery for SCAN2. Replaces GATK HaplotypeCaller in the pipeline's cross-sample panel and call_mutations steps; output must be identical to GATK HaplotypeCaller run with SCAN2's arguments. | GATK's HaplotypeCaller engine driven by scantk's own walker; several MAPQ thresholds from one pass over the reads; output identical |
+| `scantk crev make` | Writes a cell's CREV file from its BAM (see below). | scheme K (lossless for SCAN2) only |
+| `scantk count-cigars` | SCAN2's `count_cigars.py` in C, reading BAM, CRAM or CREV. | output identical to the script's |
+| `scantk gatk` | Any GATK tool, able to read CREV files. | |
 
 ## Requirements
 
@@ -22,6 +26,8 @@ also move here.
   `scantk hc` uses GATK's engine and refuses any other version, because its
   output is only tested against this one. GATK is found through the `gatk`
   launcher on `PATH`, or set `SCANTK_GATK_JAR` to its `gatk-package-*-local.jar`.
+- htslib (1.19 or later) for the C tools, found through `htsfile` on `PATH`
+  or `HTSLIB_PREFIX`; samtools for `make test`.
 
 ## Build
 
@@ -30,9 +36,12 @@ make
 ```
 
 This compiles the Java tools with `javac` against the GATK jar and writes
-`build/scantk-hc.jar`, and compiles scantk's native PairHMM with `cc` into
-`build/libscantkhc.dylib` (macOS) or `.so` (Linux). No other downloads are
-needed.
+`build/scantk-hc.jar`, compiles scantk's native PairHMM with `cc` into
+`build/libscantkhc.dylib` (macOS) or `.so` (Linux), and builds the C tools
+(`build/scantk-tools`) and the htslib plugin for CREV files
+(`build/hfile_crev.bundle` on macOS, `.so` on Linux) against htslib. No other
+downloads are needed. On macOS the C tools are built for the architecture of
+that htslib, since the plugin must load into its samtools.
 
 **Native PairHMM.** Where GATK has no AVX PairHMM (Apple silicon), it falls
 back to a slow Java one. `scantk hc` then uses its own C PairHMM instead
@@ -48,8 +57,8 @@ only the scalar C PairHMM. Run `make` natively too (`/usr/bin/make`, not an
 runs it.
 
 ```bash
-make test   # unit tests, seconds
-make e2e    # one scantk hc pass vs two GATK runs on a bundled NA12878 slice, about a minute
+make test   # unit tests and CREV checks, about a minute
+make e2e    # scantk hc on BAMs and on CREV files vs two GATK runs, on a bundled NA12878 slice, about a minute
 ```
 
 CI runs both on Linux x86-64 and macOS Apple silicon; see `tests/README.md`.
@@ -66,6 +75,44 @@ bin/scantk hc -R ref.fa -I cell.bam -I bulk.bam -L 22 \
 bin/scantk version
 ```
 
+## CREV files
+
+A CREV file holds what SCAN2 needs from one cell, in one file: for QC,
+small-variant detection and a rough copy-number profile. It is not meant to
+replace the cell's BAM or CRAM for other analyses (structural variants, for
+example). Format: a ZIP archive whose members are all stored uncompressed, so
+programs read each member in place:
+
+| Member | Holds |
+|---|---|
+| `manifest.json` | what the file holds and how it was made |
+| `reads.cram`, `reads.cram.crai` | the reads, CRAM 3.1, and their index |
+
+`scantk crev make` writes scheme **K**, lossless for SCAN2: it keeps every
+read that HaplotypeCaller, the depth profile, the binned counts or the CIGAR
+counts can use, every field unchanged, and drops unmapped, secondary, QC-fail,
+duplicate and MAPQ-0 reads and every tag except `RG`. Lossy quality schemes
+for production (W0, W) come later.
+
+```bash
+bin/scantk crev make -@ 4 -T ref.fa -o cell.crev cell.bam
+
+# Java (scantk hc, scantk gatk): a crev: URI naming the reads member
+bin/scantk hc -R ref.fa -I crev:/data/cell.crev!/reads.cram ...
+
+# htslib (samtools): load scantk's plugin, and name the index explicitly
+export HTS_PATH=$(bin/scantk crev htspath)
+samtools view -T ref.fa "$(bin/scantk crev url cell.crev)" 22:1000000-1001000
+```
+
+htslib's CRAM decoder breaks one tie differently from its own encoder (and
+from htsjdk): for mates that start at the same position but end apart, the
+sign of TLEN can come back flipped. htsjdk, and so `scantk hc` and
+`scantk gatk`, reads every field exactly; through samtools, TLEN of those
+reads is the only difference. Nothing SCAN2 runs through htslib uses TLEN.
+
 ## License
 
-See [LICENSE](LICENSE).
+See [LICENSE](LICENSE). The pipeline in [`scwga-pipeline/`](scwga-pipeline)
+keeps SCAN2's own terms (its README: freely available for non-commercial use)
+until its license is decided; the LICENSE file does not cover that directory.
