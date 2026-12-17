@@ -1,2 +1,3 @@
 build/
 *.class
+tests/exact/env.local

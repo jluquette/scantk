@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+# Exactness harness: scantk hc vs GATK 4.7.0.0 HaplotypeCaller.
+#
+#   tests/exact/run.sh [options] SET.conf OUTDIR
+#
+#   -s quick|full   which region list of the set to use (default quick)
+#   -m "60 1"       mapping-quality thresholds (default "60 1", as call_mutations)
+#   -j N            parallel jobs (default 10)
+#   -B              run only the GATK baselines
+#
+# Both programs get exactly the arguments the SCAN2 pipeline's gatk_scatter rule
+# passes to `gatk HaplotypeCaller` (snakemake/snakefile.gatk4_joint), one region
+# and one threshold per run. GATK baselines are cached in OUTDIR/baseline and
+# reused. A run passes when vcf_records_equal.py finds identical records.
+#
+# SET.conf is a bash file defining NAME, REF, DBSNP, MIN_BQ, BAMS (array, in the
+# pipeline's order), REGIONS_QUICK and REGIONS_FULL (arrays of -L strings). See
+# tests/exact/sets/*.conf.example.
+set -euo pipefail
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
+SCANTK=$(cd "$HERE/../.." && pwd -P)/bin/scantk
+SIZE=quick; MMQS="60 1"; JOBS=10; BASELINE_ONLY=0
+while getopts "s:m:j:B" o; do
+    case $o in s) SIZE=$OPTARG ;; m) MMQS=$OPTARG ;; j) JOBS=$OPTARG ;; B) BASELINE_ONLY=1 ;; *) exit 2 ;; esac
+done
+shift $((OPTIND - 1))
+[ $# -eq 2 ] || { sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+CONF=$1; OUT=$2
+# shellcheck disable=SC1090
+source "$CONF"
+case $SIZE in quick) REGIONS=("${REGIONS_QUICK[@]}") ;; full) REGIONS=("${REGIONS_FULL[@]}") ;; *) echo "bad -s" >&2; exit 2 ;; esac
+
+gv=$(gatk --version 2>/dev/null | grep -o 'v4[0-9.]*' | head -1 || true)
+[ "$gv" = v4.7.0.0 ] || { echo "run.sh: gatk on PATH is '$gv'; GATK 4.7.0.0 is required for baselines" >&2; exit 2; }
+
+mkdir -p "$OUT/baseline" "$OUT/scantk"
+ARGS=$OUT/arg_file_bams.list
+for b in "${BAMS[@]}"; do echo "-I $b"; done > "$ARGS"
+
+JAVA_OPTS="-Xmx4g -XX:ParallelGCThreads=1 -XX:ConcGCThreads=1 -XX:CICompilerCount=2"
+export REF DBSNP MIN_BQ ARGS OUT SCANTK JAVA_OPTS
+
+one() {  # one <baseline|scantk> <mmq> <region>
+    local who=$1 mmq=$2 reg=$3
+    local tag; tag=mmq$mmq.$(echo "$reg" | tr ':-' '__')
+    local vcf=$OUT/$who/$tag.vcf
+    if [ "$who" = baseline ] && [ -s "$vcf.done" ]; then return 0; fi
+    local cmd=(gatk HaplotypeCaller)
+    [ "$who" = scantk ] && cmd=("$SCANTK" hc)
+    local t0=$SECONDS
+    "${cmd[@]}" --java-options "$JAVA_OPTS" \
+        --arguments_file "$ARGS" \
+        --dont-use-soft-clipped-bases \
+        --dbsnp "$DBSNP" \
+        --minimum-mapping-quality "$mmq" \
+        --min-base-quality-score "$MIN_BQ" \
+        --emit-ref-confidence NONE \
+        -L "$reg" \
+        -R "$REF" \
+        -O "$vcf" > "$OUT/$who/$tag.log" 2>&1 \
+        || { echo "FAIL $who $tag (see $OUT/$who/$tag.log)"; return 0; }
+    echo "$((SECONDS - t0))" > "$vcf.done"
+}
+export -f one
+
+jobs=()
+for m in $MMQS; do for r in "${REGIONS[@]}"; do
+    jobs+=("baseline $m $r")
+    [ $BASELINE_ONLY = 1 ] || jobs+=("scantk $m $r")
+done; done
+printf '%s\n' "${jobs[@]}" | xargs -P "$JOBS" -L 1 bash -c 'one "$@"' _
+
+[ $BASELINE_ONLY = 1 ] && { echo "$NAME: baselines in $OUT/baseline"; exit 0; }
+
+fail=0
+printf '%-8s %-6s %-28s %8s %8s  %s\n' set mmq region gatk_s scantk_s result
+for m in $MMQS; do for r in "${REGIONS[@]}"; do
+    tag=mmq$m.$(echo "$r" | tr ':-' '__')
+    a=$OUT/baseline/$tag.vcf; b=$OUT/scantk/$tag.vcf
+    if [ -s "$a.done" ] && [ -s "$b.done" ]; then
+        res=$(python3 "$HERE/vcf_records_equal.py" "$a" "$b" | head -1)
+    else
+        res="MISSING OUTPUT"
+    fi
+    case $res in identical*) ;; *) fail=1 ;; esac
+    printf '%-8s %-6s %-28s %8s %8s  %s\n' "$NAME" "$m" "$r" "$(cat "$a.done" 2>/dev/null || echo -)" "$(cat "$b.done" 2>/dev/null || echo -)" "$res"
+done; done
+[ $fail = 0 ] && echo "$NAME: PASS" || { echo "$NAME: FAIL"; exit 1; }
