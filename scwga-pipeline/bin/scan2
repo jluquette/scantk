@@ -600,10 +600,17 @@ def check_shapeit(shapeit_panel):
 
 
 def eagle_refpanel_files(eagle_refpanel):
-    chrs = [ 'chr' + str(chrom) for chrom in list(range(1,23)) + [ 'X' ] ]
+    """Map chromosome names to the panel's per-chromosome BCFs, named
+    <chrom>[._]*.bcf with <chrom> = chrN or N (e.g., chr22_GRCh38.genotypes.bcf
+    or chr22.1000GP_Phase3.b37.bcf). Each BCF is keyed by both chrN and N so
+    the panel works with hg38 (chr22) and hs37d5 (22) references. Chromosomes
+    without a BCF are left out."""
     files = {}
-    for s in chrs:
-        files[s] = os.path.join(eagle_refpanel, '{0}_GRCh38.genotypes.bcf'.format(s))
+    for n in [ str(chrom) for chrom in range(1,23) ] + [ 'X' ]:
+        hits = sorted(glob.glob(os.path.join(eagle_refpanel, 'chr' + n + '[._]*.bcf'))) + \
+               sorted(glob.glob(os.path.join(eagle_refpanel, n + '[._]*.bcf')))
+        if len(hits) > 0:
+            files['chr' + n] = files[n] = hits[0]
     return files
 
 
@@ -619,6 +626,8 @@ def check_eagle(eagle_refpanel, eagle_genmap):
     if not os.path.exists(eagle_genmap):
         error("Provided Eagle genmap file does not exist: " + eagle_genmap)
 
+    if len(eagle_refpanel) == 0:
+        error("no chrN*.bcf or N*.bcf files found in the Eagle reference panel")
     for f in eagle_refpanel.values():
         readable_file(f)
         readable_file(f + '.csi')
