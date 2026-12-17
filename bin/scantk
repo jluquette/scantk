@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+# scantk: command dispatcher.
+#
+#   scantk hc [--java-options "..."] <HaplotypeCaller-style arguments>
+#   scantk version
+#   scantk help
+#
+# Java tools run on GATK's framework. GATK is an external dependency pinned to
+# one version; the jar is found in this order:
+#   1. $SCANTK_GATK_JAR
+#   2. the gatk-package-*-local.jar next to the `gatk` launcher on PATH
+#      (conda's bin/gatk is a link into share/gatk4-<version>/)
+set -euo pipefail
+
+GATK_REQUIRED=4.7.0.0
+
+resolve() {  # portable readlink -f
+    local f=$1
+    while [ -L "$f" ]; do
+        local t; t=$(readlink "$f")
+        case $t in /*) f=$t ;; *) f=$(dirname "$f")/$t ;; esac
+    done
+    (cd "$(dirname "$f")" && printf '%s/%s\n' "$(pwd -P)" "$(basename "$f")")
+}
+
+ROOT=$(dirname "$(dirname "$(resolve "${BASH_SOURCE[0]}")")")
+HC_JAR=${SCANTK_HC_JAR:-$ROOT/build/scantk-hc.jar}
+
+die() { echo "scantk: $*" >&2; exit 2; }
+
+find_gatk_jar() {
+    if [ -n "${SCANTK_GATK_JAR:-}" ]; then
+        [ -f "$SCANTK_GATK_JAR" ] || die "SCANTK_GATK_JAR=$SCANTK_GATK_JAR does not exist"
+        echo "$SCANTK_GATK_JAR"; return
+    fi
+    local g; g=$(command -v gatk) || die "GATK $GATK_REQUIRED not found: put its gatk launcher on PATH or set SCANTK_GATK_JAR"
+    local d; d=$(dirname "$(resolve "$g")")
+    local j; j=$(ls -t "$d"/gatk-package-*-local.jar 2>/dev/null | head -1)
+    [ -n "$j" ] || die "no gatk-package-*-local.jar next to $(resolve "$g")"
+    echo "$j"
+}
+
+# GATK's own launcher runs its jar with `java -jar`, which applies the jar's
+# Add-Opens manifest entries; with -cp they must be passed explicitly.
+add_opens() {
+    unzip -p "$1" META-INF/MANIFEST.MF | tr -d '\r' \
+        | awk '/^Add-Opens:/ {f=1; sub(/^Add-Opens: ?/, ""); printf "%s", $0; next}
+               f && /^ / {sub(/^ /, ""); printf "%s", $0; next}
+               f {exit}' \
+        | tr ' ' '\n' | awk 'NF {printf "--add-opens=%s=ALL-UNNAMED\n", $0}'
+}
+
+run_java() {  # run_java <main class> [--java-options "..."] args...
+    local main=$1; shift
+    local user_opts=""
+    if [ "${1:-}" = "--java-options" ]; then user_opts=$2; shift 2; fi
+    [ -f "$HC_JAR" ] || die "$HC_JAR not built: run 'make' in $ROOT"
+    local gj; gj=$(find_gatk_jar)
+    local opens; opens=$(add_opens "$gj")
+    # Same system properties as GATK's launcher for a local jar.
+    # shellcheck disable=SC2086
+    exec "${JAVA:-java}" \
+        -Dsamjdk.use_async_io_read_samtools=false \
+        -Dsamjdk.use_async_io_write_samtools=true \
+        -Dsamjdk.use_async_io_write_tribble=false \
+        -Dsamjdk.compression_level=2 \
+        $opens $user_opts \
+        -cp "$HC_JAR:$gj" "$main" "$@"
+}
+
+cmd=${1:-help}; [ $# -gt 0 ] && shift
+case $cmd in
+    hc)
+        run_java io.github.jluquette.scantk.hc.ScantkMain ScantkHC "$@" ;;
+    version|--version)
+        echo "scantk (development)"
+        echo "requires GATK $GATK_REQUIRED; using $(find_gatk_jar 2>/dev/null || echo 'none found')" ;;
+    --print-gatk-jar)
+        find_gatk_jar ;;
+    help|-h|--help)
+        sed -n '2,13p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' ;;
+    *)
+        die "unknown command '$cmd' (try: scantk help)" ;;
+esac

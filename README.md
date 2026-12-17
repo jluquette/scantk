@@ -1,0 +1,44 @@
+# scantk
+
+Tools for SCAN2 somatic mutation calling in single cells.
+
+scantk is where SCAN2's heavy computation is moving: fast command-line tools
+for each step, with the R package [r-scan2](https://github.com/jluquette/r-scan2)
+kept for plotting, quality control and exploration. The SCAN2 pipeline will
+also move here.
+
+**Status: early development.** Nothing here is ready for production use.
+
+## Tools
+
+| Command | What it does | Status |
+|---|---|---|
+| `scantk hc` | Variant discovery for SCAN2. Replaces GATK HaplotypeCaller in the pipeline's cross-sample panel and call_mutations steps; output must be identical to GATK HaplotypeCaller run with SCAN2's arguments. | baseline: GATK's engine, unchanged |
+
+## Requirements
+
+- Java 17 or later
+- GATK **4.7.0.0** exactly (for example `conda install -c bioconda gatk4==4.7.0.0`).
+  `scantk hc` uses GATK's engine and refuses any other version, because its
+  output is only tested against this one. GATK is found through the `gatk`
+  launcher on `PATH`, or set `SCANTK_GATK_JAR` to its `gatk-package-*-local.jar`.
+
+## Build
+
+```bash
+make
+```
+
+This compiles the Java tools with `javac` against the GATK jar and writes
+`build/scantk-hc.jar`. No other downloads are needed.
+
+## Usage
+
+```bash
+bin/scantk hc [--java-options "-Xmx8g"] -R ref.fa -I cell.bam -I bulk.bam -L 22 -O out.vcf.gz [HaplotypeCaller arguments]
+bin/scantk version
+```
+
+## License
+
+See [LICENSE](LICENSE).

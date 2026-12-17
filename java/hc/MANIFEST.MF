@@ -1,0 +1,3 @@
+Implementation-Title: scantk
+Implementation-Version: development
+Toolkit-Short-Name: scantk
