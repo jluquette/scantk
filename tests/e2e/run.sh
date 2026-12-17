@@ -56,6 +56,9 @@ for m in 60 1; do
     printf '%-8s %8s  %s\n' $m "$(cat gatk$m.secs)/$(cat scantk.secs)" "$res"
 done
 echo "gatk/scantk seconds per run; all three ran at once, ${total} s in all"
-grep -h "PairHMM implementation\|Falling back\|Using.*PairHMM" gatk60.log | head -2 | sed 's/^[0-9:. ]*INFO *//; s/^[0-9:. ]*WARN *//' || true
+echo "GATK's PairHMM:"
+grep -h "PairHMM implementation\|Falling back\|Using.*PairHMM" gatk60.log | head -2 | sed 's/^[0-9:. ]*[A-Z]* *[A-Za-z]* - /  /' || true
+echo "scantk's PairHMM:"
+grep -h "scantk hc: .*PairHMM\|keeping it" scantk.log | sort -u | sed 's/^[0-9:. ]*[A-Z]* *[A-Za-z]* - scantk hc: /  /' || true
 if [ $status -eq 0 ]; then echo "e2e: PASS"; else echo "e2e: FAIL"; fi
 exit $status
