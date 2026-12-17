@@ -73,7 +73,11 @@ if [ "x$analysis" == "xmakepanel" ]; then
     echo "GATK (MMQ >= 60)"
     writeline "panel" "gather_mmq60" "1" "$sd/gatk/concat_benchmark.mmq60.tsv"
     for region in $analysis_regions; do
-        writeline "panel" "haplotypecaller_mmq60" "$region" "$sd/gatk/scatter_benchmark.mmq60.region_${region}.tsv"
+        if [ "x$gatk" == "xscantk_joint" ]; then
+            writeline "panel" "scantk_hc" "$region" "$sd/gatk/scatter_benchmark.scantk.region_${region}.tsv"
+        else
+            writeline "panel" "haplotypecaller_mmq60" "$region" "$sd/gatk/scatter_benchmark.mmq60.region_${region}.tsv"
+        fi
     done
 
     echo "Make panel"
@@ -81,6 +85,19 @@ if [ "x$analysis" == "xmakepanel" ]; then
     writeline "panel" "makepanel" "1" "$sd/panel/benchmark_make_panel.txt"
 
 elif [ "x$analysis" == "xcall_mutations" ]; then
+    crev=$(cat $sd/scan.yaml | shyaml get-value crev False)
+    if [ "x$crev" == "xTrue" ]; then
+        echo "CREV files"
+        for id in $(cat $sd/scan.yaml | shyaml keys bam_map); do
+            writeline "crev" "crev_make" "$id" "$sd/crev/${id}.benchmark.txt"
+        done
+    fi
+    if [ "x$gatk" == "xscantk_joint" ]; then
+        echo "scantk hc (MAPQ >= 1 and >= 60 in one run)"
+        for region in $analysis_regions; do
+            writeline "gatk" "scantk_hc" "$region" "$sd/gatk/scatter_benchmark.scantk.region_${region}.tsv"
+        done
+    fi
     for mmq in 1 60; do
         echo "GATK (MMQ >= ${mmq})"
         for region in $analysis_regions; do

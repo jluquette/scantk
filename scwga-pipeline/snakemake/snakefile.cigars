@@ -4,19 +4,23 @@ rule cigar_scatter:
     input:
         sites="call_mutations/mmq60.tab.gz",
         sitesidx="call_mutations/mmq60.tab.gz.tbi",
-        bam=lambda wildcards: config['bam_map'][wildcards.sample]
+        bam=lambda wildcards: reads_input(wildcards.sample)
     output:
         tab=temp("call_mutations/{sample}/cigars.{chr}.tab")
     benchmark:
         "call_mutations/{sample}/benchmark_cigars.{chr}.txt"
     params:
-        chrom="{chr}"
+        chrom="{chr}",
+        reads=lambda wildcards: reads_path(wildcards.sample)
     resources:
         mem_mb=250
-    shell:
-        """
-        {config[scripts]}/count_cigars.py {input.bam} {input.sites} {output.tab} --chrom {params.chrom}
-        """
+    run:
+        # With --crev, scantk count-cigars (the same counts, in C) reads the
+        # CREV: pysam cannot load htslib's crev: plugin.
+        if use_crev:
+            shell("scantk count-cigars -T {config[ref]} '{params.reads}' {input.sites} {output.tab} --chrom {params.chrom}")
+        else:
+            shell("{config[scripts]}/count_cigars.py {input.bam} {input.sites} {output.tab} --chrom {params.chrom}")
 
 
 # Concatenate and zip/index

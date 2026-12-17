@@ -1,0 +1,157 @@
+#!/usr/bin/env bash
+# CREV checks (a few seconds), run by `make test` and in CI:
+#
+#   tests/crev/run.sh [OUTDIR]
+#
+# On the bundled NA12878 slice (tests/data/na12878):
+#   1. scantk crev make for each BAM, once as usual and once with ZIP64 records
+#      forced (real CREVs pass 4 GB); Python's zipfile reads both and finds
+#      every member stored, and the forced ones carry ZIP64 records.
+#   2. The reads the scheme keeps from the BAM come back from each CREV with
+#      every field equal through htsjdk (scantk gatk PrintReads), and through
+#      samtools with scantk's crev: plugin except htslib's TLEN tie (below).
+#      The samtools checks (2, 3) are skipped, with a message, when samtools'
+#      htslib has no plugin support.
+#   3. samtools depth and the binned-counts read selection give identical
+#      output from the BAMs and from the CREVs (the SCAN2 pipeline's commands).
+#   4. scantk count-cigars gives output identical to SCAN2's count_cigars.py,
+#      from the BAMs and from the CREVs (skipped if python3 lacks pysam).
+# Needs samtools and python3 on PATH, and `make` run first. Exits 1 on failure.
+set -euo pipefail
+
+ROOT=$(cd "$(dirname "$0")/../.." && pwd)
+DATA=$ROOT/tests/data/na12878
+OUT=${1:-$ROOT/build/crev-test}
+SCANTK=$ROOT/bin/scantk
+REF=$DATA/ref22.fa.gz
+REGION=22:25300001-25325000
+rm -rf "$OUT" && mkdir -p "$OUT"
+cd "$OUT"
+export HTS_PATH; HTS_PATH=$("$SCANTK" crev htspath)
+
+status=0
+check() {  # check NAME A B: A and B (files) must be identical
+    if cmp -s "$2" "$3"; then
+        printf '  %-44s identical (%s lines)\n' "$1" "$(wc -l < "$2" | tr -d ' ')"
+    else
+        printf '  %-44s DIFFERENT: %s %s\n' "$1" "$2" "$3"
+        status=1
+    fi
+}
+
+samples=(Bulk_NA12878 PTA_NA12878_C1 SCMDA_NA12878_C1)
+echo "crev make"
+for s in "${samples[@]}"; do
+    "$SCANTK" crev make -T "$REF" -o $s.crev "$DATA/$s.bam" 2> $s.make.log
+    SCANTK_CREV_FORCE_ZIP64=1 "$SCANTK" crev make -T "$REF" -o $s.z64.crev "$DATA/$s.bam" 2> $s.z64.make.log
+    echo "  $(tail -1 $s.make.log)"
+done
+
+echo "ZIP structure (Python zipfile)"
+python3 - "${samples[@]}" <<'EOF' || status=1
+import json, struct, sys, zipfile
+ok = True
+for s in sys.argv[1:]:
+    for f, want64 in ((s + '.crev', False), (s + '.z64.crev', True)):
+        with zipfile.ZipFile(f) as z:
+            names = z.namelist()
+            if names != ['manifest.json', 'reads.cram.crai', 'reads.cram']:
+                print('  %s: members %s' % (f, names)); ok = False
+            for i in z.infolist():
+                if i.compress_type != zipfile.ZIP_STORED:
+                    print('  %s: %s is compressed' % (f, i.filename)); ok = False
+                has64 = False
+                x = i.extra
+                while len(x) >= 4:
+                    hid, ln = struct.unpack('<HH', x[:4])
+                    has64 |= hid == 1
+                    x = x[4 + ln:]
+                if has64 != want64:
+                    print('  %s: %s ZIP64 record %s' % (f, i.filename, has64)); ok = False
+            if z.testzip() is not None:
+                print('  %s: CRC error' % f); ok = False
+            m = json.loads(z.read('manifest.json'))
+            if m['format'] != 'crev' or m['scheme'] != 'K':
+                print('  %s: bad manifest' % f); ok = False
+print('  %d files: members stored, CRCs good, ZIP64 records where forced' % (2 * len(sys.argv[1:])) if ok else '  FAILED')
+sys.exit(0 if ok else 1)
+EOF
+
+echo "reads through htsjdk (scantk gatk PrintReads) vs samtools' filter of the BAM"
+for s in "${samples[@]}"; do
+    samtools view -F 0x704 -q 1 --keep-tag RG "$DATA/$s.bam" > $s.bam.sam
+    for c in $s.crev $s.z64.crev; do
+        "$SCANTK" gatk PrintReads --java-options "-Xmx1g -XX:ParallelGCThreads=1" -R "$REF" -L 22 \
+            --disable-sequence-dictionary-validation true -I "crev:$PWD/$c!/reads.cram" -O $c.htsjdk.sam > $c.htsjdk.log 2>&1 \
+            || { echo "  $c: PrintReads failed; see $OUT/$c.htsjdk.log"; status=1; continue; }
+        samtools view $c.htsjdk.sam > $c.htsjdk.body
+        check "$c" $s.bam.sam $c.htsjdk.body
+    done
+done
+
+# Inputs as the SCAN2 pipeline names them: BAM paths, and CREV URLs.
+bams=(); crevs=()
+for s in "${samples[@]}"; do bams+=("$DATA/$s.bam"); crevs+=("$("$SCANTK" crev url $s.crev)"); done
+printf '%s\n' "${bams[@]}" > bams.txt
+printf '%s\n' "${crevs[@]}" > crevs.txt
+
+# samtools reads CREVs through scantk's plugin only if its htslib was built
+# with plugin support (plugins=yes in samtools --version); Homebrew's is not.
+if samtools --version | grep -q 'plugins=yes'; then
+
+# htslib's CRAM decoder breaks one TLEN tie differently from its encoder (and
+# from htsjdk): when both mates start at the same position but end apart, the
+# sign can come back flipped. Nothing the pipeline runs through htslib uses
+# TLEN (depth, binned counts, CIGAR counts), so the check allows exactly that.
+echo "reads through htslib (samtools with the crev: plugin) vs samtools' filter of the BAM"
+for s in "${samples[@]}"; do
+    for c in $s.crev $s.z64.crev; do
+        samtools view -T "$REF" --input-fmt-option decode_md=0 "$("$SCANTK" crev url $c)" > $c.sam
+        res=$(paste $s.bam.sam $c.sam | awk -F'\t' '
+            { n = NF / 2
+              if (n != int(n)) { other++; next }
+              for (i = 1; i <= n; i++) if ($i != $(i + n)) {
+                  if (i == 9 && $i == -$(i + n) && $7 == "=" && $8 == $4) tlen++; else other++ } }
+            END { printf "%d %d", tlen, other }')
+        if [ "$(wc -l < $s.bam.sam)" != "$(wc -l < $c.sam)" ] || [ "${res#* }" != 0 ]; then
+            printf '  %-44s DIFFERENT (%s fields)\n' "$c" "${res#* }"; status=1
+        else
+            printf '  %-44s identical except TLEN sign of %s same-start mates\n' "$c" "${res% *}"
+        fi
+    done
+done
+
+# The SCAN2 pipeline's read selections (snakefile.depth_profile).
+echo "samtools depth"
+for f in bams crevs; do
+    samtools depth -a -f $f.txt --reference "$REF" -r $REGION --min-MQ 60 \
+        --excl-flags UNMAP,SECONDARY,QCFAIL,DUP,SUPPLEMENTARY > $f.depth
+done
+check "depth, all samples" bams.depth crevs.depth
+echo "binned counts read selection"
+for i in "${!samples[@]}"; do
+    samtools view -f 2 -F 3856 --min-MQ 60 "${bams[$i]}" 22 | awk '{print $3, $4}' > ${samples[$i]}.bam.starts
+    samtools view -f 2 -F 3856 --min-MQ 60 --reference "$REF" "${crevs[$i]}" 22 | awk '{print $3, $4}' > ${samples[$i]}.crev.starts
+    check "${samples[$i]}" ${samples[$i]}.bam.starts ${samples[$i]}.crev.starts
+done
+
+else
+    echo "samtools through the crev: plugin: SKIPPED (this samtools' htslib has no plugin support)"
+fi
+
+echo "count-cigars (sites: the slice's dbSNP records)"
+if python3 -c 'import pysam' 2> /dev/null; then
+    for i in "${!samples[@]}"; do
+        s=${samples[$i]}
+        python3 "$ROOT/scwga-pipeline/scripts/count_cigars.py" "${bams[$i]}" "$DATA/dbsnp.vcf.gz" $s.py.cigars --chrom 22
+        "$SCANTK" count-cigars "${bams[$i]}" "$DATA/dbsnp.vcf.gz" $s.bam.cigars --chrom 22
+        "$SCANTK" count-cigars -T "$REF" "${crevs[$i]}" "$DATA/dbsnp.vcf.gz" $s.crev.cigars --chrom 22
+        check "$s: script vs C on BAM" $s.py.cigars $s.bam.cigars
+        check "$s: script vs C on CREV" $s.py.cigars $s.crev.cigars
+    done
+else
+    echo "  skipped: python3 has no pysam"
+fi
+
+if [ $status -eq 0 ]; then echo "crev: PASS"; else echo "crev: FAIL"; fi
+exit $status
