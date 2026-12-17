@@ -2,7 +2,8 @@
 #
 #   Rscript compare_rda.R A.rda B.rda [IGNORE ...]
 #
-# Prints "identical" when every object is identical(). Otherwise prints each
+# Prints "identical" when every object is identical() (or serializes to the
+# same bytes, for objects holding environments). Otherwise prints each
 # differing component (S4 slot, list element or data frame column, one level
 # down, then the next level for the first differing one) with all.equal()'s
 # summary, and exits 1. Components named in IGNORE (e.g. "@config" or
@@ -24,9 +25,13 @@ parts <- function(x) {
     } else NULL
 }
 
+# identical() compares environments (in model fits, formulas) by address,
+# and every load() makes new ones; their serialized bytes hold their contents.
+same <- function(x, y) identical(x, y) || identical(serialize(x, NULL), serialize(y, NULL))
+
 bad <- FALSE
 report <- function(path, x, y, depth) {
-    if (identical(x, y)) return(invisible(TRUE))
+    if (same(x, y)) return(invisible(TRUE))
     px <- parts(x); py <- parts(y)
     if (depth < 3 && !is.null(px) && !is.null(py) && identical(names(px), names(py))) {
         for (n in names(px)) report(paste0(path, n), px[[n]], py[[n]], depth + 1)
