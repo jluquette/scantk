@@ -7,8 +7,11 @@
 #   1. scantk crev make for each BAM, once as usual and once with ZIP64 records
 #      forced (real CREVs pass 4 GB); Python's zipfile reads both and finds
 #      every member stored, and the forced ones carry ZIP64 records.
-#   2. samtools, through scantk's crev: plugin, reads from each CREV exactly
-#      the reads the scheme keeps from the BAM, every field equal.
+#   2. The reads the scheme keeps from the BAM come back from each CREV with
+#      every field equal through htsjdk (scantk gatk PrintReads), and through
+#      samtools with scantk's crev: plugin except htslib's TLEN tie (below).
+#      The samtools checks (2, 3) are skipped, with a message, when samtools'
+#      htslib has no plugin support.
 #   3. samtools depth and the binned-counts read selection give identical
 #      output from the BAMs and from the CREVs (the SCAN2 pipeline's commands).
 #   4. scantk count-cigars gives output identical to SCAN2's count_cigars.py,
@@ -86,6 +89,16 @@ for s in "${samples[@]}"; do
     done
 done
 
+# Inputs as the SCAN2 pipeline names them: BAM paths, and CREV URLs.
+bams=(); crevs=()
+for s in "${samples[@]}"; do bams+=("$DATA/$s.bam"); crevs+=("$("$SCANTK" crev url $s.crev)"); done
+printf '%s\n' "${bams[@]}" > bams.txt
+printf '%s\n' "${crevs[@]}" > crevs.txt
+
+# samtools reads CREVs through scantk's plugin only if its htslib was built
+# with plugin support (plugins=yes in samtools --version); Homebrew's is not.
+if samtools --version | grep -q 'plugins=yes'; then
+
 # htslib's CRAM decoder breaks one TLEN tie differently from its encoder (and
 # from htsjdk): when both mates start at the same position but end apart, the
 # sign can come back flipped. Nothing the pipeline runs through htslib uses
@@ -109,10 +122,6 @@ for s in "${samples[@]}"; do
 done
 
 # The SCAN2 pipeline's read selections (snakefile.depth_profile).
-bams=(); crevs=()
-for s in "${samples[@]}"; do bams+=("$DATA/$s.bam"); crevs+=("$("$SCANTK" crev url $s.crev)"); done
-printf '%s\n' "${bams[@]}" > bams.txt
-printf '%s\n' "${crevs[@]}" > crevs.txt
 echo "samtools depth"
 for f in bams crevs; do
     samtools depth -a -f $f.txt --reference "$REF" -r $REGION --min-MQ 60 \
@@ -125,6 +134,10 @@ for i in "${!samples[@]}"; do
     samtools view -f 2 -F 3856 --min-MQ 60 --reference "$REF" "${crevs[$i]}" 22 | awk '{print $3, $4}' > ${samples[$i]}.crev.starts
     check "${samples[$i]}" ${samples[$i]}.bam.starts ${samples[$i]}.crev.starts
 done
+
+else
+    echo "samtools through the crev: plugin: SKIPPED (this samtools' htslib has no plugin support)"
+fi
 
 echo "count-cigars (sites: the slice's dbSNP records)"
 if python3 -c 'import pysam' 2> /dev/null; then
