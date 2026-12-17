@@ -1,0 +1,13 @@
+#ifndef SCANTK_TOOLS_H
+#define SCANTK_TOOLS_H
+
+#ifndef SCANTK_VERSION
+#define SCANTK_VERSION "development"
+#endif
+
+void tool_err(const char *tool, const char *fmt, ...);
+
+int crev_make_main(int argc, char **argv);
+int count_cigars_main(int argc, char **argv);
+
+#endif

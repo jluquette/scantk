@@ -1,0 +1,26 @@
+/* scantk-tools: scantk's C programs, run through bin/scantk. */
+#include <stdarg.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "../crev/hfile_backend.h"
+#include "tools.h"
+
+void tool_err(const char *tool, const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    fprintf(stderr, "scantk %s: ", tool);
+    vfprintf(stderr, fmt, ap);
+    fputc('\n', stderr);
+    va_end(ap);
+}
+
+int main(int argc, char **argv)
+{
+    crev_register();   /* crev: URLs work without the htslib plugin */
+    if (argc >= 2 && strcmp(argv[1], "crev-make") == 0) return crev_make_main(argc - 1, argv + 1);
+    if (argc >= 2 && strcmp(argv[1], "count-cigars") == 0) return count_cigars_main(argc - 1, argv + 1);
+    fprintf(stderr, "Usage: scantk-tools crev-make|count-cigars ...\n");
+    return 2;
+}

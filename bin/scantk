@@ -2,6 +2,10 @@
 # scantk: command dispatcher.
 #
 #   scantk hc [--java-options "..."] <HaplotypeCaller-style arguments>
+#   scantk crev make [-@ THREADS] -T REF.fa -o OUT.crev IN.bam
+#   scantk crev url FILE.crev       print the crev: URL htslib programs read
+#   scantk crev htspath             print an HTS_PATH that loads the crev: plugin
+#   scantk count-cigars ...         SCAN2's count_cigars.py, reading CREVs too
 #   scantk version
 #   scantk help
 #
@@ -88,6 +92,23 @@ cmd=${1:-help}; [ $# -gt 0 ] && shift
 case $cmd in
     hc)
         run_java io.github.jluquette.scantk.hc.ScantkMain ScantkHC "$@" ;;
+    crev)
+        sub=${1:-}; [ $# -gt 0 ] && shift
+        case $sub in
+            make)
+                [ -x "$ROOT/build/scantk-tools" ] || die "$ROOT/build/scantk-tools not built: run 'make' in $ROOT"
+                exec "$ROOT/build/scantk-tools" crev-make "$@" ;;
+            url)  # reads plus an explicit index: htslib does not look inside URLs for one
+                [ $# -eq 1 ] || die "usage: scantk crev url FILE.crev"
+                f=$(cd "$(dirname "$1")" && pwd -P)/$(basename "$1")
+                echo "crev:$f!/reads.cram##idx##crev:$f!/reads.cram.crai" ;;
+            htspath)  # the plugin's directory, then htslib's own plugins
+                echo "$ROOT/build:${HTS_PATH:-}" ;;
+            *) die "usage: scantk crev make|url|htspath ..." ;;
+        esac ;;
+    count-cigars)
+        [ -x "$ROOT/build/scantk-tools" ] || die "$ROOT/build/scantk-tools not built: run 'make' in $ROOT"
+        exec "$ROOT/build/scantk-tools" count-cigars "$@" ;;
     version|--version)
         echo "scantk (development)"
         echo "requires GATK $GATK_REQUIRED; using $(find_gatk_jar 2>/dev/null || echo 'none found')" ;;
@@ -96,7 +117,7 @@ case $cmd in
     _test)  # unit tests (make test); not a user command
         SCANTK_EXTRA_CP=$ROOT/build/test-classes run_java io.github.jluquette.scantk.hc.TestMain test "$@" ;;
     help|-h|--help)
-        sed -n '2,13p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' ;;
+        sed -n '2,17p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' ;;
     *)
         die "unknown command '$cmd' (try: scantk help)" ;;
 esac
