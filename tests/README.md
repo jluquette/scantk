@@ -42,5 +42,8 @@ its own) gives different records on every region of this set.
 | `lodato_b37` | 12 samples (3 bulks, 9 MDA neurons), 3 brains | hs37d5, chr22 | a panel-sized joint call |
 | `hg38_downsample` | h25 + hunamp, at most 3 reads per alignment start | hg38, chr22 | forces GATK's downsampler to draw random numbers; with `-1`, checks each engine keeps its own random state |
 
-Quick mode uses three 200 kb regions per set; full mode uses 1 Mb regions
-(for the hg38 sets, all 34 analysis regions of the pipeline run).
+Quick mode uses two or three 200 kb regions per set. Full mode uses all 34
+1 Mb analysis regions of the hg38 pipeline run for the hg38 sets, six 200 kb
+regions for `lodato_b37` (12 samples are slow), and three 1 Mb regions for
+`hg38_downsample`. Each set is sized to finish within about an hour with
+GATK baselines cached; keep new sets within that.
