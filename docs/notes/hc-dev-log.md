@@ -95,3 +95,64 @@ all three runs at once. The reference is GATK on the machine running the test
 keeps contig 22 at full length with N outside a 45 kb window; GATK calls
 identically on the slices and the full files. Each unit test was checked to
 fail on a deliberately broken copy of the code it tests.
+
+## S7: native PairHMM, exact phase (2026-12-17)
+
+**Design.** `NativePairHMM` extends GATK's `LoglessPairHMM` and replaces only
+`computeLog10Likelihoods`. Java keeps everything outside the grid, using GATK's
+own code: transition probabilities, match/mismatch priors (with the tristate
+correction), the initial deletion row and the final log10 (so `Math.log10` is
+the same JVM's). C (`java/hc/native/pairhmm.c`, JNI) fills the grid and returns
+each haplotype's final sum, with the same operations in the same order;
+compiled with `-ffp-contract=off` and no fast-math, so no fused multiply-add.
+On arm64 it computes 4 haplotypes at once (two float64x2 streams, so the serial
+deletion chain along a row does not stall the vector unit); elsewhere a scalar
+loop. It is swapped in by reflection (`PairHMMLikelihoodCalculationEngine.pairHMM`)
+only when GATK itself chose `LoglessPairHMM`: on machines where GATK uses its
+AVX PairHMM, scantk keeps it, so scantk always matches GATK on the machine it
+runs on. `-Dscantk.pairhmm=gatk` turns it off.
+
+**Rosetta (decision, logged while Joe reviewed PR 6).** The conda environment
+used for all earlier runs (`env-scan2orig`) is `osx-64`: its Java, `make` and
+`samtools` run under Rosetta. Earlier exactness results stand (GATK and scantk
+always shared the JVM), but earlier timings are Rosetta timings. With Joe's
+permission (2026-12-17) I installed conda-forge openjdk 17.0.21.1
+(`h76c2db1_18`, osx-arm64; the same Zulu build) in `env-jdk-arm`. S7 is
+measured on it, with GATK re-run on it as the reference; GATK on x86 and arm64
+Java is compared too, since `Math` intrinsics may round differently.
+
+**Unit test** (`native-pairhmm`, about 4 s on arm64): 3,000 random calls through
+`computeLog10Likelihoods`, `NativePairHMM` vs `LoglessPairHMM`: 89,435
+likelihoods with identical bits, among them 4,142 zero sums (log10 = -inf,
+which GATK accepts) and 133 subnormal sums; also scalar vs vector C on every
+call. Checked to fail on a build with fused multiply-add (a last-digit
+difference at trial 30) and on an arm64 build without NEON.
+
+**End-to-end** on arm64: identical 68 and 73 records; scantk 8 s, GATK 7 + 13 s.
+
+**Quick harness on arm64** (all four sets, one pass, GATK re-run on the same
+arm64 Java as the reference): 22/22 identical (hg38call 6, hg38panel 6,
+hg38ds 4, lodato 6). Rough times with the four sets running at once: Lodato
+regions 94/149/227 s for scantk against 325/516/927 s for GATK's two runs.
+
+**S7 timing and memory (idle machine, 2026-12-17).** Same regions and settings
+as S5 (`-Xmx4g`, one GC thread). Seconds; GATK is MAPQ 60 + MAPQ 1 (two
+runs); scantk is one pass, 3 runs each (mean, range). Peak RSS from
+`/usr/bin/time -l`; live heap = largest heap occupancy after a GC (GC log).
+
+| Region | GATK, Rosetta Java | GATK, arm64 Java | scantk S4, arm64 | scantk S7 (NEON), arm64 |
+|---|---|---|---|---|
+| hg38 1 Mb (2 samples) | 83 + 95 = 178 | 51 + 59 = 110 | 104 (98-110) | **61** (61-61) |
+| Lodato 200 kb (12 samples) | 184 + 203 = 387 | 111 + 124 = 235 | 217 (202-243) | **89** (88-89) |
+
+- S7 vs GATK on the same arm64 Java: 1.8x (hg38), 2.65x (Lodato); vs the
+  Rosetta GATK used so far: 2.9x and 4.4x. NEON alone (S7 vs S4): 1.7x, 2.45x,
+  as expected from PairHMM's share of the profile (42%, 65%).
+- arm64 Java alone makes GATK 1.6x faster than under Rosetta, and GATK's calls
+  were identical on the two Javas on both regions.
+- Memory: live heap is small: GATK 75-88 MB (hg38) and 145-158 MB (Lodato) per
+  run; scantk's one pass 107-113 MB on both (one engine per threshold). Peak
+  RSS was 0.7-1.25 GB for every program, mostly heap the JVM grew into under
+  -Xmx4g rather than needed; S7 does not change memory use. Next: the smallest
+  -Xmx with identical output.
+- All 24 scantk outputs identical to GATK on the arm64 Java.

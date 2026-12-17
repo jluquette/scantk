@@ -241,6 +241,7 @@ public final class ScantkHC extends AssemblyRegionWalker {
                     header,
                     new CachingIndexedFastaSequenceFile(referenceArguments.getReferenceSpecifier()),
                     annotatorEngine);
+            NativePairHMM.install(b.engine);
             b.writer = b.engine.makeVCFWriter(b.path, dict, createOutputVariantIndex, createOutputVariantMD5,
                     outputSitesOnlyVCFs);
             b.engine.writeHeader(b.writer, dict, getDefaultToolVCFHeaderLines());

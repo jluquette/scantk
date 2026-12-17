@@ -67,9 +67,15 @@ run_java() {  # run_java <main class> <tool> args...
     [ -f "$HC_JAR" ] || die "$HC_JAR not built: run 'make' in $ROOT"
     local gj; gj=$(find_gatk_jar)
     local opens; opens=$(add_opens "$gj")
+    # scantk's native PairHMM, if built (make); without it GATK's own is used.
+    local native=""
+    for f in "$ROOT/build/libscantkhc.dylib" "$ROOT/build/libscantkhc.so"; do
+        [ -f "$f" ] && native="-Dscantk.native.lib=$f" && break
+    done
     # Same system properties as GATK's launcher for a local jar.
     # shellcheck disable=SC2086
     exec "${JAVA:-java}" \
+        $native \
         -Dsamjdk.use_async_io_read_samtools=false \
         -Dsamjdk.use_async_io_write_samtools=true \
         -Dsamjdk.use_async_io_write_tribble=false \

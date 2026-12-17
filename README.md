@@ -30,7 +30,22 @@ make
 ```
 
 This compiles the Java tools with `javac` against the GATK jar and writes
-`build/scantk-hc.jar`. No other downloads are needed.
+`build/scantk-hc.jar`, and compiles scantk's native PairHMM with `cc` into
+`build/libscantkhc.dylib` (macOS) or `.so` (Linux). No other downloads are
+needed.
+
+**Native PairHMM.** Where GATK has no AVX PairHMM (Apple silicon), it falls
+back to a slow Java one. `scantk hc` then uses its own C PairHMM instead
+(NEON on Apple silicon), which gives the same likelihoods bit for bit, so the
+same calls. Where GATK uses its AVX PairHMM (most Linux servers), `scantk hc`
+keeps it. `--java-options -Dscantk.pairhmm=gatk` keeps GATK's PairHMM
+everywhere.
+
+**On a Mac, use an arm64 Java.** An x86-64 Java (for example from an
+`osx-64` conda environment) runs under Rosetta, which is much slower, and gets
+only the scalar C PairHMM. Run `make` natively too (`/usr/bin/make`, not an
+`osx-64` conda `make`): `cc` builds for the architecture of the program that
+runs it.
 
 ```bash
 make test   # unit tests, seconds

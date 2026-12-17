@@ -1,0 +1,312 @@
+package io.github.jluquette.scantk.hc;
+
+import java.lang.reflect.Field;
+import java.util.List;
+
+import htsjdk.variant.variantcontext.Allele;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
+import org.broadinstitute.hellbender.tools.walkers.haplotypecaller.HaplotypeCallerEngine;
+import org.broadinstitute.hellbender.tools.walkers.haplotypecaller.PairHMMLikelihoodCalculationEngine;
+import org.broadinstitute.hellbender.utils.MathUtils;
+import org.broadinstitute.hellbender.utils.QualityUtils;
+import org.broadinstitute.hellbender.utils.Utils;
+import org.broadinstitute.hellbender.utils.genotyper.LikelihoodMatrix;
+import org.broadinstitute.hellbender.utils.haplotype.Haplotype;
+import org.broadinstitute.hellbender.utils.pairhmm.LoglessPairHMM;
+import org.broadinstitute.hellbender.utils.pairhmm.PairHMM;
+import org.broadinstitute.hellbender.utils.pairhmm.PairHMMInputScoreImputation;
+import org.broadinstitute.hellbender.utils.pairhmm.PairHMMInputScoreImputator;
+import org.broadinstitute.hellbender.utils.pairhmm.PairHMMModel;
+import org.broadinstitute.hellbender.utils.read.GATKRead;
+
+/**
+ * GATK's Java LoglessPairHMM with its dynamic-programming grid computed in C
+ * (java/hc/native/pairhmm.c; NEON on Apple silicon), giving bit-identical
+ * log10 likelihoods.
+ *
+ * Java still computes everything outside the grid, with GATK's own code:
+ * transition probabilities (PairHMMModel.qualToTransProbs), the per-base
+ * match and mismatch priors (QualityUtils, with the tristate correction), the
+ * initial deletion row (2^1020 / haplotype length) and the final log10. C does
+ * only multiplications and additions, in Java's order and without fused
+ * multiply-add, so every intermediate value is the same double.
+ *
+ * Read and haplotype loops, argument checks, result checks and outputs are as
+ * in PairHMM.computeLog10Likelihoods and computeReadLikelihoodGivenHaplotypeLog10.
+ * GATK's haplotype-prefix cache is not used: GATK 4.7.0.0 passes
+ * recacheReadValues = true for every haplotype, so it never takes effect.
+ */
+public final class NativePairHMM extends LoglessPairHMM {
+
+    private static final Logger logger = LogManager.getLogger(NativePairHMM.class);
+
+    /** System property naming the native library; bin/scantk sets it. */
+    static final String LIBRARY_PROPERTY = "scantk.native.lib";
+
+    private static final double INITIAL_CONDITION = loglessConstant("INITIAL_CONDITION");
+    private static final double INITIAL_CONDITION_LOG10 = loglessConstant("INITIAL_CONDITION_LOG10");
+
+    private static Boolean loaded;
+
+    /** Loads the native library once; false (with a warning) if it cannot. */
+    static synchronized boolean load() {
+        if (loaded == null) {
+            final String path = System.getProperty(LIBRARY_PROPERTY);
+            if (path == null) {
+                logger.warn("scantk hc: " + LIBRARY_PROPERTY + " is not set; using GATK's PairHMM");
+                loaded = false;
+            } else {
+                try {
+                    System.load(path);
+                    loaded = true;
+                } catch (final UnsatisfiedLinkError e) {
+                    logger.warn("scantk hc: cannot load the native PairHMM (" + path + "): " + e.getMessage()
+                            + "; using GATK's PairHMM");
+                    loaded = false;
+                }
+            }
+        }
+        return loaded;
+    }
+
+    /** For each haplotype h, the final sum (see pairhmm.c). */
+    static native void sums(byte[] read, double[] pm, double[] px, double[] trans,
+                            byte[] haps, int[] hapStarts, int[] hapLens, double[] d0, double[] out);
+
+    /** Haplotypes computed at once: 4 with NEON, 1 for the scalar build. */
+    static native int lanes();
+
+    /** The scalar loop on one haplotype, for tests on any build. */
+    static native double scalarSum(byte[] read, double[] pm, double[] px, double[] trans, byte[] hap, double d0);
+
+    /** System property: "gatk" keeps GATK's PairHMM even where this one could be used. */
+    static final String CHOICE_PROPERTY = "scantk.pairhmm";
+
+    /**
+     * Puts a NativePairHMM in place of the engine's PairHMM, but only where
+     * GATK chose its Java LoglessPairHMM (as on Apple silicon): where GATK
+     * found its AVX PairHMM, that one is kept, since scantk must match GATK on
+     * the machine it runs on. Returns whether it replaced it.
+     */
+    static boolean install(final HaplotypeCallerEngine engine) {
+        if ("gatk".equals(System.getProperty(CHOICE_PROPERTY))) {
+            logger.info("scantk hc: " + CHOICE_PROPERTY + "=gatk; using GATK's PairHMM");
+            return false;
+        }
+        try {
+            final Field engineField = HaplotypeCallerEngine.class.getDeclaredField("likelihoodCalculationEngine");
+            engineField.setAccessible(true);
+            final Object likelihoods = engineField.get(engine);
+            if (likelihoods == null || likelihoods.getClass() != PairHMMLikelihoodCalculationEngine.class) {
+                return false;
+            }
+            final Field hmmField = PairHMMLikelihoodCalculationEngine.class.getDeclaredField("pairHMM");
+            hmmField.setAccessible(true);
+            final PairHMM gatk = (PairHMM) hmmField.get(likelihoods);
+            if (gatk.getClass() != LoglessPairHMM.class) {
+                logger.info("scantk hc: GATK chose " + gatk.getClass().getSimpleName() + "; keeping it");
+                return false;
+            }
+            if (!load()) {
+                return false;
+            }
+            final NativePairHMM hmm = new NativePairHMM();
+            for (final String name : new String[] {"debugOutputStream", "doNotUseTristateCorrection"}) {
+                final Field f = PairHMM.class.getDeclaredField(name);
+                f.setAccessible(true);
+                f.set(hmm, f.get(gatk));
+            }
+            hmmField.set(likelihoods, hmm);
+            logger.info("scantk hc: using scantk's native PairHMM in place of GATK's Java LoglessPairHMM ("
+                    + (lanes() == 4 ? "NEON, 4 haplotypes at once" : "scalar") + "; identical results)");
+            return true;
+        } catch (final ReflectiveOperationException e) {
+            throw new IllegalStateException("scantk hc: cannot reach GATK's PairHMM", e);
+        }
+    }
+
+    private static double loglessConstant(final String name) {
+        try {
+            final Field f = LoglessPairHMM.class.getDeclaredField(name);
+            f.setAccessible(true);
+            return f.getDouble(null);
+        } catch (final ReflectiveOperationException e) {
+            throw new IllegalStateException("cannot read LoglessPairHMM." + name, e);
+        }
+    }
+
+    /**
+     * Same bookkeeping as PairHMM.initialize, without N2MemoryPairHMM's
+     * matrices: the grid lives in C.
+     */
+    @Override
+    public void initialize(final int readMaxLength, final int haplotypeMaxLength) {
+        Utils.validateArg(haplotypeMaxLength > 0, () -> "haplotypeMaxLength must be > 0 but got " + haplotypeMaxLength);
+        maxHaplotypeLength = haplotypeMaxLength;
+        maxReadLength = readMaxLength;
+        paddedMaxReadLength = readMaxLength + 1;
+        paddedMaxHaplotypeLength = haplotypeMaxLength + 1;
+        previousHaplotypeBases = null;
+        constantsAreInitialized = false;
+        initialized = true;
+    }
+
+    @Override
+    public void computeLog10Likelihoods(final LikelihoodMatrix<GATKRead, Haplotype> logLikelihoods,
+                                        final List<GATKRead> processedReads,
+                                        final PairHMMInputScoreImputator inputScoreImputator) {
+        if (processedReads.isEmpty()) {
+            return;
+        }
+        if (doProfiling) {
+            startTime = System.nanoTime();
+        }
+        int readMaxLength = 0;
+        for (final GATKRead read : processedReads) {
+            readMaxLength = Math.max(readMaxLength, read.getLength());
+        }
+        final List<Haplotype> alleles = logLikelihoods.alleles();
+        int haplotypeMaxLength = 0;
+        for (final Allele allele : alleles) {
+            haplotypeMaxLength = Math.max(haplotypeMaxLength, allele.length());
+        }
+        if (!initialized || readMaxLength > maxReadLength || haplotypeMaxLength > maxHaplotypeLength) {
+            initialize(readMaxLength, haplotypeMaxLength);
+        }
+
+        // The haplotypes, packed once for every read.
+        final int alleleCount = alleles.size();
+        final byte[][] hapBases = new byte[alleleCount][];
+        final int[] hapStarts = new int[alleleCount];
+        final int[] hapLens = new int[alleleCount];
+        final double[] d0 = new double[alleleCount];
+        int total = 0;
+        for (int a = 0; a < alleleCount; a++) {
+            hapBases[a] = alleles.get(a).getBases();
+            Utils.nonNull(hapBases[a], "haplotypeBases may not be null");
+            final int len = hapBases[a].length;
+            Utils.validateArg(len <= maxHaplotypeLength,
+                    () -> "Haplotype bases is too long, got " + len + " but max is " + maxHaplotypeLength);
+            hapStarts[a] = total;
+            hapLens[a] = len;
+            d0[a] = INITIAL_CONDITION / len;
+            total += len;
+        }
+        final byte[] haps = new byte[total];
+        for (int a = 0; a < alleleCount; a++) {
+            System.arraycopy(hapBases[a], 0, haps, hapStarts[a], hapLens[a]);
+        }
+
+        mLogLikelihoodArray = new double[processedReads.size() * alleleCount];
+        final double[] sums = new double[alleleCount];
+        final double[] row = new double[6];
+        int idx = 0;
+        int readIndex = 0;
+        for (final GATKRead read : processedReads) {
+            final PairHMMInputScoreImputation imputation = inputScoreImputator.impute(read);
+            final byte[] readBases = read.getBases();
+            final byte[] readQuals = read.getBaseQualities();
+            final byte[] insQuals = imputation.insOpenPenalties();
+            final byte[] delQuals = imputation.delOpenPenalties();
+            final byte[] gcps = imputation.gapContinuationPenalties();
+            checkRead(readBases, readQuals, insQuals, delQuals, gcps);
+
+            final int R = readBases.length;
+            final double[] trans = new double[6 * R];
+            final double[] pm = new double[R];
+            final double[] px = new double[R];
+            final double mismatchDivisor = doNotUseTristateCorrection ? 1.0 : 3.0;
+            for (int i = 0; i < R; i++) {
+                PairHMMModel.qualToTransProbs(row, insQuals[i], delQuals[i], gcps[i]);
+                System.arraycopy(row, 0, trans, 6 * i, 6);
+                pm[i] = QualityUtils.qualToProb(readQuals[i]);
+                px[i] = QualityUtils.qualToErrorProb(readQuals[i]) / mismatchDivisor;
+            }
+            sums(readBases, pm, px, trans, haps, hapStarts, hapLens, d0, sums);
+
+            for (int a = 0; a < alleleCount; a++) {
+                final double lk = Math.log10(sums[a]) - INITIAL_CONDITION_LOG10;
+                checkResult(lk, hapBases[a], readBases);
+                logLikelihoods.set(a, readIndex, lk);
+                mLogLikelihoodArray[idx++] = lk;
+                writeToResultsFileIfApplicable(readBases, readQuals, insQuals, delQuals, gcps, hapBases[a], lk);
+            }
+            readIndex++;
+        }
+        if (doProfiling) {
+            threadLocalPairHMMComputeTimeDiff = System.nanoTime() - startTime;
+            pairHMMComputeTime += threadLocalPairHMMComputeTimeDiff;
+        }
+    }
+
+    /** PairHMM.computeReadLikelihoodGivenHaplotypeLog10's read checks. */
+    private void checkRead(final byte[] readBases, final byte[] readQuals, final byte[] insertionGOP,
+                           final byte[] deletionGOP, final byte[] overallGCP) {
+        Utils.nonNull(readBases);
+        Utils.validateArg(readBases.length <= maxReadLength,
+                () -> "readBases is too long, got " + readBases.length + " but max is " + maxReadLength);
+        Utils.validateArg(readQuals.length == readBases.length,
+                () -> "Read bases and read quals aren't the same size: " + readBases.length + " vs " + readQuals.length);
+        Utils.validateArg(insertionGOP.length == readBases.length,
+                () -> "Read bases and read insertion quals aren't the same size: " + readBases.length + " vs " + insertionGOP.length);
+        Utils.validateArg(deletionGOP.length == readBases.length,
+                () -> "Read bases and read deletion quals aren't the same size: " + readBases.length + " vs " + deletionGOP.length);
+        Utils.validateArg(overallGCP.length == readBases.length,
+                () -> "Read bases and overall GCP aren't the same size: " + readBases.length + " vs " + overallGCP.length);
+    }
+
+    /** PairHMM.computeReadLikelihoodGivenHaplotypeLog10's result checks. */
+    private static void checkResult(final double result, final byte[] haplotypeBases, final byte[] readBases) {
+        Utils.validate(result <= 0.0, () -> "PairHMM Log Probability cannot be greater than 0: "
+                + String.format("haplotype: %s, read: %s, result: %f, PairHMM: %s",
+                        new String(haplotypeBases), new String(readBases), result, "LoglessPairHMM"));
+        Utils.validate(MathUtils.isValidLog10Probability(result), () -> "Invalid Log Probability: " + result);
+    }
+
+    /** The log10 likelihoods of one read against several haplotypes, without result checks (for tests). */
+    static double[] log10(final byte[] readBases, final byte[] readQuals, final byte[] insQuals,
+                          final byte[] delQuals, final byte[] gcps, final List<byte[]> haplotypes,
+                          final boolean tristate) {
+        final int R = readBases.length;
+        final double[] trans = new double[6 * R];
+        final double[] pm = new double[R];
+        final double[] px = new double[R];
+        final double[] row = new double[6];
+        for (int i = 0; i < R; i++) {
+            PairHMMModel.qualToTransProbs(row, insQuals[i], delQuals[i], gcps[i]);
+            System.arraycopy(row, 0, trans, 6 * i, 6);
+            pm[i] = QualityUtils.qualToProb(readQuals[i]);
+            px[i] = QualityUtils.qualToErrorProb(readQuals[i]) / (tristate ? 3.0 : 1.0);
+        }
+        final int n = haplotypes.size();
+        final int[] starts = new int[n];
+        final int[] lens = new int[n];
+        final double[] d0 = new double[n];
+        int total = 0;
+        for (int a = 0; a < n; a++) {
+            starts[a] = total;
+            lens[a] = haplotypes.get(a).length;
+            d0[a] = INITIAL_CONDITION / lens[a];
+            total += lens[a];
+        }
+        final byte[] haps = new byte[total];
+        for (int a = 0; a < n; a++) {
+            System.arraycopy(haplotypes.get(a), 0, haps, starts[a], lens[a]);
+        }
+        final double[] sums = new double[n];
+        sums(readBases, pm, px, trans, haps, starts, lens, d0, sums);
+        final double[] out = new double[n];
+        for (int a = 0; a < n; a++) {
+            out[a] = Math.log10(sums[a]) - INITIAL_CONDITION_LOG10;
+        }
+        // Also check the scalar loop (the build used where NEON is absent).
+        for (int a = 0; a < n; a++) {
+            final double s = scalarSum(readBases, pm, px, trans, haplotypes.get(a), d0[a]);
+            if (Double.doubleToLongBits(s) != Double.doubleToLongBits(sums[a])) {
+                throw new AssertionError("scalar and vector sums differ for haplotype " + a + ": " + s + " vs " + sums[a]);
+            }
+        }
+        return out;
+    }
+}

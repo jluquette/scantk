@@ -21,7 +21,8 @@ public final class TestMain {
     private static final List<Named> TESTS = List.of(
             new Named("sample-split-pileup", SampleSplitPileupTest::run),
             new Named("random-state", RandomStateTest::run),
-            new Named("read-tee", ReadTeeTest::run)
+            new Named("read-tee", ReadTeeTest::run),
+            new Named("native-pairhmm", NativePairHMMTest::run)
     );
 
     public static void main(final String[] args) {
