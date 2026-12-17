@@ -73,3 +73,14 @@ the split's share, and each timing is a single run. The remaining split cost
 is mostly the HashSet of sample names and the read-group lookup per read;
 not worth more work now. The big costs are PairHMM and assembly, which only
 the non-exact phase (MAPQ 1 reads at PairHMM only) can cut.
+
+**S5 repeats (three runs each of S3 and S4, same machine, sequential).**
+
+| Region | GATK MAPQ 60 + 1 (1 run) | S3 mean (range) | S4 mean (range) | S4 vs S3 |
+|---|---|---|---|---|
+| hg38, 1 Mb, 2 samples | 175 s | 168 s (162–175) | 158 s (152–165) | −6% |
+| Lodato, 200 kb, 12 samples | 355 s | 372 s (346–392) | 343 s (329–363) | −8% |
+
+S4 was faster than S3 in all six paired runs. Run-to-run spread is about ±6%
+and later runs were slower (possibly thermal), so one pass vs GATK's two runs
+is "about the same", as expected. All outputs identical.
