@@ -922,3 +922,13 @@ Most accurate: --max-haplotypes 128 --skip-identical-haplotypes false (plus, for
 --reassembly-scope lacking --no-read-gate --min-finder-pl 0 --no-screen).
 Checked on 11 cells, 250 kb, --low-mmq 1: no flags == old build with explicit cap 32 + skip;
 --max-haplotypes 128 --skip-identical-haplotypes false == old defaults (records identical).
+
+### combine --gatk-accuracy default|max (2026-12-18)
+
+Joe asked for presets that set the accuracy options together. default: --reassembly-scope indel,
+read gate on, --min-finder-pl 20, indel-interval screen on, --max-haplotypes 32,
+--skip-identical-haplotypes true. max: lacking, gate off, 0, screen off, 128, false. Any of those
+options given on its own overrides the preset (the options are null until given); the effective
+values are logged. Checked on 11 cells, 250 kb: default == previous defaults; max == old build with
+the six options given; max + --max-haplotypes 32 --skip-identical-haplotypes true == old maxc;
+--no-screen alone == old build with it; a bad preset is refused.

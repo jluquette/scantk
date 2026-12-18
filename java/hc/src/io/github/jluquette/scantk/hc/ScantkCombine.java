@@ -122,8 +122,21 @@ public final class ScantkCombine extends GATKTool {
     @Argument(fullName = "hc-args", doc = "HaplotypeCaller arguments for rescoring and indel calling", optional = true)
     public String hcArgString = "--dont-use-soft-clipped-bases --min-base-quality-score 10";
 
-    @Argument(fullName = "min-finder-pl", doc = "Keep an allele if its finding cells' PL[0] sum reaches this", optional = true)
-    public double minFinderPl = 20;
+    @Argument(fullName = "gatk-accuracy",
+              doc = "Sets the accuracy options at once. default: --reassembly-scope indel, read gate on, "
+                    + "--min-finder-pl 20, indel-interval screen on, --max-haplotypes 32, "
+                    + "--skip-identical-haplotypes true. max: --reassembly-scope lacking --no-read-gate "
+                    + "--min-finder-pl 0 --no-screen --max-haplotypes 128 --skip-identical-haplotypes false. "
+                    + "Any of those options given on its own overrides the preset's value", optional = true)
+    public String accuracy = "default";
+
+    // The options below that --gatk-accuracy sets are null until given; resolveAccuracy() fills the
+    // effective values (minFinderPl, noScreen, noReadGate, reassemblyScope, maxHaplotypes, skipIdentical).
+
+    @Argument(fullName = "min-finder-pl", doc = "Keep an allele if its finding cells' PL[0] sum reaches this "
+              + "(--gatk-accuracy default: 20, max: 0)", optional = true)
+    public Double minFinderPlArg = null;
+    private double minFinderPl;
 
     @Argument(fullName = "indel-padding", doc = "Padding of union indels into indel intervals", optional = true)
     public int indelPadding = 50;
@@ -140,19 +153,23 @@ public final class ScantkCombine extends GATKTool {
     @Argument(fullName = "no-indel", doc = "Skip the indel intervals", optional = true)
     public boolean noIndel = false;
 
-    @Argument(fullName = "no-screen", doc = "Assemble indel intervals from all cells", optional = true)
-    public boolean noScreen = false;
+    @Argument(fullName = "no-screen", doc = "Assemble indel intervals from all cells (--gatk-accuracy max)",
+              optional = true)
+    public Boolean noScreenArg = null;
+    private boolean noScreen;
 
     @Argument(fullName = "no-read-gate",
-              doc = "Rescore a cell wherever its GVCF lacks a union allele, not only where its reads show it",
-              optional = true)
-    public boolean noReadGate = false;
+              doc = "Rescore a cell wherever its GVCF lacks a union allele, not only where its reads show it "
+                    + "(--gatk-accuracy max)", optional = true)
+    public Boolean noReadGateArg = null;
+    private boolean noReadGate;
 
     @Argument(fullName = "reassembly-scope",
               doc = "Where joint reassembly (all cells genotyped) replaces the GVCF merge: indel (union indels), "
-                    + "lacking (also union sites where some cell lacks an allele), all (the whole interval)",
-              optional = true)
-    public String reassemblyScope = "indel";
+                    + "lacking (also union sites where some cell lacks an allele), all (the whole interval) "
+                    + "(--gatk-accuracy default: indel, max: lacking)", optional = true)
+    public String reassemblyScopeArg = null;
+    private String reassemblyScope;
 
     @Argument(fullName = "reassembly-genotyping",
               doc = "Inside reassembly intervals: joint (every cell genotyped jointly against the pooled haplotypes; "
@@ -176,17 +193,37 @@ public final class ScantkCombine extends GATKTool {
               doc = "Joint reassembly: most haplotypes taken from each assembly graph (HaplotypeCaller's "
                     + "--max-num-haplotypes-in-population). Calls from joint reassembly carry INFO "
                     + NHAP + " (non-reference haplotypes assembled in the region) and " + HAPCAP
-                    + " (the region reached this limit). Default 32 (an approximation; HaplotypeCaller's own "
-                    + "default, 128, is the most accurate)", optional = true)
-    public int maxHaplotypes = 32;
+                    + " (the region reached this limit). --gatk-accuracy default: 32 (an approximation); max: 128 "
+                    + "(HaplotypeCaller's own default)", optional = true)
+    public Integer maxHaplotypesArg = null;
+    private int maxHaplotypes;
 
     static final String NHAP = "SCANTK_NHAP", HAPCAP = "SCANTK_HAPCAP";
 
     @Argument(fullName = "skip-identical-haplotypes",
               doc = "Approximation: in scantk's native PairHMM, do not score a read against a haplotype that "
-                    + "matches the reference haplotype over the read; use the reference likelihood. On by default; "
-                    + "--skip-identical-haplotypes false scores every pair (most accurate)", optional = true)
-    public boolean skipIdentical = true;
+                    + "matches the reference haplotype over the read; use the reference likelihood "
+                    + "(--gatk-accuracy default: true; max: false, every pair scored)", optional = true)
+    public Boolean skipIdenticalArg = null;
+    private boolean skipIdentical;
+
+    /** The effective accuracy options: each one given on its own, else --gatk-accuracy's value. */
+    private void resolveAccuracy() {
+        if (!"default".equals(accuracy) && !"max".equals(accuracy)) {
+            throw new UserException.BadInput("--gatk-accuracy: default or max, not " + accuracy);
+        }
+        final boolean max = "max".equals(accuracy);
+        minFinderPl = minFinderPlArg != null ? minFinderPlArg : (max ? 0 : 20);
+        noScreen = noScreenArg != null ? noScreenArg : max;
+        noReadGate = noReadGateArg != null ? noReadGateArg : max;
+        reassemblyScope = reassemblyScopeArg != null ? reassemblyScopeArg : (max ? "lacking" : "indel");
+        maxHaplotypes = maxHaplotypesArg != null ? maxHaplotypesArg : (max ? 128 : 32);
+        skipIdentical = skipIdenticalArg != null ? skipIdenticalArg : !max;
+        logger.info(String.format("scantk combine: --gatk-accuracy %s: --reassembly-scope %s, read gate %s, "
+                + "--min-finder-pl %s, indel-interval screen %s, --max-haplotypes %d, --skip-identical-haplotypes %s",
+                accuracy, reassemblyScope, noReadGate ? "off" : "on", minFinderPl, noScreen ? "off" : "on",
+                maxHaplotypes, skipIdentical));
+    }
 
     @Argument(fullName = "screen-ref-gq",
               doc = "Joint reassembly: a cell whose GVCF has no variant record over an assembly region and GQ >= this "
@@ -1228,6 +1265,7 @@ public final class ScantkCombine extends GATKTool {
         if (full && features == null) {
             throw new UserException.BadInput("rescoring needs --dbsnp");
         }
+        resolveAccuracy();
         final Clock clock = new Clock();
         NativePairHMM.setSkipIdentical(skipIdentical);
         if (diagnostics != null) {
