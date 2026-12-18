@@ -864,3 +864,37 @@ Large run results so far (10 Mb, 21 cells; the overnight run's outputs as baseli
   heavily loaded by the overnight run, so timings are noisy).
 - combine --low-mmq 1, defaults: masked output identical to the overnight MAPQ 60 combine in
   chunks 1-10 (the ones finished then). CPU there 4,622 s vs 3,578 s for MAPQ 60 alone.
+
+### Overnight results (finished 2026-12-18 09:43; 300/300 jobs exit 0)
+
+10 Mb (22:21-31 Mb), CPU = user + sys summed over chunks. The machine was oversubscribed for part of
+the run (the no-separate-MAPQ 1 run beside it, load up to ~55 on 12 cores), so CPU is noisy.
+
+| | exact (hc joint) | combine def, 60 + 1 | combine maxc, 60 + 1 |
+|---|---|---|---|
+| 5 cells | 6,131 s | 1,263 + 2,068 = 3,331 s | 1,367 + 1,923 = 3,290 s |
+| 11 cells | 28,009 s | 3,412 + 6,478 = 9,889 s | 3,394 + 5,398 = 8,792 s |
+| 21 cells | 102,508 s | 9,708 + 18,145 = 27,852 s | 8,807 + 14,688 = 23,494 s |
+
+Per-cell hc: 473 s/cell (two outputs), 232 s/cell with --call-mmq 60. Peak RSS: hc 1.5 GB,
+exact 1.6 GB, combine up to 3.1 GB at 21 cells (-Xmx3000M).
+Exact grows ~n^2 (3.7-4.6x per doubling); combine ~n^1.5 (2.7-2.8x).
+21 cells, everything: exact 102.5k s vs per-cell hc + single-run combine 4.9k + 12.7k (def) or
+11.0k (maxc) = 17.6k / 15.8k s (5.8-6.5x less).
+
+Accuracy vs exact (cell genotype changes):
+| | SNV def / maxc | indel def / maxc |
+|---|---|---|
+| 5, mmq60 | 2.16 / 0.19% | 0.37 / 0.33% |
+| 11, mmq60 | 2.26 / 0.32% | 0.51 / 0.50% |
+| 21, mmq60 | 2.05 / 0.32% | 0.62 / 0.68% |
+| 5, mmq1 | 2.19 / 0.35% | 0.50 / 0.43% |
+| 11, mmq1 | 2.53 / 0.57% | 0.72 / 0.80% |
+| 21, mmq1 | 2.49 / 0.64% | 0.94 / 1.18% |
+
+Single-run MAPQ 1 (21 cells): combine --low-mmq 1 masked output identical to the MAPQ 60 combine
+(def 29,506 and maxc 29,478 records, 0 differ). CPU 12,727 s (def) / 10,965 s (maxc) vs 27,852 /
+23,494 s for the two runs (-54%). Bulk MAPQ 1 alt > 0 vs exact on the same sites: def 1.06%
+disagree (separate MAPQ 1 combine 0.79%), maxc 0.21% (separate 0.08%). Alt count identical
+def 91.2% (93.4%), maxc 94.0% (96.2%). The gap is regions where only MAPQ 1-19 reads make GATK
+assemble or realign (by design not assembled).
