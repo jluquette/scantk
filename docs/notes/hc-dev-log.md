@@ -913,3 +913,12 @@ combine --mmq 60 --low-mmq 1 --max-haplotypes 32 --skip-identical-haplotypes on 
 Bulk MAPQ 1 disagreements concentrate at GVCF-merged SNV sites where the bulk GVCF lacks the allele
 (227 of 270 for def; 0 of 10,057 where the bulk GVCF has it). There, the bulk reference record's
 non-ref pileup count misses 12 of 646 exact alt>0 sites vs 129 for the GenotypeGVCFs remapping.
+
+### combine defaults: cap 32 + skip (2026-12-18)
+
+Joe: defaults + cap + skip is the direction; make it the default, keep the accurate settings
+available. --max-haplotypes now defaults to 32 and --skip-identical-haplotypes to true.
+Most accurate: --max-haplotypes 128 --skip-identical-haplotypes false (plus, for max accuracy,
+--reassembly-scope lacking --no-read-gate --min-finder-pl 0 --no-screen).
+Checked on 11 cells, 250 kb, --low-mmq 1: no flags == old build with explicit cap 32 + skip;
+--max-haplotypes 128 --skip-identical-haplotypes false == old defaults (records identical).

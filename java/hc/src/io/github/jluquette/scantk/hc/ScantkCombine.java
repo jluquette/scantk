@@ -176,15 +176,17 @@ public final class ScantkCombine extends GATKTool {
               doc = "Joint reassembly: most haplotypes taken from each assembly graph (HaplotypeCaller's "
                     + "--max-num-haplotypes-in-population). Calls from joint reassembly carry INFO "
                     + NHAP + " (non-reference haplotypes assembled in the region) and " + HAPCAP
-                    + " (the region reached this limit)", optional = true)
-    public int maxHaplotypes = 128;
+                    + " (the region reached this limit). Default 32 (an approximation; HaplotypeCaller's own "
+                    + "default, 128, is the most accurate)", optional = true)
+    public int maxHaplotypes = 32;
 
     static final String NHAP = "SCANTK_NHAP", HAPCAP = "SCANTK_HAPCAP";
 
     @Argument(fullName = "skip-identical-haplotypes",
               doc = "Approximation: in scantk's native PairHMM, do not score a read against a haplotype that "
-                    + "matches the reference haplotype over the read; use the reference likelihood", optional = true)
-    public boolean skipIdentical = false;
+                    + "matches the reference haplotype over the read; use the reference likelihood. On by default; "
+                    + "--skip-identical-haplotypes false scores every pair (most accurate)", optional = true)
+    public boolean skipIdentical = true;
 
     @Argument(fullName = "screen-ref-gq",
               doc = "Joint reassembly: a cell whose GVCF has no variant record over an assembly region and GQ >= this "
