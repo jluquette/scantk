@@ -434,3 +434,31 @@ activity sidecar (the few differences: stale positions rebuilt from W quals);
 what W loses lands in PairHMM likelihoods and quality-based annotations, mostly
 at low-GQ single-cell genotypes and one-read AD shifts. Script:
 scratchpad e3/tools/vcfcmp.py.
+
+## Two-phase design and E4 plan (2026-12-17)
+
+Governing goal (Joe, "extremely critical"): split `scantk hc` into a per-cell
+phase with full information (the BAM; no K CREV needed) and a joint phase on a
+cut-down source (likely W CREVs) plus optional sidecars. Push as much work as
+possible per cell. Purpose: (1) SCAN2 runs of 100s-1000s of cells, with rich
+sidecars for the best approximation of joint calling; (2) cross-sample panels
+from old data, where less fidelity is tolerated. Exact output (scantk_joint)
+is only the reference.
+
+Design:
+- Per cell (BAM): single-cell HC (assembly, PairHMM); writes per-site evidence
+  for its alleles, indel evidence windows, optionally the activity profile.
+- Joint (W CREVs + evidence): union of alleles; SNVs merged GVCF-style, with
+  targeted CREV rescoring for cells lacking evidence for an allele (fixes
+  GVCF's AD loss); indels reassembled (Joe: worth some performance), using
+  reads only from cells whose indel evidence window covers the site; all cells
+  scored against the new haplotypes; joint genotyping and annotation.
+- Indel evidence windows (Joe): kept only where they contain indels, stored in
+  the CREV as a tabix-indexed member; a panel bitmap (bins x cells) can skip
+  cells cheaply.
+
+E4a: GVCF + GenotypeGVCFs floor vs exact (SNVs and indels separately); indel
+window counts per cell per Mb under a few definitions, and cells kept per joint
+indel site. E4b: joint prototype, compared with exact step by step (floor,
++rescoring, +indel reassembly, +activity sidecar), with storage and joint cost.
+Also recorded in the plan doc's "Incremental calling" tab.
