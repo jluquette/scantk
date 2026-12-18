@@ -210,6 +210,7 @@ public final class ReadThreadingAssembler {
             }
         }
         if ( graphHaplotypeHistogramPath != null ) { haplotypeHistogram.add((double)resultSet.getHaplotypeCount()); }
+        ScantkHaplotypeReuse.observed(assemblyRegion, refLoc, fullReferenceWithPadding, resultSet.getHaplotypeList());
         // SCANTK: record the pooled haplotypes; the engine sees only the reference and skips genotyping
         if (ScantkHaplotypeReuse.recording()) {
             ScantkHaplotypeReuse.store(assemblyRegion, refLoc, resultSet.getHaplotypeList());

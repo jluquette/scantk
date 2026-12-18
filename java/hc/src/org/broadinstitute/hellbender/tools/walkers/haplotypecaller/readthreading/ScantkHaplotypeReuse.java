@@ -5,6 +5,8 @@ import java.util.Collections;
 import java.util.List;
 import org.broadinstitute.hellbender.engine.AssemblyRegion;
 import org.broadinstitute.hellbender.utils.SimpleInterval;
+import org.broadinstitute.hellbender.utils.haplotype.Event;
+import org.broadinstitute.hellbender.utils.haplotype.EventMap;
 import org.broadinstitute.hellbender.utils.haplotype.Haplotype;
 
 /**
@@ -20,6 +22,8 @@ public final class ScantkHaplotypeReuse {
         public final SimpleInterval paddedSpan;
         public final SimpleInterval refLoc;
         public final List<Haplotype> haplotypes;
+        /** observe mode only: [start, end] of every event on a non-reference haplotype */
+        public List<int[]> eventSpans = Collections.emptyList();
 
         Region(final SimpleInterval span, final SimpleInterval paddedSpan, final SimpleInterval refLoc,
                final List<Haplotype> haplotypes) {
@@ -32,6 +36,7 @@ public final class ScantkHaplotypeReuse {
 
     private static final ThreadLocal<List<Region>> RECORD = new ThreadLocal<>();
     private static final ThreadLocal<Region> REPLAY = new ThreadLocal<>();
+    private static final ThreadLocal<List<Region>> OBSERVE = new ThreadLocal<>();
     private static final ThreadLocal<int[]> MISSES = ThreadLocal.withInitial(() -> new int[1]);
 
     private ScantkHaplotypeReuse() {
@@ -45,7 +50,13 @@ public final class ScantkHaplotypeReuse {
         REPLAY.set(r);
     }
 
+    /** Diagnostics: store each region's haplotypes and event spans, assembly otherwise unchanged. */
+    public static void observe(final List<Region> sink) {
+        OBSERVE.set(sink);
+    }
+
     public static void clear() {
+        OBSERVE.remove();
         RECORD.remove();
         REPLAY.remove();
     }
@@ -65,6 +76,32 @@ public final class ScantkHaplotypeReuse {
             return null;
         }
         return r;
+    }
+
+    static void observed(final AssemblyRegion region, final SimpleInterval refLoc, final byte[] ref,
+                         final List<Haplotype> haplotypes) {
+        final List<Region> sink = OBSERVE.get();
+        if (sink == null) {
+            return;
+        }
+        final List<Haplotype> keep = new ArrayList<>();
+        for (final Haplotype h : haplotypes) {
+            if (!h.isReference()) {
+                keep.add(copy(h));
+            }
+        }
+        final List<int[]> spans = new ArrayList<>();
+        if (!keep.isEmpty()) {
+            EventMap.buildEventMapsForHaplotypes(keep, ref, refLoc, false, 0);
+            for (final Haplotype h : keep) {
+                for (final Event e : h.getEventMap().getEvents()) {
+                    spans.add(new int[] {e.getStart(), e.getEnd()});
+                }
+            }
+        }
+        final Region r = new Region(region.getSpan(), region.getPaddedSpan(), refLoc, Collections.unmodifiableList(keep));
+        r.eventSpans = spans;
+        sink.add(r);
     }
 
     static boolean recording() {

@@ -709,3 +709,27 @@ Bulk + 10 PTA, 250 kb, W CREVs, against exact; cell genotypes changed SNV / inde
 - B at 30 drops 40-290 alleles per run; accuracy unchanged within noise, CPU change small (-7% at
   max/scope lacking mmq60, noise elsewhere).
 - Both left as knobs, off by default.
+
+## Where joint-reassembly PairHMM work goes (2026-12-18)
+
+`scantk combine --diagnostics FILE` (output unchanged) writes, per assembled region and cell: non-ref
+haplotypes, their events, haplotype bases, reads and read bases, and the reads overlapping an event
+(+-1 bp). An observe mode of the assembler hook builds the event maps. Analysis: grid/tools/diag.py
+in the scratchpad (not committed). Work proxy: read bases x haplotype bases (before HC's trimming).
+Bulk + 10 PTA, 250 kb, W CREVs, defaults (194-220 regions) and max/scope lacking (577-648 regions).
+
+- Reads overlapping no haplotype difference: 24-30% of reads, 16-19% of PairHMM work.
+- Haplotypes per region: regions with more than 64 non-ref haplotypes (about a third of regions)
+  carry 80-92% of the work; 15 (defaults, mmq60) to 126 (scope lacking, mmq1) regions hit GATK's
+  cap of 128. Regions with up to 32 haplotypes are about half of all regions and 4-9% of work.
+  One individual has at most 2 germline haplotypes per region plus rare somatic ones.
+- Cell screens from the cell's own GVCF over the region (skipped share of work; skipped cells that
+  exact genotypes non-ref, of ~1,300-2,900):
+  - no variant record: 31-45% of work; 190-390 missed;
+  - no variant record and non-ref AD <= 1: 7-14%; 70-200 missed;
+  - no variant record and non-ref AD == 0: <1%; 0-2 missed;
+  - no variant record and min GQ >= 20: 18-22%; 1-3 missed;
+  - all three: 5-9%; 1-2 missed.
+- Native PairHMM (option 3): already NEON, 4 haplotypes per pass, double precision, bit-identical to
+  GATK's Java. Further speed means giving that up: single precision with double fallback (GATK's Intel
+  path; ~2x lanes) and fused multiply-add.

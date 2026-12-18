@@ -169,6 +169,11 @@ public final class ScantkCombine extends GATKTool {
               doc = "Most evidence one supporting read can add, in phred, for --min-qual-bound", optional = true)
     public int qualBoundReadPhred = 45;
 
+    @Argument(fullName = "diagnostics", doc = "Write per-region, per-cell read and haplotype counts of joint "
+              + "reassembly to this TSV", optional = true)
+    public String diagnostics = null;
+    private java.io.PrintWriter diag = null;
+
     private boolean patchMode() {
         if (!"joint".equals(reassemblyGenotyping) && !"patch".equals(reassemblyGenotyping)) {
             throw new UserException.BadInput("--reassembly-genotyping: joint or patch");
@@ -739,6 +744,14 @@ public final class ScantkCombine extends GATKTool {
             if (patchMode()) {
                 ScantkHaplotypeReuse.record(w.pooled);
             }
+            final List<ScantkHaplotypeReuse.Region> seen = new ArrayList<>();
+            final List<Object[]> snap = new ArrayList<>();
+            if (diag != null && !patchMode()) {
+                ScantkHaplotypeReuse.observe(seen);
+                for (final GATKRead r : region.getReads()) {
+                    snap.add(new Object[] {ReadUtils.getSampleName(r, h), r.getStart(), r.getEnd(), r.getLength()});
+                }
+            }
             try {
                 for (final VariantContext vc : e.callRegion(region, new FeatureContext(features, region.getPaddedSpan()),
                         new ReferenceContext(reference, region.getPaddedSpan()))) {
@@ -750,6 +763,39 @@ public final class ScantkCombine extends GATKTool {
                 ScantkAssemblyScreen.clear();
                 ScantkHaplotypeReuse.clear();
             }
+            if (!seen.isEmpty()) {
+                writeDiag(seen.get(seen.size() - 1), snap);
+            }
+        }
+    }
+
+    private void writeDiag(final ScantkHaplotypeReuse.Region r, final List<Object[]> reads) {
+        final Map<String, long[]> by = new TreeMap<>();
+        for (final Object[] x : reads) {
+            final int s0 = (Integer) x[1], e0 = (Integer) x[2], len = (Integer) x[3];
+            boolean inf = false;
+            for (final int[] ev : r.eventSpans) {
+                if (s0 <= ev[1] + 1 && e0 >= ev[0] - 1) {
+                    inf = true;
+                    break;
+                }
+            }
+            final long[] v = by.computeIfAbsent((String) x[0], k -> new long[4]);
+            v[0]++;
+            v[1] += len;
+            if (inf) {
+                v[2]++;
+                v[3] += len;
+            }
+        }
+        long hapBases = r.refLoc.size();
+        for (final org.broadinstitute.hellbender.utils.haplotype.Haplotype hp : r.haplotypes) {
+            hapBases += hp.length();
+        }
+        for (final Map.Entry<String, long[]> e : by.entrySet()) {
+            final long[] v = e.getValue();
+            diag.printf("%s\t%d\t%d\t%d\t%d\t%d\t%s\t%d\t%d\t%d\t%d%n", r.span.getContig(), r.span.getStart(),
+                    r.span.getEnd(), r.haplotypes.size(), r.eventSpans.size(), hapBases, e.getKey(), v[0], v[1], v[2], v[3]);
         }
     }
 
@@ -833,6 +879,14 @@ public final class ScantkCombine extends GATKTool {
             throw new UserException.BadInput("rescoring needs --dbsnp");
         }
         final Clock clock = new Clock();
+        if (diagnostics != null) {
+            try {
+                diag = new java.io.PrintWriter(diagnostics);
+            } catch (final IOException ex) {
+                throw new UserException.CouldNotCreateOutputFile(diagnostics, ex);
+            }
+            diag.println("contig\tstart\tend\thaps\tevents\thap_bases\tsample\treads\tread_bases\tinf_reads\tinf_bases");
+        }
         final List<Cell> cells = new ArrayList<>();
         for (int i = 0; i < gvcfs.size(); i++) {
             cells.add(new Cell(gvcfs.get(i), full ? cellReads.get(i) : null,
@@ -957,6 +1011,9 @@ public final class ScantkCombine extends GATKTool {
         }
         clock.lap("genotype");
         writer.close();
+        if (diag != null) {
+            diag.close();
+        }
         if (indelEngine != null) {
             indelEngine.shutdown();
         }
