@@ -398,3 +398,39 @@ the BAMs: PTA 656/591 records and MDA 558/508, identical at both thresholds,
 regions identical; PTA mmq60 also equals stock GATK.
 
 `scantk crev info [--json] FILE` prints the manifest, readable by default.
+
+## E3: joint step from W CREVs (2026-12-17)
+
+Principle (Joe): K CREVs exist only in the per-cell step; the joint step works
+from long-term storage (W CREVs) plus per-cell sidecars. E3 measures what W
+qualities cost at the joint step and whether assembly survives them.
+
+GATK 4.7 assembly uses base qualities only through Q >= 10 cuts (k-mer filter
+`qual >= minBaseQualityToUseInAssembly`; tail clipping at minBaseQualityScore - 1),
+which W/W0 levels (2 / 11 / strong) preserve. New: the region log records each
+region's haplotype count and an order-independent fingerprint (taken in NativePairHMM).
+
+Bulk + 10 PTA, 22:30,000,001-30,250,000, against exact (K CREVs; identical to the
+earlier BAM run). Chr22 CREVs for the set: K 2,518 MB, W0 695 MB, W 698 MB.
+`s` = regions from the per-cell activity sidecar (made from K).
+
+| | W0 / W | W0s / Ws |
+|---|---|---|
+| Region bounds same, mmq60 / mmq1 | 84.7% / 57.0% | 99.9% / 99.6% |
+| Same-bounds active regions with identical haplotype sets | 100% (727 / 490) | 100% (881 / 966) |
+| Records lost+gained, mmq60 / mmq1 | 1 / 10 | 1 / 1 |
+| Records with a GT change, mmq60 / mmq1 | 2.9% / 4.2% | 2.9% / 2.6% |
+| Cell genotypes changed, mmq60 / mmq1 | 18 / 31 of ~7,000 | 18 / 18 |
+| Per-cell AD unchanged / off by 1 / 2-5 / >5 (mmq60, Ws) | | 97.5% / 2.2% / 0.3% / 0 |
+
+W and W0 give the same results (W's exact insertion qualities buy nothing here).
+Changed genotypes are borderline calls: 35 of 36 in single cells, exact GQ
+mostly <= 6 (e.g. 1/1 vs 0/1 at AD 1,11 with AD unchanged). INFO annotations
+change at nearly every record (BaseQRankSum etc.), QUAL at ~43% (95th pct |dQUAL| ~25).
+Wall time and RSS about equal to exact (490-530 s, 1.2-1.35 GB).
+
+Conclusions: assembly is exact from W reads; regions are (nearly) exact with the
+activity sidecar (the few differences: stale positions rebuilt from W quals);
+what W loses lands in PairHMM likelihoods and quality-based annotations, mostly
+at low-GQ single-cell genotypes and one-read AD shifts. Script:
+scratchpad e3/tools/vcfcmp.py.

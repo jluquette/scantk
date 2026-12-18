@@ -455,6 +455,7 @@ public final class ScantkHC extends AssemblyRegionWalker {
             final ReferenceContext referenceContext = new ReferenceContext(reference, region.getPaddedSpan());
             final FeatureContext featureContext = new FeatureContext(features, region.getPaddedSpan());
             final long seedBefore = b.regionLog != null ? RandomState.seedFingerprint() : 0;
+            NativePairHMM.resetHaplotypes();
             final List<VariantContext> calls = activityOnly ? java.util.Collections.emptyList()
                     : b.engine.callRegion(region, featureContext, referenceContext);
             if (debugRegion != null && region.isActive() && !activityOnly) {
@@ -464,7 +465,8 @@ public final class ScantkHC extends AssemblyRegionWalker {
             if (b.regionLog != null) {
                 b.regionLog.println(region.getContig() + "\t" + region.getStart() + "\t" + region.getEnd()
                         + "\t" + region.isActive() + "\t" + b.pulled[0] + "\t" + region.getReads().size()
-                        + "\t" + seedBefore + "\t" + RandomState.seedFingerprint());
+                        + "\t" + seedBefore + "\t" + RandomState.seedFingerprint()
+                        + "\t" + NativePairHMM.haplotypeCount + "\t" + Long.toHexString(NativePairHMM.haplotypeFingerprint));
             }
             b.position = region.getStart();
             if (b == branches.get(0)) {
