@@ -678,8 +678,8 @@ Cell genotypes changed at shared records (SNV / indel); combine CPU per MAPQ.
 
 ## Proposal A (score only lacking cells against pooled haplotypes) and B (QUAL bound) (2026-12-18)
 
-Built: `--reassembly-genotyping all|lacking` and `--min-qual-bound N` (+ `--qual-bound-read-phred`, 45).
-`lacking`: the multi-sample engine only assembles (the shadowed assembler records each region's
+Built: `--reassembly-genotyping joint|patch` (named `all|lacking` when first built) and `--min-qual-bound N` (+ `--qual-bound-read-phred`, 45).
+`patch`: the multi-sample engine only assembles (the shadowed assembler records each region's
 haplotypes and returns the reference alone, so no PairHMM); each cell lacking a union allele in a
 region is then genotyped alone (BP_RESOLUTION, union alleles forced) against the recorded haplotypes
 over the same region spans, and its records at the lacking positions are patched into the GVCF merge.
@@ -690,10 +690,10 @@ Bulk + 10 PTA, 250 kb, W CREVs, against exact; cell genotypes changed SNV / inde
 | Setting | mmq60 | mmq1 | CPU mmq60 / mmq1 |
 |---|---|---|---|
 | defaults (scope indel, joint reassembly) | 2.06% / 1.17% | 2.11% / 1.42% | 115 / 166 s |
-| defaults + A | 2.30% / 6.70% | 2.33% / 6.12% | 126 / 155 s |
-| max, scope lacking, joint | 0.47% / 1.11% | 0.43% / 1.13% | 166 / 230 s |
-| max, scope lacking + A | 0.70% / 1.49% | 0.56% / 2.09% | 255 / 338 s |
-| max, scope all + A (K) | 0.48% / 0.68% | 0.46% / 1.31% | 378 / 457 s |
+| defaults + A (patch) | 2.30% / 6.70% | 2.33% / 6.12% | 126 / 155 s |
+| max, scope lacking, joint genotyping | 0.47% / 1.11% | 0.43% / 1.13% | 166 / 230 s |
+| max, scope lacking + A (patch) | 0.70% / 1.49% | 0.56% / 2.09% | 255 / 338 s |
+| max, scope all + A (patch, K) | 0.48% / 0.68% | 0.46% / 1.31% | 378 / 457 s |
 | defaults + B (30) | 2.04% / 1.18% | 2.09% / 1.42% | 127 / 168 s |
 | max, scope lacking + B (30) | 0.47% / 0.94% | 0.43% / 1.24% | 155 / 235 s |
 
