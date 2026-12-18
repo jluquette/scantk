@@ -977,3 +977,16 @@ Broad hg38 alt-aware, MarkDuplicates, keep chr22). Bulk (decision): the deep Bri
 a 160 GB file, too big for this disk, so the bulk is a pool of the HiSeq bulks of populations 1a, 2b, 4b
 (~39x); each population's clonal mutations sit at ~1/6 VAF in it. Mechanical daughters (~4x) and the
 Zhang-era cells are left out.
+
+## New baseline inputs on the realigned Gonzalez-Pena BAMs (2026-12-18)
+
+In `p2/` (scratchpad), frozen build b6b71be (`p2/scantk`), all at `nice 10` beside the Umbreit download:
+- indel events, whole chr22, 21 cells (`p2/events.sh`, as e4a): 1.30M event lines in all;
+- W CREVs without ghosts, whole chr22: the cutoff-1 CREVs of the MAPQ-cutoff run, linked (`p2/crev/`);
+- per-cell GVCFs over the overnight 10 Mb (22:21-31 Mb), every cell `--call-mmq 60` (AD_MMQ1/DP_MMQ1
+  kept for cells too: Joe decided 2026-12-18 not to drop them, as they may be useful downstream).
+  CPU (user+sys) per cell: bulk 153 s, PTA mean 275 s, MDA mean 188 s; peak RSS <= 1.09 GB. (Machine
+  shared with the download, so timings are indicative only.)
+- exact joint baseline, bulk + 10 PTA, 22:30,000,001-30,250,000, MAPQ 1 + 60 in one pass: 623 s CPU,
+  0.80 GB; 640 records at MAPQ 1, 625 at MAPQ 60.
+All 22 jobs exited 0. The 10 Mb exact set (~6 h) waits for Joe's OK.
