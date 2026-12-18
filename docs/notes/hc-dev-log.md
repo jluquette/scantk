@@ -640,3 +640,38 @@ Per-cell `scantk hc` GVCF, 1 Mb, run alone:
 Sampled CPU is only 14-23 s of the 44-61 s: the rest is JIT compilation, GC and JVM startup, which a
 1 Mb run does not amortize. So 63 s/Mb overstates the per-cell cost; the steady-state rate
 needs a longer run.
+
+## Accuracy ceiling of scantk hc + combine: K/W x reassembly scope (2026-12-18)
+
+New `scantk combine` knobs: `--no-read-gate` (rescore wherever a cell's GVCF lacks a union
+allele) and `--reassembly-scope indel|lacking|all` (where joint reassembly with every cell
+genotyped replaces the GVCF merge: union indels; also union sites where some cell lacks an
+allele, +-50 bp; the whole interval). Rescoring now skips positions inside reassembly intervals
+(their merge output was discarded anyway); default output unchanged at both MAPQs.
+
+Bulk + 10 PTA, 250 kb, against exact; "max" = `--no-read-gate --min-finder-pl 0 --no-screen`.
+Cell genotypes changed at shared records (SNV / indel); combine CPU per MAPQ.
+
+| Setting | mmq60 SNV | mmq60 indel | mmq1 SNV | mmq1 indel | CPU mmq60 / mmq1 |
+|---|---|---|---|---|---|
+| Defaults (W, indel scope, read gate, screened) | 2.06% | 1.17% | 2.11% | 1.42% | 115 / 166 s |
+| max, W, scope indel | 1.72% | 1.17% | 1.43% | 1.36% | 165 / 207 s |
+| max, W, scope lacking | 0.47% | 1.11% | 0.43% | 1.13% | 166 / 230 s |
+| max, W, scope all | 0.21% | 0.46% | 0.31% | 0.78% | 280 / 374 s |
+| max, K, scope indel | 1.66% | 0.75% | 1.37% | 0.82% | 173 / 212 s |
+| max, K, scope lacking | 0.26% | 0.69% | 0.27% | 0.53% | 165 / 255 s |
+| max, K, scope all | 0 (identical) | 0 | 0 | 0 | 291 / 378 s |
+| E3 joint HC from W + activity sidecar | 0.21% | 0.46% | 0.15% | 0.52% | |
+
+- K + scope all is record-for-record identical to exact (591 and 656 records). Not guaranteed in
+  general (combine merges cells in sample-name order, not the pipeline's -I order, and does not
+  replay GATK's random state), but here the differences never came into play. W + scope all is
+  identical to E3's joint run from W.
+- Reassembly scope is the knob that matters: SNV changes 1.7% -> 0.3% -> 0 (K) as it widens.
+  The SNV gap at scope indel is the GVCF merge itself (per-cell haplotypes and regions).
+- Scope lacking costs no more than max at scope indel (rescoring is replaced by reassembly; 562 /
+  619 intervals instead of ~200) and cuts SNV changes 4-5x. Its CPU is all reassembly PairHMM,
+  which proposal A (score only lacking cells) targets.
+- W vs K adds ~0.2% SNV and ~0.3-0.6% indel at every scope. The activity sidecar helps W at
+  mmq1 (combine does not use it yet).
+- Read gate, finder filter and screening together cost 0.3-0.7% SNV and nothing at indels.

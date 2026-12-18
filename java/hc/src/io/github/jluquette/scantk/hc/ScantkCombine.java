@@ -138,6 +138,17 @@ public final class ScantkCombine extends GATKTool {
     @Argument(fullName = "no-screen", doc = "Assemble indel intervals from all cells", optional = true)
     public boolean noScreen = false;
 
+    @Argument(fullName = "no-read-gate",
+              doc = "Rescore a cell wherever its GVCF lacks a union allele, not only where its reads show it",
+              optional = true)
+    public boolean noReadGate = false;
+
+    @Argument(fullName = "reassembly-scope",
+              doc = "Where joint reassembly (all cells genotyped) replaces the GVCF merge: indel (union indels), "
+                    + "lacking (also union sites where some cell lacks an allele), all (the whole interval)",
+              optional = true)
+    public String reassemblyScope = "indel";
+
     @Argument(fullName = StandardArgumentDefinitions.OUTPUT_LONG_NAME,
               shortName = StandardArgumentDefinitions.OUTPUT_SHORT_NAME, doc = "Output VCF")
     public GATKPath outputFile;
@@ -506,7 +517,7 @@ public final class ScantkCombine extends GATKTool {
             for (final Map.Entry<Integer, TreeSet<String>> e : w.union.entrySet()) {
                 final int p = e.getKey();
                 final String lr = w.refs.get(p);
-                if (e.getValue().stream().anyMatch(a -> !holds(c, p, lr, a) && c.support(p, lr, a) > 0)) {
+                if (e.getValue().stream().anyMatch(a -> !holds(c, p, lr, a) && (noReadGate || c.support(p, lr, a) > 0))) {
                     c.lack.add(p);
                 }
             }
@@ -514,11 +525,19 @@ public final class ScantkCombine extends GATKTool {
         final List<int[]> spans = new ArrayList<>();
         for (final Map.Entry<Integer, TreeSet<String>> e : w.union.entrySet()) {
             final String lr = w.refs.get(e.getKey());
-            if (e.getValue().stream().anyMatch(a -> a.length() != lr.length())) {
-                spans.add(new int[] {e.getKey() - indelPadding, e.getKey() + lr.length() + indelPadding});
+            final int p = e.getKey();
+            if (e.getValue().stream().anyMatch(a -> a.length() != lr.length())
+                    || ("lacking".equals(reassemblyScope) && cells.stream().anyMatch(c -> c.lack.contains(p)))) {
+                spans.add(new int[] {p - indelPadding, p + lr.length() + indelPadding});
             }
         }
-        w.indelIntervals.addAll(mergeSpans(w.iv.getContig(), spans));
+        if ("all".equals(reassemblyScope)) {
+            w.indelIntervals.add(w.iv);
+        } else if ("indel".equals(reassemblyScope) || "lacking".equals(reassemblyScope)) {
+            w.indelIntervals.addAll(mergeSpans(w.iv.getContig(), spans));
+        } else {
+            throw new UserException.BadInput("--reassembly-scope: indel, lacking or all");
+        }
         for (final SimpleInterval x : w.indelIntervals) {
             final Set<String> keep = new HashSet<>();
             for (final Cell c : cells) {
@@ -573,6 +592,9 @@ public final class ScantkCombine extends GATKTool {
         final Map<String, List<int[]>> spans = new TreeMap<>();
         for (final Work w : works) {
             for (final int p : c.lack.subSet(w.iv.getStart(), true, w.iv.getEnd(), true)) {
+                if (!noIndel && w.insideIndel(p)) {
+                    continue;  // reassembly replaces the merge there
+                }
                 spans.computeIfAbsent(w.iv.getContig(), k -> new ArrayList<>()).add(
                         new int[] {p - RESCORE_PADDING, p + w.refs.get(p).length() - 1 + RESCORE_PADDING});
             }
