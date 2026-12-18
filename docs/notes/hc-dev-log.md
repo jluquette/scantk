@@ -576,3 +576,67 @@ Cell genotypes changed vs exact (mmq60; mmq1 similar):
   pileups ~55 s: about 320 s, vs 539 s for exact at both MAPQs. Still JVM- and
   tool-overhead dominated; not yet a cost result. A cost test needs a lean single-process
   joint step and more cells.
+
+## Lean joint step: `scantk combine` (2026-12-18)
+
+`scantk combine` (ScantkCombine; first named `scantk joint`, renamed because the exact path is
+`--gatk scantk_joint`) does the E4b v2 joint phase in one JVM per MAPQ: candidates from the
+per-cell GVCFs, one pileup pass over all W CREVs, the read-gated allele filter, in-process
+rescoring (one single-sample HC engine per cell, forced union alleles, `--min-pruning 1000000`,
+BP_RESOLUTION, records patched into the cell's GVCF stream), screened indel reassembly (one
+multi-sample HC engine over the indel intervals, assembly from screened cells only, QUAL >= 30
+calls replace the merge inside), and GATK's GenotypeGVCFsEngine + ReferenceConfidenceVariantContextMerger
+in process elsewhere. HC arguments are parsed from `--hc-args` with barclay into
+HaplotypeCallerArgumentCollection and AssemblyRegionArgumentCollection.
+
+Checks:
+- Without `--cell-reads` it is CombineGVCFs + GenotypeGVCFs: 627/627 records equal in QUAL, GT,
+  AD, DP at mmq1; 576/577 at mmq60 (22:30085166, a homopolymer multi-allelic indel, keeps one
+  extra low-AC allele; CombineGVCFs merges twice, combine once). Inputs are merged in sample-name
+  order and a cell's new record replaces its earlier overlapping ones, as CombineGVCFs does.
+- 11 cells, 250 kb: equals the E4b v2 prototype except 2 of ~7,000 cell genotypes per MAPQ.
+  Fixed on the way: the prototype's pileup support check sent SNVs at positions with a longer
+  REF (a co-located deletion) to the indel-read count.
+- e2e (CI) now also checks one cell's GVCF from one `scantk hc` pass against `gatk
+  HaplotypeCaller -ERC BP_RESOLUTION` at MAPQ 60 and 1: identical.
+
+### Cost test: bulk + 10 PTA + 10 MDA, 22:30,000,001-31,000,000 (4 x 250 kb)
+
+| | CPU (s) | Notes |
+|---|---|---|
+| Exact (`scantk hc` joint on the BAMs, both MAPQs in one pass) | 6,368 | regions 1,351 / 2,431 / 1,828 / 758; peak RSS <= 0.95 GB |
+| Per-cell phase (`scantk hc` GVCF, both MAPQs, 21 cells) | 1,314 | mean 63 s per cell per Mb with 8 at once; 44-61 s alone |
+| `scantk combine` (both MAPQs, 4 regions) | 2,763 | mmq60 1,095 + mmq1 1,668; peak RSS 1.8-2.8 GB (-Xmx3000M) |
+
+- Region 1 is the 11-cell test region: exact 539 s (11 cells) -> 1,351 s (21 cells), 2.5x for 1.9x cells.
+- Two-phase total 4,077 s vs exact 6,368 s (1.6x). `combine` alone costs 2.1x the per-cell phase.
+- Accuracy vs exact, cell genotypes changed at shared records: SNV 1.75% (mmq60) / 2.16% (mmq1),
+  indel 0.53% / 0.91%; records lost/gained SNV 116/80 of 1,872 (mmq60), indel 18/15 of 954.
+- Per 250 kb: union alleles 1,800-3,000, lacking positions per cell 160-440, indel intervals
+  250-350 with 9-14 of 21 cells kept for assembly.
+
+### Profiles (JFR; Java samples plus native samples inside NEON PairHMM and compression)
+
+`scantk combine`, all 8 runs (shares of sampled CPU):
+
+| Stage | Share | Inside |
+|---|---|---|
+| Indel intervals | 76.4% | PairHMM 67.2%, assembly 3.2%, isActive 2.4%, realignment 1.5% |
+| Rescoring | 18.6% | PairHMM 8.3%, assembly 2.7%, GVCF reading 1.8%, realignment 1.3%, ref-conf model 1.0% |
+| Pileup, candidates, filter, GenotypeGVCFs | 4.8% | mostly GVCF reading |
+
+The joint step is dominated by PairHMM at indel intervals: every cell's reads are scored against
+the reassembled haplotypes, even cells whose own GVCF already holds the allele (most intervals are
+germline or noise indels). Assembly is only 6%.
+
+Per-cell `scantk hc` GVCF, 1 Mb, run alone:
+
+| Cell | CPU (wall) | Assembly | PairHMM | Ref-conf model | GVCF writing | Other |
+|---|---|---|---|---|---|---|
+| Bulk | 53 s (33 s) | 24.8% | 17.4% | 25.2% | 8.1% | pileups 6.5%, callRegion other 5.6% |
+| PTA C1 | 61 s (39 s) | 33.8% | 28.0% | 13.2% | 5.1% | annotations 4.5%, realignment 4.2% |
+| MDA C1 | 44 s (24 s) | 26.9% | 24.7% | 17.1% | 10.9% | callRegion other 4.0% |
+
+Sampled CPU is only 14-23 s of the 44-61 s: the rest is JIT compilation, GC and JVM startup, which a
+1 Mb run does not amortize. So 63 s/Mb overstates the per-cell cost; the steady-state rate
+needs a longer run.
