@@ -100,6 +100,23 @@ public final class ScantkHC extends AssemblyRegionWalker {
               optional = true)
     public List<String> mmqOutputs = new ArrayList<>();
 
+    // Experiment E1 (activity from single-sample runs); see ActivityEvaluator.
+    @Argument(fullName = "activity-dump", doc = "E1: write this single-sample run's activity inputs to "
+              + "PREFIX.mmqN.e1.gz and PREFIX.mmqN.pl.gz", optional = true)
+    public String activityDump = null;
+
+    @Argument(fullName = "activity-replay", doc = "E1: take each sample's activity inputs from its "
+              + "single-sample dump PREFIX (repeat once per sample)", optional = true)
+    public List<String> activityReplay = new ArrayList<>();
+
+    @Argument(fullName = "activity-verify", doc = "E1: also compute activity with the engine and count differences",
+              optional = true)
+    public boolean activityVerify = false;
+
+    @Argument(fullName = "region-log", doc = "E1: write each assembly region to PREFIX.mmqN.regions.tsv",
+              optional = true)
+    public String regionLog = null;
+
     /** One engine: a mapping-quality threshold and everything that calls at it. */
     private static final class Branch {
         final int mmq;
@@ -109,6 +126,8 @@ public final class ScantkHC extends AssemblyRegionWalker {
         CountingReadFilter readFilter;
         RandomState random;
         AssemblyRegionIterator regions;
+        ActivityEvaluator activity;
+        java.io.PrintWriter regionLog;
         int position;
         boolean done;
 
@@ -246,6 +265,22 @@ public final class ScantkHC extends AssemblyRegionWalker {
                     outputSitesOnlyVCFs);
             b.engine.writeHeader(b.writer, dict, getDefaultToolVCFHeaderLines());
             b.readFilter = makeReadFilter();
+            if (activityDump != null || !activityReplay.isEmpty() || activityVerify) {
+                final List<String> replayFiles = new ArrayList<>();
+                for (final String prefix : activityReplay) {
+                    replayFiles.add(prefix + ".mmq" + b.mmq + ".e1.gz");
+                }
+                b.activity = new ActivityEvaluator(b.engine, header, "MAPQ " + b.mmq,
+                        activityDump == null ? null : activityDump + ".mmq" + b.mmq, replayFiles, activityVerify);
+            }
+            if (regionLog != null) {
+                try {
+                    b.regionLog = new java.io.PrintWriter(new java.io.BufferedWriter(
+                            new java.io.FileWriter(regionLog + ".mmq" + b.mmq + ".regions.tsv")));
+                } catch (final java.io.IOException ex) {
+                    throw new UserException.CouldNotCreateOutputFile(regionLog, ex);
+                }
+            }
             b.random = RandomState.capture();
             logger.info("scantk hc: calling at minimum mapping quality " + b.mmq + " -> " + b.path);
         }
@@ -289,7 +324,7 @@ public final class ScantkHC extends AssemblyRegionWalker {
                 b.random.restore();
                 b.regions = new AssemblyRegionIterator(
                         new BranchShard(shard.getIntervals(), shard.getPaddedIntervals(), reads),
-                        header, reference, features, new SampleSplitEvaluator(b.engine), assemblyRegionArgs,
+                        header, reference, features, b.activity != null ? b.activity : new SampleSplitEvaluator(b.engine), assemblyRegionArgs,
                         shouldTrackPileupsForAssemblyRegions());
                 b.random = RandomState.capture();
                 b.position = -1;
@@ -330,6 +365,10 @@ public final class ScantkHC extends AssemblyRegionWalker {
             final FeatureContext featureContext = new FeatureContext(features, region.getPaddedSpan());
             final List<VariantContext> calls = b.engine.callRegion(region, featureContext, referenceContext);
             calls.forEach(b.writer::add);
+            if (b.regionLog != null) {
+                b.regionLog.println(region.getContig() + "\t" + region.getStart() + "\t" + region.getEnd()
+                        + "\t" + region.isActive());
+            }
             b.position = region.getStart();
             if (b == branches.get(0)) {
                 progressMeter.update(region.getSpan());
@@ -349,6 +388,12 @@ public final class ScantkHC extends AssemblyRegionWalker {
         for (final Branch b : branches) {
             if (b.writer != null) {
                 b.writer.close();
+            }
+            if (b.activity != null) {
+                b.activity.finish();
+            }
+            if (b.regionLog != null) {
+                b.regionLog.close();
             }
             if (b.engine != null) {
                 b.engine.shutdown();

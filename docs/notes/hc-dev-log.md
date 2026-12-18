@@ -265,3 +265,51 @@ CREV exactly, even with W0/W qualities, or those steps keep reading BAMs.
   and store the recalibration table, re-applied on reading). That is the
   next branch (`crev make --bqsr-table`, approved 2026-12-17). Depth,
   binned counts and CIGAR counts are exact either way.
+
+## E1: joint activity from single-sample runs (2026-12-17)
+
+**Question.** Within one SCAN2 run, can each cell's part of joint active-region
+detection be computed once, alone, and combined later with output identical to
+joint calling (`gatk4_joint`, i.e. `scantk hc` joint)?
+
+**How isActive works (GATK 4.7.0.0).** At each position, for each sample alone:
+reference-versus-any log10 likelihoods from that sample's pileup, plus soft-clip
+observations (alt elements next to a soft clip). The samples are then combined as
+a fake two-allele site by the activity genotyper; activity = qualToProb(QUAL).
+The combination uses the likelihoods as integer PLs (GenotypeBuilder.PL), and
+the soft-clip running average is fed sample by sample in split order.
+
+**The one cross-sample coupling** is downsampling: `--max-reads-per-alignment-start`
+(default 50) caps reads per start position across all samples together, with
+random draws in read order. Single-sample dumps are made without downsampling;
+the joint step recomputes a sample-position from its pileup wherever the joint
+pileup differs (checked by depth and an order-sensitive pileup hash).
+
+**Code (branch `e1-activity`, experimental options of `scantk hc`).**
+`--activity-dump PREFIX` (single-sample run), `--activity-replay PREFIX` (one
+per sample), `--activity-verify`, `--region-log PREFIX`; `ActivityEvaluator`
+rebuilds isActive from per-sample parts with GATK's own objects.
+
+**Test.** Gonzalez-Pena NA12878, b37 22:30,000,001-31,000,000, pipeline HC
+arguments (MAPQ 1 and 60 in one run). Two within-run sets: bulk + 10 PTA cells,
+bulk + 10 MDA cells.
+
+| | PTA mmq1 | PTA mmq60 | MDA mmq1 | MDA mmq60 |
+|---|---|---|---|---|
+| VCF records, replay vs joint | 2,585 identical | 2,363 identical | 2,297 identical | 2,003 identical |
+| Regions (active), replay vs joint | 7,481 (4,653) identical | 7,539 (4,626) identical | 7,601 (4,642) identical | 8,021 (3,714) identical |
+| Sample-positions taken from dumps | 98.3% | 98.9% | 99.7% | 100% |
+| Recomputed (joint downsampling changed the pileup) | 182,604 | 116,727 | 22,812 | 0 |
+| Dump likelihoods differing from joint, same pileup | 0 | 0 | 0 | 0 |
+
+Only the `##scantkCommandLine` header line differs. With `--activity-verify`,
+the rebuilt activity equals the engine's at every position (0 differences).
+
+**Size of the per-cell activity file** (3 integer PLs per covered position, plus
+rare soft-clip observations): 2.0-2.5 MB per Mb per MAPQ threshold as gzipped
+varints; 1.3-1.5 MB with columnar xz. Genome-wide about 4 GB per cell per
+threshold. MAPQ 1 and 60 streams are identical at only 21% (PTA C1) and 55%
+(bulk) of positions.
+
+**Timing.** Single-sample runs 1.1 min each; joint over 11 samples 36.8 min
+(PTA) and 17.3 min (MDA) for this 1 Mb.
