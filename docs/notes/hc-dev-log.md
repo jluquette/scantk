@@ -942,3 +942,38 @@ preserve 2.1's output would use ghost CREVs for optimization and testing.
 --crev-ghosts keeps them (--crev-no-ghosts still accepted; crev_ghosts defaults to false), and
 --hc-input crev without --crev-ghosts warns. tests/crev and tests/e2e make their CREVs with --ghosts
 (they check exact order and output); tests/crev also checks that the default keeps none. Both pass.
+
+## Realigned Gonzalez-Pena chr22 and CREV size by MAPQ cutoff (2026-12-18)
+
+All 21 chr22 BAMs realigned with bwa mem 0.7.19 to hs37d5 + Picard MarkDuplicates (`pena2/align.sh`;
+pairs paired-end, unpaired reads and reads without their mate single-end); no failures. Reads MAPQ 60
+after realignment (of reads CREVs keep or would ghost): bulk 88.7%, PTA 90.9%, MDA 90.1% (MDA was
+~40% with the submitters' alignment). The original SRA-aligned BAMs were then deleted (Joe's OK).
+
+W CREVs of whole chr22 at MAPQ cutoffs (mean MB; change vs cutoff 1 without ghosts). Ghost versions
+keep reads below the cutoff as ghosts (made by flagging them QC-fail), as exactness work would need.
+
+| | cutoff 1 | 20 | 40 | 60 |
+|---|---|---|---|---|
+| Bulk, no ghosts | 25.9 | 24.9 (-4.0%) | 23.9 (-7.6%) | 23.1 (-10.8%) |
+| Bulk, ghosts | 37.8 (+46%) | 37.6 | 37.1 | 36.8 (+42%) |
+| PTA (10), no ghosts | 56.3 | 55.4 (-1.5%) | 53.9 (-4.3%) | 51.8 (-7.9%) |
+| PTA, ghosts | 67.7 (+20%) | 67.5 | 66.7 | 65.5 (+16%) |
+| MDA (10), no ghosts | 32.4 | 31.9 (-1.6%) | 31.2 (-3.9%) | 29.8 (-8.1%) |
+| MDA, ghosts | 36.6 (+13%) | 36.7 | 36.5 | 36.1 (+11%) |
+
+So on properly aligned data a MAPQ cutoff saves at most ~8-11% (cutoff 60); turning ghosts off saves
+more (13-46%), which is already the default. Scripts: `crevq/one.sh`.
+
+## Umbreit et al. 2020 RPE-1 data (started 2026-12-18)
+
+PRJNA602546 (ENA run table: `umbreit/ena.tsv`). 82 single cells (40 bridge daughters in 20 sister
+pairs, 12 granddaughters in 3 quartets, 10 micronucleated G2 mothers, 20 micronucleus daughters in 10
+pairs; NovaSeq ~30x and HiSeq 4-15x) for scaling `combine`. SRA holds them aligned (bwa mem 0.7.12, hg38
++ sponge). Region dumps from SRA are too slow (~6 min per Mb per cell, ~100 s with 8 streams), so
+`umbreit/get.sh` downloads each run's .sra from the NCBI S3 mirror (~50-65 MB/s; ~1 TB in all),
+extracts chr22 with a local sam-dump, deletes the .sra and realigns (`umbreit/align.sh`: bwa mem 0.7.19,
+Broad hg38 alt-aware, MarkDuplicates, keep chr22). Bulk (decision): the deep Bridge Population 5a bulk is
+a 160 GB file, too big for this disk, so the bulk is a pool of the HiSeq bulks of populations 1a, 2b, 4b
+(~39x); each population's clonal mutations sit at ~1/6 VAF in it. Mechanical daughters (~4x) and the
+Zhang-era cells are left out.
