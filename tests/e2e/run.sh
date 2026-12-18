@@ -39,7 +39,7 @@ CREV_ARGS=(); i=0
 for s in Bulk_NA12878 PTA_NA12878_C1 SCMDA_NA12878_C1; do
     i=$((i + 1))
     if [ $i -eq 3 ]; then export SCANTK_CREV_FORCE_ZIP64=1; fi
-    "$ROOT/bin/scantk" crev make -T "$DATA/ref22.fa.gz" -o $s.crev "$DATA/$s.bam" 2> $s.crev.log
+    "$ROOT/bin/scantk" crev make --ghosts -T "$DATA/ref22.fa.gz" -o $s.crev "$DATA/$s.bam" 2> $s.crev.log
     unset SCANTK_CREV_FORCE_ZIP64
     CREV_ARGS+=(-I "crev:$OUT/$s.crev!/reads.cram")
 done

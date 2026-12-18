@@ -57,12 +57,13 @@ This directory is the SCAN2 pipeline as imported into
   strong (exact at bases that differ from the reference), for several times
   smaller files. Depth, binned counts and CIGAR counts are still identical;
   `--hc-input crev` needs the exact scheme, K (the default).
-* CREV files keep the reads SCAN2 never uses (duplicates, MAPQ 0, secondary,
-  QC-fail, placed unmapped) as ghost records, without bases or qualities, about
-  5% of the file. They make `scantk hc` read several CREVs in exactly the
-  order it reads the BAMs, which matters where it downsamples.
-  `--crev-no-ghosts` leaves them out; `--hc-input crev` output then differs
-  slightly from the BAMs' (a read here and there in DP and AD).
+* CREV files leave out the reads SCAN2 never uses (duplicates, MAPQ 0,
+  secondary, QC-fail, placed unmapped). `--crev-ghosts` keeps them as ghost
+  records, without bases or qualities: larger files, but `scantk hc` then reads
+  several CREVs in exactly the order it reads the BAMs, which matters where it
+  downsamples. Use it for work that must reproduce a baseline exactly; without
+  it `--hc-input crev` output differs slightly from the BAMs' (a read here and
+  there in DP and AD).
 * `--dbsnp` must be bgzipped and tabix-indexed (`.vcf.gz` with `.vcf.gz.tbi`):
   the tribble index of a plain VCF is loaded whole into every HaplotypeCaller
   run, which costs memory. See [Indexing dbSNP](#indexing-dbsnp).

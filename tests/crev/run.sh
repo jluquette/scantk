@@ -4,8 +4,9 @@
 #   tests/crev/run.sh [OUTDIR]
 #
 # On the bundled NA12878 slice (tests/data/na12878):
-#   1. scantk crev make for each BAM, once as usual and once with ZIP64 records
-#      forced (real CREVs pass 4 GB); Python's zipfile reads both and finds
+#   1. scantk crev make --ghosts for each BAM, once as usual and once with ZIP64 records
+#      forced (real CREVs pass 4 GB), and once without --ghosts (the default, no
+#      ghost records); Python's zipfile reads both and finds
 #      every member stored, and the forced ones carry ZIP64 records.
 #   2. The reads the scheme keeps from the BAM come back from each CREV with
 #      every field equal through htsjdk (scantk gatk PrintReads), and through
@@ -51,13 +52,23 @@ check() {  # check NAME A B: A and B (files) must be identical
 samples=(Bulk_NA12878 PTA_NA12878_C1 SCMDA_NA12878_C1)
 echo "crev make"
 for s in "${samples[@]}"; do
-    "$SCANTK" crev make -T "$REF" -o $s.crev "$DATA/$s.bam" 2> $s.make.log
-    SCANTK_CREV_FORCE_ZIP64=1 "$SCANTK" crev make -T "$REF" -o $s.z64.crev "$DATA/$s.bam" 2> $s.z64.make.log
+    "$SCANTK" crev make --ghosts -T "$REF" -o $s.crev "$DATA/$s.bam" 2> $s.make.log
+    SCANTK_CREV_FORCE_ZIP64=1 "$SCANTK" crev make --ghosts -T "$REF" -o $s.z64.crev "$DATA/$s.bam" 2> $s.z64.make.log
     for sc in W0 W; do
-        "$SCANTK" crev make --scheme $sc -T "$REF" -o $s.$sc.crev "$DATA/$s.bam" 2> $s.$sc.make.log
+        "$SCANTK" crev make --ghosts --scheme $sc -T "$REF" -o $s.$sc.crev "$DATA/$s.bam" 2> $s.$sc.make.log
     done
     echo "  $(tail -1 $s.make.log); sizes K/W0/W: $(wc -c < $s.crev | tr -d ' ')/$(wc -c < $s.W0.crev | tr -d ' ')/$(wc -c < $s.W.crev | tr -d ' ') bytes"
 done
+
+echo "crev make without --ghosts (the default) keeps no ghosts"
+s=${samples[1]}
+"$SCANTK" crev make -T "$REF" -o $s.noghost.crev "$DATA/$s.bam" 2> $s.noghost.make.log
+"$SCANTK" crev info --json $s.noghost.crev | python3 -c '
+import json, sys
+r = json.load(sys.stdin)["reads"]
+ok = r["ghosts"] == 0 and r["ghosts_kept"] is False and r["kept"] > 0
+print("  %s: ghosts %d, ghosts_kept %s, kept %d: %s" % (sys.argv[1], r["ghosts"], r["ghosts_kept"], r["kept"], "ok" if ok else "WRONG"))
+sys.exit(0 if ok else 1)' $s.noghost.crev
 
 echo "ZIP structure (Python zipfile)"
 python3 - "${samples[@]}" <<'EOF' || status=1

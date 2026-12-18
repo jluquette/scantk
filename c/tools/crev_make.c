@@ -50,9 +50,7 @@ static void usage(FILE *f)
         "Usage: scantk crev make [-@ THREADS] [--scheme K|W0|W] -T REF.fa -o OUT.crev IN.bam\n"
         "\n"
         "Writes the CREV file for one cell. Reads that SCAN2 never uses (unmapped,\n"
-        "secondary, QC fail, duplicate, MAPQ 0) are kept as ghost records when they\n"
-        "have a position: no bases, qualities or tags but RG, so that reading several\n"
-        "CREVs at once merges reads in the same order as reading the BAMs.\n"
+        "secondary, QC fail, duplicate, MAPQ 0) are left out, unless --ghosts.\n"
         "  -T, --reference FILE   reference FASTA (with .fai); also used to read IN if it is a CRAM\n"
         "  -o, --output FILE      the CREV file to write; written whole, then renamed into place\n"
         "  -@, --threads INT      extra threads for CRAM compression [0]\n"
@@ -61,9 +59,12 @@ static void usage(FILE *f)
         "                             reference keep their exact quality\n"
         "                         W: W0, and inserted bases keep their exact quality too\n"
         "      --strong-q INT     the quality stored for strong bases (Q18 or above) in W0/W [37]\n"
-        "      --no-ghosts        drop unused reads entirely: a smaller file, but several CREVs read\n"
-        "                         at once no longer give exactly the BAMs' read order (GATK output\n"
-        "                         then differs slightly where it downsamples)\n");
+        "      --ghosts           keep the unused reads that have a position as ghost records (no\n"
+        "                         bases, qualities or tags but RG), so that reading several CREVs at\n"
+        "                         once merges reads in exactly the BAMs' order and GATK gives the\n"
+        "                         same output as from the BAMs where it downsamples. For work that\n"
+        "                         must reproduce a baseline exactly; larger files\n"
+        "      --no-ghosts        leave them out (the default)\n");
 }
 
 static void json_str(kstring_t *s, const char *v)
@@ -194,11 +195,12 @@ int crev_make_main(int argc, char **argv)
         {"scheme", required_argument, NULL, 's'},
         {"strong-q", required_argument, NULL, 1},
         {"no-ghosts", no_argument, NULL, 2},
+        {"ghosts", no_argument, NULL, 3},
         {"help", no_argument, NULL, 'h'},
         {NULL, 0, NULL, 0}
     };
     const char *ref = NULL, *out = NULL;
-    int threads = 0, c, strong = 37, ghosts = 1;
+    int threads = 0, c, strong = 37, ghosts = 0;
     enum scheme sch = SCHEME_K;
     while ((c = getopt_long(argc, argv, "T:o:@:s:h", lopts, NULL)) >= 0) {
         switch (c) {
@@ -216,6 +218,7 @@ int crev_make_main(int argc, char **argv)
             if (strong < 18 || strong > 93) { tool_err("crev make", "--strong-q must be 18 to 93"); return 2; }
             break;
         case 2: ghosts = 0; break;
+        case 3: ghosts = 1; break;
         case 'h': usage(stdout); return 0;
         default: usage(stderr); return 2;
         }

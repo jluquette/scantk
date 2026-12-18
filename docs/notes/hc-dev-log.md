@@ -932,3 +932,13 @@ options given on its own overrides the preset (the options are null until given)
 values are logged. Checked on 11 cells, 250 kb: default == previous defaults; max == old build with
 the six options given; max + --max-haplotypes 32 --skip-identical-haplotypes true == old maxc;
 --no-screen alone == old build with it; a bad preset is refused.
+
+### Ghosts off by default (2026-12-18)
+
+Joe: --no-ghosts is the production default; ghosts are only for work that must stay exact. They
+keep their value later: e.g. once happy with pipeline v2.1, a new feature on top of it that must
+preserve 2.1's output would use ghost CREVs for optimization and testing.
+`crev make` now writes no ghosts unless --ghosts (--no-ghosts still accepted); the pipeline's
+--crev-ghosts keeps them (--crev-no-ghosts still accepted; crev_ghosts defaults to false), and
+--hc-input crev without --crev-ghosts warns. tests/crev and tests/e2e make their CREVs with --ghosts
+(they check exact order and output); tests/crev also checks that the default keeps none. Both pass.
