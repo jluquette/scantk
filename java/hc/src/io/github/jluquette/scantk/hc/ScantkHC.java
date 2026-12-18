@@ -113,6 +113,14 @@ public final class ScantkHC extends AssemblyRegionWalker {
               optional = true)
     public boolean activityVerify = false;
 
+    @Argument(fullName = "activity-regions", doc = "E2: build assembly regions from the --activity-replay "
+              + "files without pileups (pileups only where downsampling may have changed them)", optional = true)
+    public boolean activityRegions = false;
+
+    @Argument(fullName = "activity-only", doc = "E2: with --activity-dump, write activity only; call no regions",
+              optional = true)
+    public boolean activityOnly = false;
+
     @Argument(fullName = "region-log", doc = "E1: write each assembly region to PREFIX.mmqN.regions.tsv",
               optional = true)
     public String regionLog = null;
@@ -125,9 +133,11 @@ public final class ScantkHC extends AssemblyRegionWalker {
         VariantContextWriter writer;
         CountingReadFilter readFilter;
         RandomState random;
-        AssemblyRegionIterator regions;
+        Iterator<AssemblyRegion> regions;
+        FileActivityRegionIterator fileRegions;
         ActivityEvaluator activity;
         java.io.PrintWriter regionLog;
+        long[] pulled = new long[1];
         int position;
         boolean done;
 
@@ -265,7 +275,11 @@ public final class ScantkHC extends AssemblyRegionWalker {
                     outputSitesOnlyVCFs);
             b.engine.writeHeader(b.writer, dict, getDefaultToolVCFHeaderLines());
             b.readFilter = makeReadFilter();
-            if (activityDump != null || !activityReplay.isEmpty() || activityVerify) {
+            if (activityRegions) {
+                if (activityReplay.isEmpty() || activityDump != null || activityVerify) {
+                    throw new UserException("--activity-regions needs --activity-replay, without dump or verify");
+                }
+            } else if (activityDump != null || !activityReplay.isEmpty() || activityVerify) {
                 final List<String> replayFiles = new ArrayList<>();
                 for (final String prefix : activityReplay) {
                     replayFiles.add(prefix + ".mmq" + b.mmq + ".e1.gz");
@@ -317,11 +331,39 @@ public final class ScantkHC extends AssemblyRegionWalker {
                             }
                         }));
                 reads = new ReadTransformingIterator(reads, makePostReadFilterTransformer());
+                OverflowTracker overflow = null;
+                if (activityRegions) {
+                    overflow = new OverflowTracker(reads, header, assemblyRegionArgs.maxReadsPerAlignmentStart);
+                    reads = overflow;
+                }
                 final ReadsDownsampler downsampler = createDownsampler();
                 if (downsampler != null) {
                     reads = new ReadsDownsamplingIterator(reads, downsampler);
                 }
+                if (regionLog != null) {
+                    final Iterator<GATKRead> inner = reads;
+                    final long[] count = b.pulled;
+                    reads = new Iterator<GATKRead>() {
+                        @Override public boolean hasNext() { return inner.hasNext(); }
+                        @Override public GATKRead next() { count[0]++; return inner.next(); }
+                    };
+                }
                 b.random.restore();
+                if (activityRegions) {
+                    final java.util.Map<String, ActivityFile.CompactReader> files = new java.util.HashMap<>();
+                    for (final String prefix : activityReplay) {
+                        final ActivityFile.CompactReader f =
+                                new ActivityFile.CompactReader(prefix + ".mmq" + b.mmq + ".pl.gz");
+                        files.put(f.sample, f);
+                    }
+                    if (b.fileRegions != null) {
+                        logger.info("E2 MAPQ " + b.mmq + ": " + b.fileRegions.summary());
+                        b.fileRegions.close();
+                    }
+                    b.fileRegions = new FileActivityRegionIterator(reads, overflow, shard.getIntervals(), header,
+                            reference, assemblyRegionArgs, b.engine, files);
+                    b.regions = b.fileRegions;
+                } else
                 b.regions = new AssemblyRegionIterator(
                         new BranchShard(shard.getIntervals(), shard.getPaddedIntervals(), reads),
                         header, reference, features, b.activity != null ? b.activity : new SampleSplitEvaluator(b.engine), assemblyRegionArgs,
@@ -363,11 +405,14 @@ public final class ScantkHC extends AssemblyRegionWalker {
             }
             final ReferenceContext referenceContext = new ReferenceContext(reference, region.getPaddedSpan());
             final FeatureContext featureContext = new FeatureContext(features, region.getPaddedSpan());
-            final List<VariantContext> calls = b.engine.callRegion(region, featureContext, referenceContext);
+            final long seedBefore = b.regionLog != null ? RandomState.seedFingerprint() : 0;
+            final List<VariantContext> calls = activityOnly ? java.util.Collections.emptyList()
+                    : b.engine.callRegion(region, featureContext, referenceContext);
             calls.forEach(b.writer::add);
             if (b.regionLog != null) {
                 b.regionLog.println(region.getContig() + "\t" + region.getStart() + "\t" + region.getEnd()
-                        + "\t" + region.isActive());
+                        + "\t" + region.isActive() + "\t" + b.pulled[0] + "\t" + region.getReads().size()
+                        + "\t" + seedBefore + "\t" + RandomState.seedFingerprint());
             }
             b.position = region.getStart();
             if (b == branches.get(0)) {
@@ -391,6 +436,10 @@ public final class ScantkHC extends AssemblyRegionWalker {
             }
             if (b.activity != null) {
                 b.activity.finish();
+            }
+            if (b.fileRegions != null) {
+                logger.info("E2 MAPQ " + b.mmq + ": " + b.fileRegions.summary());
+                b.fileRegions.close();
             }
             if (b.regionLog != null) {
                 b.regionLog.close();

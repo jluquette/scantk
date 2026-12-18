@@ -313,3 +313,57 @@ threshold. MAPQ 1 and 60 streams are identical at only 21% (PTA C1) and 55%
 
 **Timing.** Single-sample runs 1.1 min each; joint over 11 samples 36.8 min
 (PTA) and 17.3 min (MDA) for this 1 Mb.
+
+## E2: exact joint step from K CREVs and per-cell activity files (2026-12-17)
+
+**Design.** `scantk hc --activity-regions --activity-replay PREFIX...` replaces
+GATK's AssemblyRegionIterator with `FileActivityRegionIterator`: activity at
+every interval position from the per-cell PL files (no pileups), GATK's
+BandPassActivityProfile and region rules, reads given to regions exactly as
+GATK does. Cross-cell downsampling (50 reads per start) is handled by
+`OverflowTracker` ahead of the downsampler: at a start with more than 50 reads,
+each sample with reads there is stale over their span, and its pileup column is
+rebuilt from the downsampled reads with AlignmentStateMachine (LIBS's per-read
+logic). Reads are pulled exactly as far as LIBS would have pulled them when
+each region is called (next covered position plus one look-ahead read), because
+the downsampler and QD jitter share GATK's random generator. Per-cell pass:
+`--activity-dump --activity-only --max-reads-per-alignment-start 0`.
+
+**Test** (b37 22:30,000,001-30,250,000, Gonzalez-Pena; per-cell dumps from
+BAMs, joint from K CREVs; baseline = joint `scantk hc` from BAMs).
+
+| | PTA (bulk + 10) | MDA (bulk + 10) |
+|---|---|---|
+| Records mmq1 / mmq60 | 656 / 591, identical to a baseline run | 558 / 508, identical |
+| Regions | identical | identical |
+| Sample-positions rebuilt (stale) | 1.5% / 1.1% | 0.06% / 0 |
+| Wall, baseline vs E2 | 509 s vs 497 s | 237 s vs 229 s |
+| Peak RSS, baseline vs E2 | 1.27 vs 1.37 GB | 1.24 vs 1.24 GB |
+| Max heap after GC | 728 vs 803 MB | 632 vs 547 MB |
+
+Per-cell activity pass: 12 s wall per cell (about 3 s CPU, the rest JVM
+start), peak RSS 0.49 GB; files 0.5 MB per threshold per cell for 250 kb.
+K CREVs (whole chr22): 23 s per sample, peak 600 MB.
+
+**Profile, PTA baseline (JFR, `e2/tools/prof.py`):** assembly 62.5% of CPU,
+realignment to best haplotype 11.3%, activity 12.9% (split 5.8%, combine 7.0%),
+PairHMM 5.5% (native), locus iteration 2.6%. E2 removes the split and locus
+iteration; its activity cost is the combine (6.0% PTA, 10.9% MDA). Sampled
+allocation about 280 GB per PTA run: assembly 53%, PairHMM 24%, realignment 11%.
+
+**Nondeterminism found (existing code, not E2).** Two-threshold `scantk hc`
+(`--mmq-output`) gave one of two outputs at two PTA sites (22:30159867,
+22:30212194: one read of AD in a few samples). Seeds of GATK's random generator
+and reads pulled were identical across runs. Observed:
+
+| Runs (full 250 kb, PTA, mmq60 output) | Correct (= GATK) | Wrong |
+|---|---|---|
+| stock GATK, no JFR | 3 | 0 |
+| stock GATK, JFR | 3 | 0 |
+| scantk hc single threshold, no JFR | 3 | 0 |
+| scantk hc two thresholds, no JFR | 3 | 0 |
+| scantk hc two thresholds, JFR (baseline and E2 runs) | 3 | 3 |
+
+So the flip needs scantk hc and JFR; suspect: native PairHMM (JNI) reading
+uninitialized memory or similar, perturbed by JFR's thread sampling. Not yet
+investigated. E2 runs matched a baseline run in every case.
