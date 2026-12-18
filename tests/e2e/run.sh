@@ -6,8 +6,10 @@
 # On the bundled NA12878 slice (tests/data/na12878), runs gatk HaplotypeCaller
 # at MAPQ 60 and at MAPQ 1, and two `scantk hc` passes writing both thresholds,
 # one reading the BAMs and one reading CREV files made from them (one with
-# ZIP64 records forced), all four at once; then requires each scantk output to
-# be record-for-record identical to GATK's on this machine. Needs gatk 4.7.0.0
+# ZIP64 records forced); and, for one cell, per-cell GVCFs (BP_RESOLUTION, as
+# the two-phase joint step reads them) from gatk at each threshold and from one
+# scantk hc pass; all at once. Then requires each scantk output to be
+# record-for-record identical to GATK's on this machine. Needs gatk 4.7.0.0
 # and python3 on PATH, and `make` run first. Exits 1 on any difference.
 set -euo pipefail
 
@@ -53,7 +55,16 @@ CREV_HC_ARGS+=("${CREV_ARGS[@]}")
 # header; the slice's reference has only chromosome 22. This only skips that check.
 CREV_HC_ARGS+=(--disable-sequence-dictionary-validation true)
 
+# Per-cell GVCF of one cell (the first phase of two-phase calling)
+GVCF_ARGS=(-R "$DATA/ref22.fa.gz" --dbsnp "$DATA/dbsnp.vcf.gz" -L 22:25300001-25325000
+           -I "$DATA/PTA_NA12878_C1.bam" --dont-use-soft-clipped-bases --min-base-quality-score 10
+           --emit-ref-confidence BP_RESOLUTION)
+
 start=$SECONDS
+timed gvcf_gatk60 gatk --java-options "$JAVA_OPTS" HaplotypeCaller "${GVCF_ARGS[@]}" --minimum-mapping-quality 60 -O gatk.mmq60.g.vcf &
+timed gvcf_gatk1 gatk --java-options "$JAVA_OPTS" HaplotypeCaller "${GVCF_ARGS[@]}" --minimum-mapping-quality 1 -O gatk.mmq1.g.vcf &
+timed gvcf_scantk "$ROOT/bin/scantk" hc --java-options "$JAVA_OPTS" "${GVCF_ARGS[@]}" \
+    --minimum-mapping-quality 1 -O scantk.mmq1.g.vcf --mmq-output 60:scantk.mmq60.g.vcf &
 timed gatk60 gatk --java-options "$JAVA_OPTS" HaplotypeCaller "${ARGS[@]}" --minimum-mapping-quality 60 -O gatk.mmq60.vcf &
 timed gatk1 gatk --java-options "$JAVA_OPTS" HaplotypeCaller "${ARGS[@]}" --minimum-mapping-quality 1 -O gatk.mmq1.vcf &
 timed scantk "$ROOT/bin/scantk" hc --java-options "$JAVA_OPTS" "${ARGS[@]}" \
@@ -64,7 +75,7 @@ wait
 total=$((SECONDS - start))
 
 status=0
-for r in gatk60 gatk1 scantk crev; do
+for r in gatk60 gatk1 scantk crev gvcf_gatk60 gvcf_gatk1 gvcf_scantk; do
     if [ "$(cat $r.secs)" = FAILED ]; then
         echo "$r failed; last lines of $OUT/$r.log:"
         tail -20 "$r.log"
@@ -81,8 +92,11 @@ for m in 60 1; do
         input=BAMs; [ $r = crev ] && input="CREV files"
         printf '%-8s %-12s %8s  %s\n' $m "$input" "$(cat gatk$m.secs)/$(cat $r.secs)" "$res"
     done
+    res=$(python3 "$ROOT/tests/exact/vcf_records_equal.py" gatk.mmq$m.g.vcf scantk.mmq$m.g.vcf | head -1 || true)
+    case $res in identical:*) ;; *) status=1 ;; esac
+    printf '%-8s %-12s %8s  %s\n' $m "GVCF, 1 cell" "$(cat gvcf_gatk$m.secs)/$(cat gvcf_scantk.secs)" "$res"
 done
-echo "gatk/scantk seconds per run; all four ran at once, ${total} s in all"
+echo "gatk/scantk seconds per run; all seven ran at once, ${total} s in all"
 echo "GATK's PairHMM:"
 grep -h "PairHMM implementation\|Falling back\|Using.*PairHMM" gatk60.log | head -2 | sed 's/^[0-9:. ]*[A-Z]* *[A-Za-z]* - /  /' || true
 echo "scantk's PairHMM:"
