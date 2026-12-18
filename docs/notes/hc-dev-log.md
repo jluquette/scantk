@@ -675,3 +675,37 @@ Cell genotypes changed at shared records (SNV / indel); combine CPU per MAPQ.
 - W vs K adds ~0.2% SNV and ~0.3-0.6% indel at every scope. The activity sidecar helps W at
   mmq1 (combine does not use it yet).
 - Read gate, finder filter and screening together cost 0.3-0.7% SNV and nothing at indels.
+
+## Proposal A (score only lacking cells against pooled haplotypes) and B (QUAL bound) (2026-12-18)
+
+Built: `--reassembly-genotyping all|lacking` and `--min-qual-bound N` (+ `--qual-bound-read-phred`, 45).
+`lacking`: the multi-sample engine only assembles (the shadowed assembler records each region's
+haplotypes and returns the reference alone, so no PairHMM); each cell lacking a union allele in a
+region is then genotyped alone (BP_RESOLUTION, union alleles forced) against the recorded haplotypes
+over the same region spans, and its records at the lacking positions are patched into the GVCF merge.
+Padded spans matched in every case (0 misses).
+
+Bulk + 10 PTA, 250 kb, W CREVs, against exact; cell genotypes changed SNV / indel, combine CPU:
+
+| Setting | mmq60 | mmq1 | CPU mmq60 / mmq1 |
+|---|---|---|---|
+| defaults (scope indel, joint reassembly) | 2.06% / 1.17% | 2.11% / 1.42% | 115 / 166 s |
+| defaults + A | 2.30% / 6.70% | 2.33% / 6.12% | 126 / 155 s |
+| max, scope lacking, joint | 0.47% / 1.11% | 0.43% / 1.13% | 166 / 230 s |
+| max, scope lacking + A | 0.70% / 1.49% | 0.56% / 2.09% | 255 / 338 s |
+| max, scope all + A (K) | 0.48% / 0.68% | 0.46% / 1.31% | 378 / 457 s |
+| defaults + B (30) | 2.04% / 1.18% | 2.09% / 1.42% | 127 / 168 s |
+| max, scope lacking + B (30) | 0.47% / 0.94% | 0.43% / 1.24% | 155 / 235 s |
+
+- A is slower and less accurate. Nearly every cell lacks some union allele in nearly every region
+  (5,600 single-cell scorings over ~560 regions at max settings; ~1,000 over ~200 even with the
+  read gate), so A does about as much PairHMM as joint genotyping, plus per-cell reference-confidence
+  work. Scoring without the forced union alleles changed neither cost nor accuracy (tested, removed).
+- A loses accuracy at indels (6.7% vs 1.2% at defaults): cells that hold the allele keep their own
+  GVCF representation of nearby indels, and the merge mixes representations that joint
+  reassembly would unify.
+- The joint step's PairHMM is not duplicated work: it scores reads against pooled haplotypes the
+  per-cell step never saw. Cutting it needs fewer regions or fewer reads per region, not fewer cells.
+- B at 30 drops 40-290 alleles per run; accuracy unchanged within noise, CPU change small (-7% at
+  max/scope lacking mmq60, noise elsewhere).
+- Both left as knobs, off by default.

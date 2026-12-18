@@ -26,6 +26,7 @@ import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.NavigableSet;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
@@ -67,6 +68,7 @@ import org.broadinstitute.hellbender.tools.walkers.haplotypecaller.HaplotypeCall
 import org.broadinstitute.hellbender.tools.walkers.haplotypecaller.HaplotypeCallerEngine;
 import org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ReferenceConfidenceMode;
 import org.broadinstitute.hellbender.tools.walkers.haplotypecaller.readthreading.ScantkAssemblyScreen;
+import org.broadinstitute.hellbender.tools.walkers.haplotypecaller.readthreading.ScantkHaplotypeReuse;
 import org.broadinstitute.hellbender.utils.SimpleInterval;
 import org.broadinstitute.hellbender.utils.downsampling.PositionalDownsampler;
 import org.broadinstitute.hellbender.utils.downsampling.ReadsDownsamplingIterator;
@@ -148,6 +150,31 @@ public final class ScantkCombine extends GATKTool {
                     + "lacking (also union sites where some cell lacks an allele), all (the whole interval)",
               optional = true)
     public String reassemblyScope = "indel";
+
+    @Argument(fullName = "reassembly-genotyping",
+              doc = "Inside reassembly intervals: all (every cell genotyped jointly against the pooled haplotypes; "
+                    + "the calls replace the GVCF merge) or lacking (pooled reads only assemble; cells lacking a union "
+                    + "allele are scored alone against the pooled haplotypes and patched into the GVCF merge)",
+              optional = true)
+    public String reassemblyGenotyping = "all";
+
+    @Argument(fullName = "min-qual-bound",
+              doc = "Drop a union allele from rescoring and reassembly when an upper bound on its joint QUAL is below "
+                    + "this: the finders' GVCF PL[0] plus, for every other cell, its supporting reads times "
+                    + "--qual-bound-read-phred. The allele still reaches the GVCF merge from its finders. 0: off",
+              optional = true)
+    public int minQualBound = 0;
+
+    @Argument(fullName = "qual-bound-read-phred",
+              doc = "Most evidence one supporting read can add, in phred, for --min-qual-bound", optional = true)
+    public int qualBoundReadPhred = 45;
+
+    private boolean lackingOnly() {
+        if (!"all".equals(reassemblyGenotyping) && !"lacking".equals(reassemblyGenotyping)) {
+            throw new UserException.BadInput("--reassembly-genotyping: all or lacking");
+        }
+        return "lacking".equals(reassemblyGenotyping);
+    }
 
     @Argument(fullName = StandardArgumentDefinitions.OUTPUT_LONG_NAME,
               shortName = StandardArgumentDefinitions.OUTPUT_SHORT_NAME, doc = "Output VCF")
@@ -280,6 +307,8 @@ public final class ScantkCombine extends GATKTool {
         final List<SimpleInterval> indelIntervals = new ArrayList<>();
         final List<Set<String>> screen = new ArrayList<>();
         final List<VariantContext> indelCalls = new ArrayList<>();
+        /** --reassembly-genotyping lacking: the pooled assembly of each region */
+        final List<ScantkHaplotypeReuse.Region> pooled = new ArrayList<>();
 
         Work(final SimpleInterval iv) {
             this.iv = iv;
@@ -506,7 +535,20 @@ public final class ScantkCombine extends GATKTool {
                         others.add(c);
                     }
                 }
-                return pl0 < minFinderPl && others.stream().noneMatch(c -> c.support(p, lr, a) > 0);
+                if (pl0 < minFinderPl && others.stream().noneMatch(c -> c.support(p, lr, a) > 0)) {
+                    return true;
+                }
+                if (minQualBound > 0) {
+                    long bound = pl0;
+                    for (final Cell c : others) {
+                        bound += (long) c.support(p, lr, a) * qualBoundReadPhred;
+                    }
+                    if (bound < minQualBound) {
+                        qualPruned++;
+                        return true;
+                    }
+                }
+                return false;
             });
             after += e.getValue().size();
             if (e.getValue().isEmpty()) {
@@ -589,11 +631,67 @@ public final class ScantkCombine extends GATKTool {
 
     // ---- stage 4: rescoring each cell at its lacking positions
     private void rescore(final List<Work> works, final Cell c, final HcArgs a) {
+        try (ReadsPathDataSource ds = new ReadsPathDataSource(new GATKPath(c.reads).toPath(), makeSamReaderFactory())) {
+            final HaplotypeCallerEngine e = engine(a, ds.getHeader());
+            replayPooled(works, c, a, e, ds);
+            rescoreAlone(works, c, a, e, ds);
+            e.shutdown();
+        }
+    }
+
+    /** --reassembly-genotyping lacking: score this cell against the pooled haplotypes where it lacks an allele. */
+    private void replayPooled(final List<Work> works, final Cell c, final HcArgs a, final HaplotypeCallerEngine e,
+                              final ReadsPathDataSource ds) {
+        final SAMFileHeader h = ds.getHeader();
+        final ReferenceDataSource reference = ScantkEngineAccess.reference(this);
+        for (final Work w : works) {
+            for (final ScantkHaplotypeReuse.Region r : w.pooled) {
+                final NavigableSet<Integer> here = c.lack.subSet(r.span.getStart(), true, r.span.getEnd(), true);
+                if (r.haplotypes.isEmpty() || here.isEmpty()) {
+                    continue;
+                }
+                final AssemblyRegion region = new AssemblyRegion(r.span, r.paddedSpan, true, h);
+                region.addAll(cellReads(ds, r.paddedSpan, a, h));
+                ScantkHaplotypeReuse.replay(r);
+                try {
+                    for (final VariantContext vc : e.callRegion(region, new FeatureContext(features, region.getPaddedSpan()),
+                            new ReferenceContext(reference, region.getPaddedSpan()))) {
+                        if (here.contains(vc.getStart()) && !c.override.containsKey(vc.getStart())) {
+                            c.override.put(vc.getStart(), vc);
+                        }
+                    }
+                } finally {
+                    ScantkHaplotypeReuse.clear();
+                }
+                replayed++;
+            }
+        }
+    }
+
+    private long replayed = 0, qualPruned = 0;
+
+    /** One cell's reads over a span, through HaplotypeCaller's transformer, filters and downsampler. */
+    private List<GATKRead> cellReads(final ReadsPathDataSource ds, final SimpleInterval span, final HcArgs a,
+                                     final SAMFileHeader h) {
+        Iterator<GATKRead> reads = ds.query(span);
+        reads = new ReadTransformingIterator(reads, HaplotypeCallerEngine.makeStandardHCReadTransformer());
+        reads = new ReadFilteringIterator(reads, hcReadFilter(h));
+        if (a.region.maxReadsPerAlignmentStart > 0) {
+            reads = new ReadsDownsamplingIterator(reads, new PositionalDownsampler(a.region.maxReadsPerAlignmentStart, h));
+        }
+        final List<GATKRead> out = new ArrayList<>();
+        reads.forEachRemaining(out::add);
+        return out;
+    }
+
+    /** Rescoring from this cell's reads alone, with the union alleles forced. */
+    private void rescoreAlone(final List<Work> works, final Cell c, final HcArgs a, final HaplotypeCallerEngine e,
+                              final ReadsPathDataSource ds) {
         final Map<String, List<int[]>> spans = new TreeMap<>();
         for (final Work w : works) {
             for (final int p : c.lack.subSet(w.iv.getStart(), true, w.iv.getEnd(), true)) {
-                if (!noIndel && w.insideIndel(p)) {
-                    continue;  // reassembly replaces the merge there
+                if (c.override.containsKey(p) || (!noIndel && !lackingOnly() && w.insideIndel(p))) {
+                    continue;  // done from the pooled haplotypes, or joint reassembly replaces the merge there
                 }
                 spans.computeIfAbsent(w.iv.getContig(), k -> new ArrayList<>()).add(
                         new int[] {p - RESCORE_PADDING, p + w.refs.get(p).length() - 1 + RESCORE_PADDING});
@@ -602,8 +700,7 @@ public final class ScantkCombine extends GATKTool {
         if (spans.isEmpty()) {
             return;
         }
-        try (ReadsPathDataSource ds = new ReadsPathDataSource(new GATKPath(c.reads).toPath(), makeSamReaderFactory())) {
-            final HaplotypeCallerEngine e = engine(a, ds.getHeader());
+        {
             final ReferenceDataSource reference = ScantkEngineAccess.reference(this);
             for (final Map.Entry<String, List<int[]>> s : spans.entrySet()) {
                 final AssemblyRegionIterator it = regions(a, e, ds, mergeSpans(s.getKey(), s.getValue()));
@@ -617,7 +714,6 @@ public final class ScantkCombine extends GATKTool {
                     }
                 }
             }
-            e.shutdown();
         }
     }
 
@@ -640,6 +736,9 @@ public final class ScantkCombine extends GATKTool {
                 }
                 ScantkAssemblyScreen.set(r -> keep.contains(ReadUtils.getSampleName(r, h)));
             }
+            if (lackingOnly()) {
+                ScantkHaplotypeReuse.record(w.pooled);
+            }
             try {
                 for (final VariantContext vc : e.callRegion(region, new FeatureContext(features, region.getPaddedSpan()),
                         new ReferenceContext(reference, region.getPaddedSpan()))) {
@@ -649,6 +748,7 @@ public final class ScantkCombine extends GATKTool {
                 }
             } finally {
                 ScantkAssemblyScreen.clear();
+                ScantkHaplotypeReuse.clear();
             }
         }
     }
@@ -692,7 +792,7 @@ public final class ScantkCombine extends GATKTool {
                 }
                 here.addAll(c.active);
             }
-            if (!variant || p < iv.getStart() || w.insideIndel(p)) {
+            if (!variant || p < iv.getStart() || (!lackingOnly() && w.insideIndel(p))) {
                 continue;
             }
             counts[0]++;
@@ -776,9 +876,21 @@ public final class ScantkCombine extends GATKTool {
                 lack += c.lack.size();
             }
             logger.info(String.format("scantk combine: union alleles %d -> %d after the read filter; lacking positions per cell %.1f; "
-                    + "%d indel intervals, cells kept per interval %.2f of %d", before, after, lack / (double) cells.size(),
-                    nIndel, kept / (double) Math.max(1, nIndel), cells.size()));
+                    + "%d indel intervals, cells kept per interval %.2f of %d; QUAL bound dropped %d", before, after, lack / (double) cells.size(),
+                    nIndel, kept / (double) Math.max(1, nIndel), cells.size(), qualPruned));
 
+            HcArgs indelArgs = null;
+            if (!noIndel && lackingOnly()) {
+                indelArgs = parseHcArgs("");
+                indelEngine = engine(indelArgs, all.getHeader());
+                for (final Work w : works) {
+                    indels(w, indelEngine, indelArgs, all);
+                }
+                clock.lap("pooled assembly");
+                logger.info("scantk combine: pooled assembly regions " + works.stream().mapToInt(w -> w.pooled.size()).sum()
+                        + ", with variation " + works.stream().mapToLong(w -> w.pooled.stream()
+                                .filter(r -> !r.haplotypes.isEmpty()).count()).sum());
+            }
             if (!noRescore && lack > 0) {
                 final File unionFile = new File(outputFile.toString() + ".union.vcf");
                 final VCFHeader uh = new VCFHeader();
@@ -805,10 +917,11 @@ public final class ScantkCombine extends GATKTool {
                 }
                 clock.lap("rescore");
                 logger.info("scantk combine: rescored records patched in: "
-                        + cells.stream().mapToInt(c -> c.override.size()).sum());
+                        + cells.stream().mapToInt(c -> c.override.size()).sum() + "; single-cell scorings against pooled haplotypes "
+                        + replayed + " (padded-span mismatches " + ScantkHaplotypeReuse.misses() + ")");
             }
-            if (!noIndel) {
-                final HcArgs indelArgs = parseHcArgs("");
+            if (!noIndel && !lackingOnly()) {
+                indelArgs = parseHcArgs("");
                 indelEngine = engine(indelArgs, all.getHeader());
                 for (final Work w : works) {
                     indels(w, indelEngine, indelArgs, all);

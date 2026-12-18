@@ -152,6 +152,19 @@ public final class ReadThreadingAssembler {
         Utils.validateArg( fullReferenceWithPadding.length == refLoc.size(), "Reference bases and reference loc must be the same size.");
         ParamUtils.isPositiveOrZero(pruneFactor, "Pruning factor cannot be negative");
 
+        // SCANTK: genotype against haplotypes assembled earlier from pooled reads (scantk combine)
+        final ScantkHaplotypeReuse.Region reuse = ScantkHaplotypeReuse.replayFor(refLoc);
+        if (reuse != null) {
+            final AssemblyResultSet replayed = new AssemblyResultSet();
+            replayed.setRegionForGenotyping(assemblyRegion);
+            replayed.setFullReferenceWithPadding(fullReferenceWithPadding);
+            replayed.setPaddedReferenceLoc(refLoc);
+            refHaplotype.setGenomeLocation(assemblyRegion.getPaddedSpan());
+            replayed.add(refHaplotype);
+            reuse.haplotypes.forEach(h -> replayed.add(ScantkHaplotypeReuse.copy(h)));
+            replayed.setHaplotypeCollapsingEngine(haplotypeCollapsing);
+            return replayed;
+        }
         // Note that error correction does not modify the original reads, which are used for genotyping TODO this might come before error correction /
         // SCANTK: assemble only the reads ScantkAssemblyScreen keeps (all of them unless scantk hc set a screen)
         final List<GATKRead> assemblyReads = ScantkAssemblyScreen.filter(assemblyRegion.getReads());
@@ -197,6 +210,17 @@ public final class ReadThreadingAssembler {
             }
         }
         if ( graphHaplotypeHistogramPath != null ) { haplotypeHistogram.add((double)resultSet.getHaplotypeCount()); }
+        // SCANTK: record the pooled haplotypes; the engine sees only the reference and skips genotyping
+        if (ScantkHaplotypeReuse.recording()) {
+            ScantkHaplotypeReuse.store(assemblyRegion, refLoc, resultSet.getHaplotypeList());
+            final AssemblyResultSet refOnly = new AssemblyResultSet();
+            refOnly.setRegionForGenotyping(assemblyRegion);
+            refOnly.setFullReferenceWithPadding(fullReferenceWithPadding);
+            refOnly.setPaddedReferenceLoc(refLoc);
+            refOnly.add(refHaplotype);
+            refOnly.setHaplotypeCollapsingEngine(haplotypeCollapsing);
+            return refOnly;
+        }
 
         return resultSet;
     }
