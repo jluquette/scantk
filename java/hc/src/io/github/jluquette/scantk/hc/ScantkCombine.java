@@ -78,7 +78,7 @@ import org.broadinstitute.hellbender.utils.read.ReadUtils;
 import org.broadinstitute.hellbender.utils.variant.GATKVariantContextUtils;
 
 /**
- * scantk joint: the joint phase of two-phase calling (lean, single process; one MAPQ per run).
+ * scantk combine: the joint phase of two-phase calling (lean, single process; one MAPQ per run).
  *
  * Inputs per cell: its GVCF (BP_RESOLUTION, from scantk hc on the cell's BAM), its W CREV,
  * and its indel events (the evidence-window member). Stages, for each interval:
@@ -99,7 +99,7 @@ import org.broadinstitute.hellbender.utils.variant.GATKVariantContextUtils;
                 + "rescoring from W CREVs and reassembling at indels",
         oneLineSummary = "Joint genotyping from per-cell GVCFs and W CREVs (scantk two-phase calling)",
         programGroup = ShortVariantDiscoveryProgramGroup.class)
-public final class ScantkJoint extends GATKTool {
+public final class ScantkCombine extends GATKTool {
 
     @Argument(fullName = "gvcf", doc = "A cell's GVCF (BP_RESOLUTION, indexed); one per cell")
     public List<String> gvcfs = new ArrayList<>();
@@ -356,7 +356,7 @@ public final class ScantkJoint extends GATKTool {
     }
 
     private static boolean hasRealAlt(final VariantContext vc) {
-        return vc.getAlternateAlleles().stream().anyMatch(ScantkJoint::realAlt);
+        return vc.getAlternateAlleles().stream().anyMatch(ScantkCombine::realAlt);
     }
 
     private static List<SimpleInterval> mergeSpans(final String contig, final List<int[]> spans) {
@@ -390,7 +390,7 @@ public final class ScantkJoint extends GATKTool {
                 if (!hasRealAlt(vc) || vc.getStart() < w.iv.getStart()) {
                     continue;
                 }
-                final List<String> alts = vc.getAlternateAlleles().stream().filter(ScantkJoint::realAlt)
+                final List<String> alts = vc.getAlternateAlleles().stream().filter(ScantkCombine::realAlt)
                         .map(Allele::getBaseString).collect(Collectors.toList());
                 final int[] pl = vc.getGenotype(0).getPL();
                 c.cands.put(vc.getStart(), new Cand(vc.getReference().getBaseString(), alts, pl == null ? 0 : pl[0]));
@@ -753,7 +753,7 @@ public final class ScantkJoint extends GATKTool {
             for (final Cell c : cells) {
                 lack += c.lack.size();
             }
-            logger.info(String.format("scantk joint: union alleles %d -> %d after the read filter; lacking positions per cell %.1f; "
+            logger.info(String.format("scantk combine: union alleles %d -> %d after the read filter; lacking positions per cell %.1f; "
                     + "%d indel intervals, cells kept per interval %.2f of %d", before, after, lack / (double) cells.size(),
                     nIndel, kept / (double) Math.max(1, nIndel), cells.size()));
 
@@ -782,7 +782,7 @@ public final class ScantkJoint extends GATKTool {
                     rescore(works, c, rescoreArgs);
                 }
                 clock.lap("rescore");
-                logger.info("scantk joint: rescored records patched in: "
+                logger.info("scantk combine: rescored records patched in: "
                         + cells.stream().mapToInt(c -> c.override.size()).sum());
             }
             if (!noIndel) {
@@ -829,8 +829,8 @@ public final class ScantkJoint extends GATKTool {
             all.close();
         }
         cells.forEach(c -> c.reader.close());
-        logger.info("scantk joint: " + counts[0] + " positions genotyped from GVCF records, " + written + " records written");
-        logger.info("scantk joint: seconds by stage " + clock.secs.entrySet().stream()
+        logger.info("scantk combine: " + counts[0] + " positions genotyped from GVCF records, " + written + " records written");
+        logger.info("scantk combine: seconds by stage " + clock.secs.entrySet().stream()
                 .map(e -> String.format("%s %.1f", e.getKey(), e.getValue())).collect(Collectors.joining(", ")));
     }
 }

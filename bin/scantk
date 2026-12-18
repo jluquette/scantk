@@ -2,6 +2,7 @@
 # scantk: command dispatcher.
 #
 #   scantk hc [--java-options "..."] <HaplotypeCaller-style arguments>
+#   scantk combine --gvcf G [--cell-reads crev:...] ...  joint phase of two-phase calling
 #   scantk crev make [-@ THREADS] -T REF.fa -o OUT.crev IN.bam
 #   scantk crev info [--json] FILE  what the CREV records (scheme, source, read counts)
 #   scantk crev url FILE.crev       print the crev: URL htslib programs read
@@ -92,8 +93,8 @@ run_java() {  # run_java <main class> <tool> args...
 
 cmd=${1:-help}; [ $# -gt 0 ] && shift
 case $cmd in
-    joint)
-        run_java io.github.jluquette.scantk.hc.ScantkMain ScantkJoint "$@" ;;
+    combine)
+        run_java io.github.jluquette.scantk.hc.ScantkMain ScantkCombine "$@" ;;
     hc)
         run_java io.github.jluquette.scantk.hc.ScantkMain ScantkHC "$@" ;;
     crev)
@@ -128,7 +129,7 @@ case $cmd in
     _test)  # unit tests (make test); not a user command
         SCANTK_EXTRA_CP=$ROOT/build/test-classes run_java io.github.jluquette.scantk.hc.TestMain test "$@" ;;
     help|-h|--help)
-        sed -n '2,18p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' ;;
+        sed -n '2,19p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' ;;
     *)
         die "unknown command '$cmd' (try: scantk help)" ;;
 esac
