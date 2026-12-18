@@ -855,3 +855,12 @@ Results (250 kb, 22:30,000,001-30,250,000):
 
 Large run: frozen build 2f27394 in scratchpad m1/scantk; per-cell hc --call-mmq 60 for 21 cells over
 the overnight 10 Mb, then combine --low-mmq 1 per chunk, defaults and maxc, 3 jobs at a time.
+
+Large run results so far (10 Mb, 21 cells; the overnight run's outputs as baseline):
+- Per-cell hc --call-mmq 60: masked output identical to the overnight MAPQ 60 GVCF for all 21 cells
+  (10,000,000 records each, 0 differ). Against the MAPQ 1 GVCF: bulk reference AD identical 99.73%,
+  alt > 0 agrees 99.96%; bulk variant AD identical 14,662/15,122. PTA cells 98.6-99.0% reference AD
+  identical, MDA 99.3-99.8%. CPU 4,865 s for 21 cells vs 9,941 s for the two-output build (machine
+  heavily loaded by the overnight run, so timings are noisy).
+- combine --low-mmq 1, defaults: masked output identical to the overnight MAPQ 60 combine in
+  chunks 1-10 (the ones finished then). CPU there 4,622 s vs 3,578 s for MAPQ 60 alone.
