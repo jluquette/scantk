@@ -264,6 +264,7 @@ public final class ScantkCombine extends GATKTool {
     private static final class Cell {
         final VCFFileReader reader;
         final String sample;
+        final String path;
         final String reads;
         final String events;
         Iterator<VariantContext> it;
@@ -277,6 +278,7 @@ public final class ScantkCombine extends GATKTool {
         final List<int[]> windows = new ArrayList<>();
 
         Cell(final String path, final String reads, final String events) {
+            this.path = path;
             reader = new VCFFileReader(new File(path), true);
             final List<String> s = reader.getFileHeader().getGenotypeSamples();
             if (s.size() != 1) {
@@ -325,6 +327,44 @@ public final class ScantkCombine extends GATKTool {
                 }
             }
             return n;
+        }
+    }
+
+    /** One cell's GVCF read forward once over an interval, for the screen (regions come in order). */
+    private static final class GvcfCursor implements AutoCloseable {
+        private final VCFFileReader reader;
+        private final htsjdk.samtools.util.CloseableIterator<VariantContext> it;
+        private final java.util.ArrayDeque<VariantContext> buf = new java.util.ArrayDeque<>();
+        private VariantContext next;
+
+        GvcfCursor(final String path, final SimpleInterval iv) {
+            reader = new VCFFileReader(new File(path), true);
+            it = reader.query(iv.getContig(), iv.getStart(), iv.getEnd());
+            next = it.hasNext() ? it.next() : null;
+        }
+
+        /** The records overlapping [s, e]; s never decreases between calls. */
+        List<VariantContext> window(final int s, final int e) {
+            buf.removeIf(v -> v.getEnd() < s);
+            while (next != null && next.getStart() <= e) {
+                if (next.getEnd() >= s) {
+                    buf.add(next);
+                }
+                next = it.hasNext() ? it.next() : null;
+            }
+            final List<VariantContext> out = new ArrayList<>();
+            for (final VariantContext v : buf) {
+                if (v.getStart() <= e && v.getEnd() >= s) {
+                    out.add(v);
+                }
+            }
+            return out;
+        }
+
+        @Override
+        public void close() {
+            it.close();
+            reader.close();
         }
     }
 
@@ -755,6 +795,13 @@ public final class ScantkCombine extends GATKTool {
         final SAMFileHeader h = all.getHeader();
         final AssemblyRegionIterator it = regions(a, e, all, w.indelIntervals);
         final ReferenceDataSource reference = ScantkEngineAccess.reference(this);
+        final Map<String, GvcfCursor> cursors = new HashMap<>();
+        if (screenRefGq > 0 && !patchMode()) {
+            for (final Cell c : cells) {
+                cursors.put(c.sample, new GvcfCursor(c.path, w.iv));
+            }
+        }
+        try {
         while (it.hasNext()) {
             final AssemblyRegion region = it.next();
             if (!noScreen) {
@@ -773,7 +820,7 @@ public final class ScantkCombine extends GATKTool {
             if (screenRefGq > 0 && !patchMode()) {
                 for (final Cell c : cells) {
                     cellRegions++;
-                    if (confidentRef(c, region.getSpan())) {
+                    if (confidentRef(cursors.get(c.sample), region.getSpan())) {
                         screened.put(c.sample, c);
                     }
                 }
@@ -797,7 +844,7 @@ public final class ScantkCombine extends GATKTool {
                         new ReferenceContext(reference, region.getPaddedSpan()))) {
                     if (vc.getPhredScaledQual() >= indelMinQual && w.insideIndel(vc.getStart())) {
                         final VariantContextBuilder b = new VariantContextBuilder(
-                                screened.isEmpty() ? vc : homRefFromGvcf(vc, screened));
+                                screened.isEmpty() ? vc : homRefFromGvcf(vc, screened, cursors));
                         if (!seen.isEmpty()) {
                             final int n = seen.get(seen.size() - 1).haplotypes.size();
                             b.attribute(NHAP, n);
@@ -816,40 +863,36 @@ public final class ScantkCombine extends GATKTool {
                 writeDiag(seen.get(seen.size() - 1), snap);
             }
         }
+        } finally {
+            cursors.values().forEach(GvcfCursor::close);
+        }
     }
 
     /** The cell's GVCF over span: no record with a real alt, and GQ >= screenRefGq everywhere. */
-    private boolean confidentRef(final Cell c, final SimpleInterval span) {
-        boolean any = false;
-        try (htsjdk.samtools.util.CloseableIterator<VariantContext> it =
-                     c.reader.query(span.getContig(), span.getStart(), span.getEnd())) {
-            while (it.hasNext()) {
-                final VariantContext vc = it.next();
-                any = true;
-                final Genotype g = vc.getGenotype(0);
-                if (hasRealAlt(vc) || !g.hasGQ() || g.getGQ() < screenRefGq) {
-                    return false;
-                }
+    private boolean confidentRef(final GvcfCursor cur, final SimpleInterval span) {
+        final List<VariantContext> recs = cur.window(span.getStart(), span.getEnd());
+        for (final VariantContext vc : recs) {
+            final Genotype g = vc.getGenotype(0);
+            if (hasRealAlt(vc) || !g.hasGQ() || g.getGQ() < screenRefGq) {
+                return false;
             }
         }
-        return any;
+        return !recs.isEmpty();
     }
 
     /** vc with each screened cell's genotype taken from its GVCF reference record at vc's start. */
-    private VariantContext homRefFromGvcf(final VariantContext vc, final Map<String, Cell> screened) {
+    private VariantContext homRefFromGvcf(final VariantContext vc, final Map<String, Cell> screened,
+                                          final Map<String, GvcfCursor> cursors) {
         final int nAlt = vc.getNAlleles() - 1;
         final List<Genotype> gts = new ArrayList<>();
         for (final Genotype g : vc.getGenotypes()) {
             final Cell c = screened.get(g.getSampleName());
             VariantContext rec = null;
             if (c != null) {
-                try (htsjdk.samtools.util.CloseableIterator<VariantContext> it =
-                             c.reader.query(vc.getContig(), vc.getStart(), vc.getStart())) {
-                    while (it.hasNext() && rec == null) {
-                        final VariantContext x = it.next();
-                        if (x.getStart() <= vc.getStart() && x.getEnd() >= vc.getStart()) {
-                            rec = x;
-                        }
+                for (final VariantContext x : cursors.get(c.sample).window(vc.getStart(), vc.getStart())) {
+                    if (x.getStart() <= vc.getStart() && x.getEnd() >= vc.getStart()) {
+                        rec = x;
+                        break;
                     }
                 }
             }

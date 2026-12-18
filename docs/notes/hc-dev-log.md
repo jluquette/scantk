@@ -775,3 +775,25 @@ at once, so CPU totals only):
   than the PairHMM saved. Needs the GVCF records held in memory (they are already read in stage 1)
   before it can pay; not done.
 - A bug found and fixed on the way: the skip path multiplied a near-2^1020 sum before dividing.
+
+### GQ screen fix and all three knobs together (2026-12-18)
+
+The screen now reads each cell's GVCF forward once per interval (a cursor; assembly regions come in
+order) instead of an index query per region and per call. Output unchanged (8 runs identical).
+
+| Setting (W, 11 cells, 250 kb) | mmq60 SNV / indel | mmq1 SNV / indel | CPU mmq60 / mmq1 |
+|---|---|---|---|
+| defaults | 2.06 / 1.17% | 2.11 / 1.42% | 120 / 171 s |
+| + GQ screen 20 | 2.06 / 1.23% | 2.11 / 1.62% | 122 / 156 s |
+| + cap 32 + skip | 2.07 / 1.35% | 2.11 / 1.62% | 86 / 106 s |
+| + cap 32 + skip + screen | 2.07 / 1.41% | 2.11 / 1.83% | 86 / 108 s |
+| + cap 16 + skip + screen | 2.10 / 1.47% | 2.17 / 2.14% | 77 / 96 s |
+| max, scope lacking | 0.47 / 1.11% | 0.43 / 1.13% | 161 / 244 s |
+| + GQ screen 20 | 0.47 / 1.17% | 0.43 / 1.34% | 168 / 214 s |
+| + cap 32 + skip | 0.50 / 1.52% | 0.43 / 1.50% | 116 / 116 s |
+| + cap 32 + skip + screen | 0.50 / 1.57% | 0.43 / 1.71% | 108 / 128 s |
+| + cap 16 + skip + screen | 0.54 / 1.52% | 0.51 / 2.07% | 96 / 111 s |
+
+- All three at cap 32: combine CPU -28 to -48%; SNV changes +0.00-0.03%, indel +0.24-0.58%.
+- The screen still saves little (-12% to +4% alone; within noise on top of cap + skip) and costs
+  +0.06-0.21% indel. Cap and skip carry the savings.
