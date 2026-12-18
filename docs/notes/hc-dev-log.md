@@ -898,3 +898,18 @@ Single-run MAPQ 1 (21 cells): combine --low-mmq 1 masked output identical to the
 disagree (separate MAPQ 1 combine 0.79%), maxc 0.21% (separate 0.08%). Alt count identical
 def 91.2% (93.4%), maxc 94.0% (96.2%). The gap is regions where only MAPQ 1-19 reads make GATK
 assemble or realign (by design not assembled).
+
+### Defaults + cap 32 + skip at 10 Mb, 21 cells (2026-12-18)
+
+combine --mmq 60 --low-mmq 1 --max-haplotypes 32 --skip-identical-haplotypes on the single-run GVCFs
+(m1/big, setting "cs"). Ran on a quiet machine; def and maxc ran overnight under heavy load.
+
+| Setting | CPU | indel stage | SNV GT chg | indel GT chg | bulk MAPQ 1 alt>0 vs exact |
+|---|---|---|---|---|---|
+| def | 12,727 s | 11,156 s | 2.05% | 0.62% | 1.09% |
+| def + cap 32 + skip | 6,783 s | 4,375 s | 2.06% | 0.75% | 1.11% |
+| maxc (max + cap 32 + skip) | 10,965 s | 10,295 s | 0.32% | 0.68% | 0.22% |
+
+Bulk MAPQ 1 disagreements concentrate at GVCF-merged SNV sites where the bulk GVCF lacks the allele
+(227 of 270 for def; 0 of 10,057 where the bulk GVCF has it). There, the bulk reference record's
+non-ref pileup count misses 12 of 646 exact alt>0 sites vs 129 for the GenotypeGVCFs remapping.
