@@ -797,3 +797,61 @@ order) instead of an index query per region and per call. Output unchanged (8 ru
 - All three at cap 32: combine CPU -28 to -48%; SNV changes +0.00-0.03%, indel +0.24-0.58%.
 - The screen still saves little (-12% to +4% alone; within noise on top of cap + skip) and costs
   +0.06-0.21% indel. Cap and skip carry the savings.
+
+### Overnight scaling run (started 2026-12-18 03:17)
+
+Joe asked for a ~6 h wall run, not all of chr22 ("full chr22 would be overkill").
+
+- Region 22:21,000,001-31,000,000 (10 Mb, includes the 1 Mb l5 region) in 20 chunks of 500 kb.
+- Cell sets ov/sets/5 (bulk + PTA C1-2 + MDA C1-2), 11 (bulk + C1-5 of each), 21 (all).
+- Per-cell scantk hc once per cell over the whole 10 Mb (steady-state rate), MAPQ 1 + 60 in one pass;
+  exact (scantk hc joint) per chunk per set; combine per chunk per set, defaults and maxc
+  (max accuracy: scope lacking, no read gate, finder PL 0, no screen, cap 32, skip), MAPQ 60 and 1.
+- Frozen build 4a5bad3 in scratchpad ov/scantk so later builds cannot change it; 10 jobs at a time.
+  CPU totals (user+sys) are the cost measure.
+
+### MAPQ 1 as FORMAT fields of the MAPQ 60 output (2026-12-18)
+
+Goal (Joe): drop the separate MAPQ 1 calling; record MAPQ 1 AD/DP in the MAPQ 60 output; in combine,
+MAPQ 1 reads are scored by PairHMM, never assembled.
+
+Findings that shaped it:
+- r-scan2 uses only the bulk's MAPQ 1 alt count (annotate_gatk_lowmq -> balt.lowmq -> lowmq.test,
+  bulk.lowmq rescue filter). Cells' MAPQ 1 columns are unused.
+- GATK HaplotypeCaller drops reads below --mapping-quality-threshold-for-genotyping (default 20)
+  before genotyping and re-adds them for annotations with no likelihoods, so they count in neither
+  AD nor DP (DP is the informative-read count). The reference model filters them too. "MAPQ 1"
+  AD/DP have always been MAPQ >= 20 counts; MAPQ 1-19 reads only shape activity and assembly.
+
+Design:
+- ScantkLowMq (package haplotypecaller) plus a shadowed HaplotypeCallerGenotypingEngine with one
+  hook after makeAnnotatedCall. Around each engine call scantk sets the region's reads with MAPQ
+  [n, call MAPQ). They go through the engine's own steps (finalizeRegion, trim to the genotyping
+  region = the trimmed haplotypes' extent, stub and genotyping-MAPQ filters, PairHMM with
+  filterPoorly, realignment to the best haplotype) and their informative best-allele counts are added
+  to AD/DP as AD_MMQn/DP_MMQn. Reference records get the reference model's ref/non-ref counts of
+  those reads (realigned reads inside the genotyping window when the region has calls, else the
+  region's unrealigned reads, as GATK does).
+- scantk hc --minimum-mapping-quality 1 --call-mmq 60: one engine at 60; a filtered tee branch
+  (copies only MAPQ 1-59 reads) feeds the hook. --low-mmq-scoring-min overrides the 20.
+- scantk combine --mmq 60 --low-mmq 1: rescoring and joint reassembly get the hook (reads from a
+  second data source per input, streamed forward: a query on the source an AssemblyRegionIterator
+  reads ends its stream, and per-region queries doubled the cost). GVCF-genotyped sites run
+  GenotypeGVCFs a second time with AD_MMQn/DP_MMQn swapped into AD/DP, so GATK's own allele
+  remapping carries them; random state restored around it (QD jitter).
+
+Results (250 kb, 22:30,000,001-30,250,000):
+- hc, bulk and PTA C1: masked output identical to GATK HaplotypeCaller at MAPQ 60 (250,000
+  records). Against GATK at MAPQ 1: variant records AD identical 327/329 (bulk), 326/358 (PTA);
+  reference positions 99.94% / 99.3% identical; bulk non-ref presence differs at 3 of 249,655.
+  Remaining differences: regions active only with MAPQ 1-19 reads (MAPQ 1 run realigns/filters
+  there), which needs low-MAPQ assembly to reproduce, ruled out by design.
+- combine, 11 cells, W, defaults: masked output identical to the --mmq 60 run (590 records).
+  CPU 162 s vs 139 + 193 s for the two separate runs (-51%).
+- Bulk MAPQ 1 alt count vs exact MAPQ 1 calling (523 shared sites): alt > 0 agrees 513 (new) vs
+  514 (separate MAPQ 1 combine); identical counts 480 vs 494; off by 2+ 10 vs 1 (to inspect).
+- Joe (2026-12-18): next, MAPQ 1 only in the bulk's hc run; in combine, compute the bulk's
+  AD_MMQ1 by PairHMM wherever it is not known (assembly cost to be designed first).
+
+Large run: frozen build 2f27394 in scratchpad m1/scantk; per-cell hc --call-mmq 60 for 21 cells over
+the overnight 10 Mb, then combine --low-mmq 1 per chunk, defaults and maxc, 3 jobs at a time.
