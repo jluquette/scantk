@@ -130,6 +130,42 @@ public final class ScantkHC extends AssemblyRegionWalker {
               + "(CONTIG:POS:N:PREFIX)", optional = true)
     public String debugRegion = null;
 
+    @Argument(fullName = "assembly-screen", doc = "E4b: TSV of CONTIG START END SAMPLE[,SAMPLE...] (1-based, "
+              + "inclusive); an assembly region that overlaps these lines keeps only the reads of the samples they "
+              + "name, and a region that overlaps none keeps no reads. For discovery runs: genotypes of screened-out "
+              + "samples are not meaningful", optional = true)
+    public String assemblyScreen = null;
+
+    /** E4b --assembly-screen lines, by contig, in file order. */
+    private java.util.Map<String, java.util.List<Object[]>> screen = null;
+
+    private java.util.Set<String> screenedSamples(final AssemblyRegion region) {
+        final java.util.Set<String> keep = new java.util.HashSet<>();
+        for (final Object[] e : screen.getOrDefault(region.getContig(), java.util.Collections.emptyList())) {
+            if ((int) e[0] <= region.getPaddedSpan().getEnd() && (int) e[1] >= region.getPaddedSpan().getStart()) {
+                keep.addAll((java.util.Set<String>) e[2]);
+            }
+        }
+        return keep;
+    }
+
+    private void loadScreen() {
+        screen = new java.util.HashMap<>();
+        try {
+            for (final String line : java.nio.file.Files.readAllLines(java.nio.file.Paths.get(assemblyScreen))) {
+                if (line.isEmpty() || line.startsWith("#")) {
+                    continue;
+                }
+                final String[] t = line.split("\t");
+                screen.computeIfAbsent(t[0], k -> new java.util.ArrayList<>()).add(new Object[] {
+                        Integer.parseInt(t[1]), Integer.parseInt(t[2]),
+                        new java.util.HashSet<>(java.util.Arrays.asList(t.length > 3 ? t[3].split(",") : new String[0]))});
+            }
+        } catch (final java.io.IOException e) {
+            throw new UserException.CouldNotReadInputFile(assemblyScreen, e);
+        }
+    }
+
     /** One engine: a mapping-quality threshold and everything that calls at it. */
     private static final class Branch {
         final int mmq;
@@ -456,6 +492,20 @@ public final class ScantkHC extends AssemblyRegionWalker {
             final FeatureContext featureContext = new FeatureContext(features, region.getPaddedSpan());
             final long seedBefore = b.regionLog != null ? RandomState.seedFingerprint() : 0;
             NativePairHMM.resetHaplotypes();
+            if (assemblyScreen != null) {
+                if (screen == null) {
+                    loadScreen();
+                }
+                final java.util.Set<String> keep = screenedSamples(region);
+                final SAMFileHeader h = getHeaderForReads();
+                final List<org.broadinstitute.hellbender.utils.read.GATKRead> drop = new java.util.ArrayList<>();
+                for (final org.broadinstitute.hellbender.utils.read.GATKRead r : region.getReads()) {
+                    if (!keep.contains(org.broadinstitute.hellbender.utils.read.ReadUtils.getSampleName(r, h))) {
+                        drop.add(r);
+                    }
+                }
+                region.removeAll(drop);
+            }
             final List<VariantContext> calls = activityOnly ? java.util.Collections.emptyList()
                     : b.engine.callRegion(region, featureContext, referenceContext);
             if (debugRegion != null && region.isActive() && !activityOnly) {

@@ -499,3 +499,43 @@ Indel evidence windows (mmq60; mmq1 similar, ~1.3-1.5x more windows):
   cell's own assembly) catches most of them. A union of A and C looks best.
 - Screening saves little at this test region's sites: 101 of 161 are germline
   (in every cell). The saving is at rare/somatic indels and large panels.
+
+## E4b: joint-phase prototype from W CREVs (2026-12-17)
+
+Built from GATK machinery to measure accuracy first (scripts: scratchpad e4b/;
+new scantk hc --assembly-screen keeps only listed samples' reads in an assembly region).
+- Union: every alt allele in any cell's GVCF (1,290 positions at mmq60, 251 with indels).
+- Rescoring: per cell, stock HC on its W CREV at positions where its GVCF lacks a
+  union allele, --alleles union, --min-pruning 1e6 (no assembly), GVCF; patched into
+  the cell's GVCF; then CombineGVCFs + GenotypeGVCFs.
+- Indel intervals (union indels +-50 bp, 205 intervals, 23 kb): discovery from
+  screened cells' W reads (windows: any indel read or own GVCF indel, pad 25; 7.7 of
+  11 cells kept), then a scoring pass over all cells with the discovered alleles forced.
+
+Cell genotypes changed vs exact, mmq60 (mmq1 similar):
+
+| Step | SNV GT | Indel GT | Indel positions with changed alleles | Indel alt AD unchanged |
+|---|---|---|---|---|
+| (i) GVCF floor | 7.4% | 16.9% | 38 | 63% |
+| (ii) + targeted rescoring | 2.2% | 5.5% | 15 | 73% |
+| (iii) + indel reassembly, scoring with assembly pruned | 4.3% | 5.7% | 27 | 80% |
+| (iii) unscreened discovery | 4.7% | 5.6% | 26 | 80% |
+| diagnostic: scoring pass with full assembly | 1.7% | 1.1% | 28* | 94% |
+
+* mostly forced noise alleles at repeats (SCAN2 trims alleles no genotype carries)
+  and low-threshold SNVs forced into calls (62 gained SNVs).
+
+Findings:
+- Rescoring is the big win (the GVCF no-call fix).
+- Reassembly with forced alleles and no assembly in the scoring pass makes things
+  worse: each allele gets its own ref+1 haplotype, so reads carrying nearby phased
+  variants score badly (AD jumps >5 at SNVs inside intervals). With full haplotypes,
+  genotypes inside intervals come out close to exact. Next: reuse the screened
+  discovery's haplotypes (not alleles) to score all cells; needs a callRegion hook.
+- Screening costs no accuracy here (screened ~ unscreened).
+- The activity sidecar (--activity-replay with -L intervals) gave identical output;
+  unverified whether it engaged.
+- Cost is not representative: 11-22 separate JVMs; rescoring took 265-395 s CPU per
+  MAPQ vs 539 s for exact (both MAPQs). Each cell lacks most union alleles (970 of
+  1,290 positions) because every PTA cell's GVCF has its own noise alleles: rescoring
+  grows with cells x union, so the union must be filtered to supported alleles.
