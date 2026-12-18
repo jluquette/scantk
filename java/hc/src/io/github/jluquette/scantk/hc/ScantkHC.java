@@ -125,6 +125,11 @@ public final class ScantkHC extends AssemblyRegionWalker {
               optional = true)
     public String regionLog = null;
 
+    @Argument(fullName = "debug-region", doc = "Debug: at the active region holding CONTIG:POS, write its reads to "
+              + "PREFIX.mmqN.bam and call it N more times with shifted identity hashes, logging any difference "
+              + "(CONTIG:POS:N:PREFIX)", optional = true)
+    public String debugRegion = null;
+
     /** One engine: a mapping-quality threshold and everything that calls at it. */
     private static final class Branch {
         final int mmq;
@@ -393,6 +398,50 @@ public final class ScantkHC extends AssemblyRegionWalker {
         return best;
     }
 
+    /** --debug-region: dump the region's reads, then call it again under shifted identity hashes. */
+    private void debugRegion(final Branch b, final AssemblyRegion region, final FeatureContext features,
+                             final ReferenceContext reference, final List<VariantContext> calls) {
+        final String[] f = debugRegion.split(":");
+        final int pos = Integer.parseInt(f[1]);
+        if (!region.getContig().equals(f[0]) || pos < region.getStart() || pos > region.getEnd()) {
+            return;
+        }
+        final int n = Integer.parseInt(f[2]);
+        final String prefix = f[3] + ".mmq" + b.mmq;
+        final SAMFileHeader header = getHeaderForReads().clone();
+        header.setSortOrder(SAMFileHeader.SortOrder.coordinate);
+        try (htsjdk.samtools.SAMFileWriter w = new htsjdk.samtools.SAMFileWriterFactory()
+                .makeBAMWriter(header, false, new java.io.File(prefix + ".bam"))) {
+            region.getReads().forEach(r -> w.addAlignment(r.convertToSAMRecord(header)));
+        }
+        final String want = describe(calls);
+        try (java.io.PrintWriter log = new java.io.PrintWriter(new java.io.FileWriter(prefix + ".txt"))) {
+            log.println("region\t" + region.getContig() + ":" + region.getStart() + "-" + region.getEnd()
+                    + "\treads\t" + region.getReads().size());
+            log.println("call0\t" + want);
+            final RandomState saved = RandomState.capture();
+            for (int i = 1; i <= n; i++) {
+                for (int k = 0; k < 7 * i; k++) {
+                    System.identityHashCode(new Object());
+                }
+                saved.restore();
+                final String got = describe(b.engine.callRegion(region, features, reference));
+                log.println("repeat" + i + "\t" + (got.equals(want) ? "same" : "DIFFERENT\t" + got));
+            }
+            saved.restore();
+        } catch (final java.io.IOException ex) {
+            throw new UserException.CouldNotCreateOutputFile(prefix + ".txt", ex);
+        }
+    }
+
+    private static String describe(final List<VariantContext> calls) {
+        final StringBuilder sb = new StringBuilder();
+        for (final VariantContext vc : calls) {
+            sb.append(vc.toStringDecodeGenotypes()).append(" | ");
+        }
+        return sb.toString();
+    }
+
     /** Calls one assembly region for one engine, with that engine's random state in place. */
     private void step(final Branch b, final ReferenceDataSource reference) {
         b.random.restore();
@@ -408,6 +457,9 @@ public final class ScantkHC extends AssemblyRegionWalker {
             final long seedBefore = b.regionLog != null ? RandomState.seedFingerprint() : 0;
             final List<VariantContext> calls = activityOnly ? java.util.Collections.emptyList()
                     : b.engine.callRegion(region, featureContext, referenceContext);
+            if (debugRegion != null && region.isActive() && !activityOnly) {
+                debugRegion(b, region, featureContext, referenceContext, calls);
+            }
             calls.forEach(b.writer::add);
             if (b.regionLog != null) {
                 b.regionLog.println(region.getContig() + "\t" + region.getStart() + "\t" + region.getEnd()

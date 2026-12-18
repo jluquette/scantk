@@ -351,19 +351,25 @@ PairHMM 5.5% (native), locus iteration 2.6%. E2 removes the split and locus
 iteration; its activity cost is the combine (6.0% PTA, 10.9% MDA). Sampled
 allocation about 280 GB per PTA run: assembly 53%, PairHMM 24%, realignment 11%.
 
-**Nondeterminism found (existing code, not E2).** Two-threshold `scantk hc`
-(`--mmq-output`) gave one of two outputs at two PTA sites (22:30159867,
-22:30212194: one read of AD in a few samples). Seeds of GATK's random generator
-and reads pulled were identical across runs. Observed:
+**Correction: not nondeterminism; K CREVs change the multi-sample merge order.**
+An earlier version of this entry blamed JFR. Grouped by input, every run is
+repeatable: all K-CREV runs (baseline and E2) give one output, and all BAM runs
+(scantk hc and stock GATK, with or without JFR) give another, the GATK one.
+Checks: 12 in-place re-calls of the site's region with shifted identity hashes
+(`--debug-region`) never changed; forced C1-only and C2-only JIT changed nothing.
 
-| Runs (full 250 kb, PTA, mmq60 output) | Correct (= GATK) | Wrong |
-|---|---|---|
-| stock GATK, no JFR | 3 | 0 |
-| stock GATK, JFR | 3 | 0 |
-| scantk hc single threshold, no JFR | 3 | 0 |
-| scantk hc two thresholds, no JFR | 3 | 0 |
-| scantk hc two thresholds, JFR (baseline and E2 runs) | 3 | 3 |
+Cause: htsjdk's MergingSamRecordIterator merges the 11 inputs with
+SAMRecordCoordinateComparator (start, then strand, name, flags, MAPQ, mate,
+TLEN), but each BAM's order at tied starts does not follow that comparator. The
+merged order therefore depends on every record in each file. The K CREV drops
+duplicates and MAPQ-0 reads (GATK filters them only after the merge), so the
+merged order at tied starts changes: 31 swaps among 2,435 reads at 22:30159500-30160300.
+The 50-per-start downsampler keeps reads by input order, so different reads are
+kept: one read of DP and rank sums at 22:30159867 and 22:30212194. Merging BAMs
+filtered with `samtools view -F 1024 -q 1` reproduces the CREV order exactly.
+Every kept record decodes identical to the BAM except the dropped NH tag.
 
-So the flip needs scantk hc and JFR; suspect: native PairHMM (JNI) reading
-uninitialized memory or similar, perturbed by JFR's thread sampling. Not yet
-investigated. E2 runs matched a baseline run in every case.
+Size of the dropped reads on chr22: 4.2% of records (bulk), 25.5-29.5% (PTA),
+11.6% (MDA). Kept as ghost records (name, flag, position, MAPQ, CIGAR, mate
+fields, TLEN, RG; no SEQ/QUAL/other tags): 7.2 MB for PTA C1 against its 166 MB
+CREV (+4.3%). Fix not yet chosen.
