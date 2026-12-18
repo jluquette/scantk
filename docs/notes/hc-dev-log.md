@@ -1026,3 +1026,25 @@ new n21 maxc      snv   n=5616   GT 0.31%  lost 197; gained 76   indel n=2061   
 old n21 cs        snv   n=5504   GT 2.48%  lost 300; gained 167  indel n=2020   GT 0.56%  lost 65; gained 38  
 old n21 maxc      snv   n=5504   GT 0.30%  lost 173; gained 60   indel n=2020   GT 0.50%  lost 45; gained 22  
 ```
+
+## A1 and G1: where combine's time goes, germline vs not (2026-12-18)
+
+**A1** (`p2/x25/a1/`): combine (defaults) with and without `--low-mmq 1`, run in pairs under the same load, 2.5 Mb.
+The MAPQ 1 work is 10.9% of combine's CPU at 5 cells, 6.6% at 11, 6.2% at 21 (peak RSS 3.08 vs 2.38 GB at 21).
+So bulk-only MAPQ 1 (A3) can save at most that; its value is mainly filling the bulk's missing counts (A4).
+
+**G1** (`p2/x25/g1/`): `--diagnostics` now also times each joint-reassembly region (column region_ns) and
+each rescoring region (TSV.rescore.tsv); output unchanged (checked: n5 chunk 1 identical with and without, and
+identical to the earlier run). Germline = the bulk GVCF calls a non-ref genotype, GQ>=20, DP>=10, alt
+AD/DP>=0.2: 2,264 SNVs and 516 indels in 22:21.0-23.5 Mb. A region is germline-indel if it overlaps a germline
+indel, germline-SNV if it overlaps only germline SNVs (`g1/an.py`). Share of all combine stage time:
+
+| cells | germline-indel reassembly | germline-SNV reassembly | germline rescoring (indel+SNV) | non-germline reassembly | non-germline rescoring | cells assembled per region: germline / not |
+|---|---|---|---|---|---|---|
+| 5 | 17.3% | 3.2% | 5.2% | 23.1% | 8.6% | 4.9 / 1.9 |
+| 11 | 15.0% | 4.8% | 5.6% | 28.2% | 7.7% | 10.7 / 5.8 |
+| 21 | 10.9% | 4.8% | 6.6% | 30.1% | 8.7% | 20.1 / 13.6 |
+
+Germline sites are ~22-26% of combine and their share falls with more cells. The growing part is
+non-germline reassembly: 2,250 regions at 21 cells, each assembling 13.6 of 21 cells, so the indel-window
+screen lets most cells through and its cost grows ~n per region.

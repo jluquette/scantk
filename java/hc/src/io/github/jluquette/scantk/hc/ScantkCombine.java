@@ -233,7 +233,7 @@ public final class ScantkCombine extends GATKTool {
     private long screenedCellRegions = 0, cellRegions = 0;
 
     @Argument(fullName = "diagnostics", doc = "Write per-region, per-cell read and haplotype counts of joint "
-              + "reassembly to this TSV", optional = true)
+              + "reassembly, with each region's time, to this TSV; and each rescoring region's time to TSV.rescore.tsv", optional = true)
     public String diagnostics = null;
 
     @Argument(fullName = "low-mmq", doc = "Also report AD and DP down to this mapping quality as FORMAT AD_MMQn/DP_MMQn: "
@@ -271,7 +271,7 @@ public final class ScantkCombine extends GATKTool {
         }
         ds.close();
     }
-    private java.io.PrintWriter diag = null;
+    private java.io.PrintWriter diag = null, rdiag = null;
 
     private boolean patchMode() {
         if (!"joint".equals(reassemblyGenotyping) && !"patch".equals(reassemblyGenotyping)) {
@@ -967,10 +967,16 @@ public final class ScantkCombine extends GATKTool {
                 final AssemblyRegionIterator it = regions(a, e, ds, mergeSpans(s.getKey(), s.getValue()));
                 while (it.hasNext()) {
                     final AssemblyRegion region = it.next();
+                    final long t0 = System.nanoTime();
                     for (final VariantContext vc : call(e, ds, region)) {
                         if (c.lack.contains(vc.getStart()) && !c.override.containsKey(vc.getStart())) {
                             c.override.put(vc.getStart(), vc);
                         }
+                    }
+                    if (rdiag != null) {
+                        final SimpleInterval sp = region.getSpan();
+                        rdiag.printf("%s\t%d\t%d\t%s\t%d\t%d%n", sp.getContig(), sp.getStart(), sp.getEnd(), c.sample,
+                                c.lack.subSet(sp.getStart(), true, sp.getEnd(), true).size(), System.nanoTime() - t0);
                     }
                 }
             }
@@ -1030,6 +1036,7 @@ public final class ScantkCombine extends GATKTool {
                     snap.add(new Object[] {ReadUtils.getSampleName(r, h), r.getStart(), r.getEnd(), r.getLength()});
                 }
             }
+            final long t0 = System.nanoTime();
             try {
                 for (final VariantContext vc : call(e, all, region)) {
                     if (vc.getPhredScaledQual() >= indelMinQual && w.insideIndel(vc.getStart())) {
@@ -1049,8 +1056,14 @@ public final class ScantkCombine extends GATKTool {
                 ScantkAssemblyScreen.clear();
                 ScantkHaplotypeReuse.clear();
             }
-            if (!seen.isEmpty() && diag != null) {
-                writeDiag(seen.get(seen.size() - 1), snap);
+            if (diag != null) {
+                final long ns = System.nanoTime() - t0;
+                if (!seen.isEmpty()) {
+                    writeDiag(seen.get(seen.size() - 1), snap, ns);
+                } else {
+                    diag.printf("%s\t%d\t%d\t0\t0\t0\t-\t%d\t0\t0\t0\t%d%n", region.getSpan().getContig(),
+                            region.getSpan().getStart(), region.getSpan().getEnd(), snap.size(), ns);
+                }
             }
         }
         } finally {
@@ -1120,7 +1133,7 @@ public final class ScantkCombine extends GATKTool {
         return b.make();
     }
 
-    private void writeDiag(final ScantkHaplotypeReuse.Region r, final List<Object[]> reads) {
+    private void writeDiag(final ScantkHaplotypeReuse.Region r, final List<Object[]> reads, final long ns) {
         final Map<String, long[]> by = new TreeMap<>();
         for (final Object[] x : reads) {
             final int s0 = (Integer) x[1], e0 = (Integer) x[2], len = (Integer) x[3];
@@ -1145,8 +1158,8 @@ public final class ScantkCombine extends GATKTool {
         }
         for (final Map.Entry<String, long[]> e : by.entrySet()) {
             final long[] v = e.getValue();
-            diag.printf("%s\t%d\t%d\t%d\t%d\t%d\t%s\t%d\t%d\t%d\t%d%n", r.span.getContig(), r.span.getStart(),
-                    r.span.getEnd(), r.haplotypes.size(), r.eventSpans.size(), hapBases, e.getKey(), v[0], v[1], v[2], v[3]);
+            diag.printf("%s\t%d\t%d\t%d\t%d\t%d\t%s\t%d\t%d\t%d\t%d\t%d%n", r.span.getContig(), r.span.getStart(),
+                    r.span.getEnd(), r.haplotypes.size(), r.eventSpans.size(), hapBases, e.getKey(), v[0], v[1], v[2], v[3], ns);
         }
     }
 
@@ -1271,10 +1284,12 @@ public final class ScantkCombine extends GATKTool {
         if (diagnostics != null) {
             try {
                 diag = new java.io.PrintWriter(diagnostics);
+                rdiag = new java.io.PrintWriter(diagnostics + ".rescore.tsv");
             } catch (final IOException ex) {
                 throw new UserException.CouldNotCreateOutputFile(diagnostics, ex);
             }
-            diag.println("contig\tstart\tend\thaps\tevents\thap_bases\tsample\treads\tread_bases\tinf_reads\tinf_bases");
+            diag.println("contig\tstart\tend\thaps\tevents\thap_bases\tsample\treads\tread_bases\tinf_reads\tinf_bases\tregion_ns");
+            rdiag.println("contig\tstart\tend\tsample\tlacking\tregion_ns");
         }
         final List<Cell> cells = new ArrayList<>();
         for (int i = 0; i < gvcfs.size(); i++) {
@@ -1419,6 +1434,9 @@ public final class ScantkCombine extends GATKTool {
         }
         clock.lap("genotype");
         writer.close();
+        if (rdiag != null) {
+            rdiag.close();
+        }
         if (diag != null) {
             diag.close();
         }
