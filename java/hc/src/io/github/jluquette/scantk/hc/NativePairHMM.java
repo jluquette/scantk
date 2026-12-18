@@ -158,6 +158,27 @@ public final class NativePairHMM extends LoglessPairHMM {
      * scored against the same haplotypes, so this names the region's set.
      */
     static long haplotypeFingerprint = 0;
+
+    /**
+     * Approximation (off by default): a haplotype whose difference from the reference haplotype lies
+     * outside a read's aligned span (by more than SKIP_MARGIN bases) is not scored against that read;
+     * its likelihood is the reference haplotype's, adjusted for the haplotype's length (PairHMM's
+     * initial condition is 1 / haplotype length).
+     */
+    static volatile boolean skipIdentical = false;
+    static final int SKIP_MARGIN = 10;
+    static final java.util.concurrent.atomic.AtomicLong pairsScored = new java.util.concurrent.atomic.AtomicLong(),
+            pairsSkipped = new java.util.concurrent.atomic.AtomicLong();
+
+    public static void setSkipIdentical(final boolean on) {
+        skipIdentical = on;
+    }
+
+    public static String skipStats() {
+        final long a = pairsScored.get(), b = pairsSkipped.get();
+        return String.format("read-haplotype pairs scored %d, skipped as identical to the reference %d (%.1f%%)",
+                a, b, 100.0 * b / Math.max(1, a + b));
+    }
     static int haplotypeCount = 0;
 
     static void resetHaplotypes() {
@@ -217,6 +238,37 @@ public final class NativePairHMM extends LoglessPairHMM {
             System.arraycopy(hapBases[a], 0, haps, hapStarts[a], hapLens[a]);
         }
 
+        // skipIdentical: where each haplotype differs from the reference haplotype, in reference coordinates
+        int refIdx = -1;
+        for (int a = 0; a < alleleCount; a++) {
+            if (alleles.get(a).isReference()) {
+                refIdx = a;
+            }
+        }
+        final boolean skip = skipIdentical && refIdx >= 0 && alleles.get(refIdx).getGenomeLocation() != null;
+        final int[] diffLo = new int[alleleCount], diffHi = new int[alleleCount];
+        if (skip) {
+            final byte[] ref = hapBases[refIdx];
+            final int refStart = alleles.get(refIdx).getGenomeLocation().getStart();
+            for (int a = 0; a < alleleCount; a++) {
+                final byte[] h = hapBases[a];
+                final int m = Math.min(h.length, ref.length);
+                int p = 0;
+                while (p < m && h[p] == ref[p]) {
+                    p++;
+                }
+                int q = 0;
+                while (q < m - p && h[h.length - 1 - q] == ref[ref.length - 1 - q]) {
+                    q++;
+                }
+                diffLo[a] = refStart + p;
+                diffHi[a] = refStart + ref.length - 1 - q;
+            }
+        }
+        final byte[] subHaps = skip ? new byte[total] : null;
+        final int[] subStarts = new int[alleleCount], subLens = new int[alleleCount], subIdx = new int[alleleCount];
+        final double[] subD0 = new double[alleleCount], subSums = new double[alleleCount];
+
         mLogLikelihoodArray = new double[processedReads.size() * alleleCount];
         final double[] sums = new double[alleleCount];
         final double[] row = new double[6];
@@ -242,7 +294,57 @@ public final class NativePairHMM extends LoglessPairHMM {
                 pm[i] = QualityUtils.qualToProb(readQuals[i]);
                 px[i] = QualityUtils.qualToErrorProb(readQuals[i]) / mismatchDivisor;
             }
-            sums(readBases, pm, px, trans, haps, hapStarts, hapLens, d0, sums);
+            boolean same = false;
+            if (skip) {
+                final GATKRead aligned = logLikelihoods.evidence().get(readIndex);  // processed reads carry no alignment
+                final int rs = aligned.isUnmapped() ? Integer.MAX_VALUE : aligned.getStart();
+                final int re = aligned.isUnmapped() ? Integer.MAX_VALUE : aligned.getEnd();
+                int n = 0, off = 0;
+                for (int a = 0; a < alleleCount; a++) {
+                    final boolean identical = a != refIdx && hapLens[a] > 0
+                            && (diffLo[a] > diffHi[a] + 1 ? false
+                                : re < Math.min(diffLo[a], diffHi[a]) - SKIP_MARGIN || rs > Math.max(diffLo[a], diffHi[a]) + SKIP_MARGIN);
+                    if (identical) {
+                        same = true;
+                        continue;
+                    }
+                    subIdx[n] = a;
+                    subStarts[n] = off;
+                    subLens[n] = hapLens[a];
+                    subD0[n] = d0[a];
+                    System.arraycopy(haps, hapStarts[a], subHaps, off, hapLens[a]);
+                    off += hapLens[a];
+                    n++;
+                }
+                if (same) {
+                    sums(readBases, pm, px, trans, java.util.Arrays.copyOf(subHaps, off), java.util.Arrays.copyOf(subStarts, n),
+                            java.util.Arrays.copyOf(subLens, n), java.util.Arrays.copyOf(subD0, n), subSums);
+                    double refSum = 0;
+                    for (int k = 0; k < n; k++) {
+                        sums[subIdx[k]] = subSums[k];
+                        if (subIdx[k] == refIdx) {
+                            refSum = subSums[k];
+                        }
+                    }
+                    final boolean[] scored = new boolean[alleleCount];
+                    for (int k = 0; k < n; k++) {
+                        scored[subIdx[k]] = true;
+                    }
+                    for (int a = 0; a < alleleCount; a++) {
+                        if (!scored[a]) {
+                            sums[a] = refSum * ((double) hapLens[refIdx] / hapLens[a]);  // ratio first: sums are near 2^1020
+                        }
+                    }
+                    pairsScored.addAndGet(n);
+                    pairsSkipped.addAndGet(alleleCount - n);
+                }
+            }
+            if (!same) {
+                sums(readBases, pm, px, trans, haps, hapStarts, hapLens, d0, sums);
+                if (skip) {
+                    pairsScored.addAndGet(alleleCount);
+                }
+            }
 
             for (int a = 0; a < alleleCount; a++) {
                 final double lk = Math.log10(sums[a]) - INITIAL_CONDITION_LOG10;

@@ -733,3 +733,45 @@ Bulk + 10 PTA, 250 kb, W CREVs, defaults (194-220 regions) and max/scope lacking
 - Native PairHMM (option 3): already NEON, 4 haplotypes per pass, double precision, bit-identical to
   GATK's Java. Further speed means giving that up: single precision with double fallback (GATK's Intel
   path; ~2x lanes) and fused multiply-add.
+
+## Haplotype cap, identical-haplotype skipping, GQ cell screen (2026-12-18)
+
+New `scantk combine` knobs (all for joint reassembly):
+- `--max-haplotypes N` (128 = HaplotypeCaller's default): haplotypes taken per assembly graph. Calls
+  from joint reassembly now carry INFO `SCANTK_NHAP` (non-ref haplotypes assembled in the region)
+  and `SCANTK_HAPCAP` (the region reached N), for filtering.
+- `--skip-identical-haplotypes` (approximation; scantk's native PairHMM only, so not on x86 where
+  GATK's AVX PairHMM is kept): a read is not scored against a haplotype identical to the reference
+  haplotype over the read +-10 bp; it gets the reference likelihood times len(ref)/len(hap).
+  Positions come from the likelihood matrix's reads (the PairHMM's processed copies are unaligned).
+- `--screen-ref-gq G`: a cell whose GVCF has no variant record and GQ >= G throughout an assembly
+  region feeds assembly but is left out of PairHMM; its genotype in that region's calls is 0/0 with
+  PL/GQ/DP/AD from its GVCF reference record; AC/AN/AF recomputed.
+
+Bulk + 10 PTA, 250 kb, W CREVs, against exact (cell GTs changed SNV / indel), combine CPU (8 runs
+at once, so CPU totals only):
+
+| Setting | mmq60 | mmq1 | CPU mmq60 / mmq1 |
+|---|---|---|---|
+| defaults | 2.06 / 1.17% | 2.11 / 1.42% | 120 / 171 s |
+| + cap 32 | 2.07 / 1.35% | 2.11 / 1.62% | 90 / 117 s |
+| + cap 16 | 2.10 / 1.41% | 2.17 / 1.98% | 83 / 111 s |
+| + cap 8 | 2.14 / 2.14% | 2.18 / 2.55% | 78 / 94 s |
+| + skip identical | 2.06 / 1.17% | 2.11 / 1.42% | 110 / 150 s |
+| + GQ screen 20 | 2.06 / 1.23% | 2.11 / 1.62% | 135 / 161 s |
+| max, scope lacking | 0.47 / 1.11% | 0.43 / 1.13% | 161 / 244 s |
+| + cap 32 | 0.50 / 1.46% | 0.43 / 1.44% | 117 / 144 s |
+| + cap 16 | 0.54 / 1.41% | 0.52 / 1.85% | 111 / 116 s |
+| + skip identical | 0.47 / 1.17% | 0.43 / 1.18% | 164 / 200 s |
+| + GQ screen 20 | 0.47 / 1.17% | 0.43 / 1.34% | 200 / 242 s |
+
+- Cap: 32 cuts combine CPU 25-41% for +0.0-0.03% SNV and +0.2-0.35% indel changes; 16 cuts 31-52%.
+  At the default 128, 17 calls (defaults, mmq60) carry SCANTK_HAPCAP.
+- Skip identical: 27-31% of read-haplotype pairs skipped (GATK trims regions to ~40-230 bp around
+  the variants first, so fewer than the pre-trim estimate); output unchanged except +0.05% indel
+  at max/mmq1; CPU -8 to -18% (noisy).
+- GQ screen: 40-45% of cell-regions screened, accuracy about unchanged, but CPU went up 12-24%:
+  per-region GVCF queries (11 cells x every region, and per call for screened cells) cost more
+  than the PairHMM saved. Needs the GVCF records held in memory (they are already read in stage 1)
+  before it can pay; not done.
+- A bug found and fixed on the way: the skip path multiplied a near-2^1020 sum before dividing.

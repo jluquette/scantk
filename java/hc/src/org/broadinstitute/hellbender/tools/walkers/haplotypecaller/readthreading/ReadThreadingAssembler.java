@@ -211,6 +211,11 @@ public final class ReadThreadingAssembler {
         }
         if ( graphHaplotypeHistogramPath != null ) { haplotypeHistogram.add((double)resultSet.getHaplotypeCount()); }
         ScantkHaplotypeReuse.observed(assemblyRegion, refLoc, fullReferenceWithPadding, resultSet.getHaplotypeList());
+        // SCANTK: cells screened out of genotyping fed assembly; leave their reads out from here on
+        if (ScantkAssemblyScreen.genotypingDrop() != null) {
+            assemblyRegion.removeAll(assemblyRegion.getReads().stream().filter(ScantkAssemblyScreen.genotypingDrop())
+                    .collect(Collectors.toList()));
+        }
         // SCANTK: record the pooled haplotypes; the engine sees only the reference and skips genotyping
         if (ScantkHaplotypeReuse.recording()) {
             ScantkHaplotypeReuse.store(assemblyRegion, refLoc, resultSet.getHaplotypeList());

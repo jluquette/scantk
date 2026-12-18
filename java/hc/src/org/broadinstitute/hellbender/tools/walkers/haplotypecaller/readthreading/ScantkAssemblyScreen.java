@@ -11,6 +11,16 @@ import org.broadinstitute.hellbender.utils.read.GATKRead;
  */
 public final class ScantkAssemblyScreen {
     private static final ThreadLocal<Predicate<GATKRead>> KEEP = new ThreadLocal<>();
+    private static final ThreadLocal<Predicate<GATKRead>> DROP = new ThreadLocal<>();
+
+    /** Reads to leave out of genotyping (after they have fed assembly). */
+    public static void setGenotypingDrop(final Predicate<GATKRead> drop) {
+        DROP.set(drop);
+    }
+
+    static Predicate<GATKRead> genotypingDrop() {
+        return DROP.get();
+    }
 
     private ScantkAssemblyScreen() {
     }
@@ -21,6 +31,7 @@ public final class ScantkAssemblyScreen {
 
     public static void clear() {
         KEEP.remove();
+        DROP.remove();
     }
 
     static List<GATKRead> filter(final List<GATKRead> reads) {

@@ -6,6 +6,9 @@ import htsjdk.samtools.SAMSequenceDictionary;
 import htsjdk.variant.variantcontext.Allele;
 import htsjdk.variant.variantcontext.VariantContext;
 import htsjdk.variant.variantcontext.VariantContextBuilder;
+import htsjdk.variant.variantcontext.VariantContextUtils;
+import htsjdk.variant.variantcontext.GenotypeBuilder;
+import htsjdk.variant.variantcontext.Genotype;
 import htsjdk.variant.variantcontext.writer.VariantContextWriter;
 import htsjdk.variant.vcf.VCFFileReader;
 import htsjdk.variant.vcf.VCFHeader;
@@ -168,6 +171,27 @@ public final class ScantkCombine extends GATKTool {
     @Argument(fullName = "qual-bound-read-phred",
               doc = "Most evidence one supporting read can add, in phred, for --min-qual-bound", optional = true)
     public int qualBoundReadPhred = 45;
+
+    @Argument(fullName = "max-haplotypes",
+              doc = "Joint reassembly: most haplotypes taken from each assembly graph (HaplotypeCaller's "
+                    + "--max-num-haplotypes-in-population). Calls from joint reassembly carry INFO "
+                    + NHAP + " (non-reference haplotypes assembled in the region) and " + HAPCAP
+                    + " (the region reached this limit)", optional = true)
+    public int maxHaplotypes = 128;
+
+    static final String NHAP = "SCANTK_NHAP", HAPCAP = "SCANTK_HAPCAP";
+
+    @Argument(fullName = "skip-identical-haplotypes",
+              doc = "Approximation: in scantk's native PairHMM, do not score a read against a haplotype that "
+                    + "matches the reference haplotype over the read; use the reference likelihood", optional = true)
+    public boolean skipIdentical = false;
+
+    @Argument(fullName = "screen-ref-gq",
+              doc = "Joint reassembly: a cell whose GVCF has no variant record over an assembly region and GQ >= this "
+                    + "at every record there is assembled but not genotyped by PairHMM; it gets 0/0 from its GVCF "
+                    + "reference record in the region's calls. 0: off", optional = true)
+    public int screenRefGq = 0;
+    private long screenedCellRegions = 0, cellRegions = 0;
 
     @Argument(fullName = "diagnostics", doc = "Write per-region, per-cell read and haplotype counts of joint "
               + "reassembly to this TSV", optional = true)
@@ -723,7 +747,8 @@ public final class ScantkCombine extends GATKTool {
     }
 
     // ---- stage 5: indel intervals, one multi-sample pass with screened assembly
-    private void indels(final Work w, final HaplotypeCallerEngine e, final HcArgs a, final ReadsPathDataSource all) {
+    private void indels(final Work w, final HaplotypeCallerEngine e, final HcArgs a, final ReadsPathDataSource all,
+                        final List<Cell> cells) {
         if (w.indelIntervals.isEmpty()) {
             return;
         }
@@ -744,10 +769,25 @@ public final class ScantkCombine extends GATKTool {
             if (patchMode()) {
                 ScantkHaplotypeReuse.record(w.pooled);
             }
+            final Map<String, Cell> screened = new HashMap<>();
+            if (screenRefGq > 0 && !patchMode()) {
+                for (final Cell c : cells) {
+                    cellRegions++;
+                    if (confidentRef(c, region.getSpan())) {
+                        screened.put(c.sample, c);
+                    }
+                }
+                screenedCellRegions += screened.size();
+                if (!screened.isEmpty()) {
+                    ScantkAssemblyScreen.setGenotypingDrop(r -> screened.containsKey(ReadUtils.getSampleName(r, h)));
+                }
+            }
             final List<ScantkHaplotypeReuse.Region> seen = new ArrayList<>();
             final List<Object[]> snap = new ArrayList<>();
+            if (!patchMode()) {
+                ScantkHaplotypeReuse.observe(seen, diag != null);
+            }
             if (diag != null && !patchMode()) {
-                ScantkHaplotypeReuse.observe(seen);
                 for (final GATKRead r : region.getReads()) {
                     snap.add(new Object[] {ReadUtils.getSampleName(r, h), r.getStart(), r.getEnd(), r.getLength()});
                 }
@@ -756,17 +796,86 @@ public final class ScantkCombine extends GATKTool {
                 for (final VariantContext vc : e.callRegion(region, new FeatureContext(features, region.getPaddedSpan()),
                         new ReferenceContext(reference, region.getPaddedSpan()))) {
                     if (vc.getPhredScaledQual() >= indelMinQual && w.insideIndel(vc.getStart())) {
-                        w.indelCalls.add(vc);
+                        final VariantContextBuilder b = new VariantContextBuilder(
+                                screened.isEmpty() ? vc : homRefFromGvcf(vc, screened));
+                        if (!seen.isEmpty()) {
+                            final int n = seen.get(seen.size() - 1).haplotypes.size();
+                            b.attribute(NHAP, n);
+                            if (n >= maxHaplotypes) {
+                                b.attribute(HAPCAP, true);
+                            }
+                        }
+                        w.indelCalls.add(b.make());
                     }
                 }
             } finally {
                 ScantkAssemblyScreen.clear();
                 ScantkHaplotypeReuse.clear();
             }
-            if (!seen.isEmpty()) {
+            if (!seen.isEmpty() && diag != null) {
                 writeDiag(seen.get(seen.size() - 1), snap);
             }
         }
+    }
+
+    /** The cell's GVCF over span: no record with a real alt, and GQ >= screenRefGq everywhere. */
+    private boolean confidentRef(final Cell c, final SimpleInterval span) {
+        boolean any = false;
+        try (htsjdk.samtools.util.CloseableIterator<VariantContext> it =
+                     c.reader.query(span.getContig(), span.getStart(), span.getEnd())) {
+            while (it.hasNext()) {
+                final VariantContext vc = it.next();
+                any = true;
+                final Genotype g = vc.getGenotype(0);
+                if (hasRealAlt(vc) || !g.hasGQ() || g.getGQ() < screenRefGq) {
+                    return false;
+                }
+            }
+        }
+        return any;
+    }
+
+    /** vc with each screened cell's genotype taken from its GVCF reference record at vc's start. */
+    private VariantContext homRefFromGvcf(final VariantContext vc, final Map<String, Cell> screened) {
+        final int nAlt = vc.getNAlleles() - 1;
+        final List<Genotype> gts = new ArrayList<>();
+        for (final Genotype g : vc.getGenotypes()) {
+            final Cell c = screened.get(g.getSampleName());
+            VariantContext rec = null;
+            if (c != null) {
+                try (htsjdk.samtools.util.CloseableIterator<VariantContext> it =
+                             c.reader.query(vc.getContig(), vc.getStart(), vc.getStart())) {
+                    while (it.hasNext() && rec == null) {
+                        final VariantContext x = it.next();
+                        if (x.getStart() <= vc.getStart() && x.getEnd() >= vc.getStart()) {
+                            rec = x;
+                        }
+                    }
+                }
+            }
+            final Genotype r = rec == null ? null : rec.getGenotype(0);
+            if (r == null || !r.hasPL() || r.getPL().length != 3) {
+                gts.add(g);
+                continue;
+            }
+            final int[] p = r.getPL();
+            final int[] pl = new int[(nAlt + 1) * (nAlt + 2) / 2];
+            int i = 0;
+            for (int k = 0; k <= nAlt; k++) {
+                for (int j = 0; j <= k; j++) {
+                    pl[i++] = (j == 0 && k == 0) ? 0 : (j == 0 ? p[1] : p[2]);
+                }
+            }
+            final int[] ad = new int[nAlt + 1];
+            if (r.hasAD()) {
+                ad[0] = r.getAD()[0];
+            }
+            gts.add(new GenotypeBuilder(g.getSampleName(), Collections.nCopies(2, vc.getReference()))
+                    .DP(r.hasDP() ? r.getDP() : ad[0]).GQ(r.hasGQ() ? r.getGQ() : p[1]).AD(ad).PL(pl).make());
+        }
+        final VariantContextBuilder b = new VariantContextBuilder(vc).genotypes(gts);
+        VariantContextUtils.calculateChromosomeCounts(b, true);
+        return b.make();
     }
 
     private void writeDiag(final ScantkHaplotypeReuse.Region r, final List<Object[]> reads) {
@@ -879,6 +988,7 @@ public final class ScantkCombine extends GATKTool {
             throw new UserException.BadInput("rescoring needs --dbsnp");
         }
         final Clock clock = new Clock();
+        NativePairHMM.setSkipIdentical(skipIdentical);
         if (diagnostics != null) {
             try {
                 diag = new java.io.PrintWriter(diagnostics);
@@ -935,10 +1045,10 @@ public final class ScantkCombine extends GATKTool {
 
             HcArgs indelArgs = null;
             if (!noIndel && patchMode()) {
-                indelArgs = parseHcArgs("");
+                indelArgs = parseHcArgs("--max-num-haplotypes-in-population " + maxHaplotypes);
                 indelEngine = engine(indelArgs, all.getHeader());
                 for (final Work w : works) {
-                    indels(w, indelEngine, indelArgs, all);
+                    indels(w, indelEngine, indelArgs, all, cells);
                 }
                 clock.lap("pooled assembly");
                 logger.info("scantk combine: pooled assembly regions " + works.stream().mapToInt(w -> w.pooled.size()).sum()
@@ -975,10 +1085,10 @@ public final class ScantkCombine extends GATKTool {
                         + replayed + " (padded-span mismatches " + ScantkHaplotypeReuse.misses() + ")");
             }
             if (!noIndel && !patchMode()) {
-                indelArgs = parseHcArgs("");
+                indelArgs = parseHcArgs("--max-num-haplotypes-in-population " + maxHaplotypes);
                 indelEngine = engine(indelArgs, all.getHeader());
                 for (final Work w : works) {
-                    indels(w, indelEngine, indelArgs, all);
+                    indels(w, indelEngine, indelArgs, all, cells);
                 }
                 clock.lap("indel");
             } else {
@@ -996,6 +1106,10 @@ public final class ScantkCombine extends GATKTool {
         final Set<VCFHeaderLine> lines = new LinkedHashSet<>(getDefaultToolVCFHeaderLines());
         if (indelEngine != null) {
             lines.addAll(indelEngine.makeVCFHeader(dict, Collections.emptySet()).getMetaDataInInputOrder());
+            lines.add(new htsjdk.variant.vcf.VCFInfoHeaderLine(NHAP, 1, htsjdk.variant.vcf.VCFHeaderLineType.Integer,
+                    "scantk combine: non-reference haplotypes assembled in the joint-reassembly region of this call"));
+            lines.add(new htsjdk.variant.vcf.VCFInfoHeaderLine(HAPCAP, 0, htsjdk.variant.vcf.VCFHeaderLineType.Flag,
+                    "scantk combine: the joint-reassembly region of this call reached --max-haplotypes"));
         }
         VariantContextWriter writer = createVCFWriter(outputFile);
         writer = engine.setupVCFWriter(lines, keepCombined, dbsnp, writer);
@@ -1022,6 +1136,13 @@ public final class ScantkCombine extends GATKTool {
         }
         cells.forEach(c -> c.reader.close());
         logger.info("scantk combine: " + counts[0] + " positions genotyped from GVCF records, " + written + " records written");
+        if (screenRefGq > 0) {
+            logger.info(String.format("scantk combine: cell-regions screened out of joint genotyping %d of %d",
+                    screenedCellRegions, cellRegions));
+        }
+        if (skipIdentical) {
+            logger.info("scantk combine: " + NativePairHMM.skipStats());
+        }
         logger.info("scantk combine: seconds by stage " + clock.secs.entrySet().stream()
                 .map(e -> String.format("%s %.1f", e.getKey(), e.getValue())).collect(Collectors.joining(", ")));
     }

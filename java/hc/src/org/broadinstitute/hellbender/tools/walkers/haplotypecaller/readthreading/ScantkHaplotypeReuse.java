@@ -37,6 +37,7 @@ public final class ScantkHaplotypeReuse {
     private static final ThreadLocal<List<Region>> RECORD = new ThreadLocal<>();
     private static final ThreadLocal<Region> REPLAY = new ThreadLocal<>();
     private static final ThreadLocal<List<Region>> OBSERVE = new ThreadLocal<>();
+    private static final ThreadLocal<Boolean> OBSERVE_EVENTS = new ThreadLocal<>();
     private static final ThreadLocal<int[]> MISSES = ThreadLocal.withInitial(() -> new int[1]);
 
     private ScantkHaplotypeReuse() {
@@ -51,12 +52,14 @@ public final class ScantkHaplotypeReuse {
     }
 
     /** Diagnostics: store each region's haplotypes and event spans, assembly otherwise unchanged. */
-    public static void observe(final List<Region> sink) {
+    public static void observe(final List<Region> sink, final boolean events) {
         OBSERVE.set(sink);
+        OBSERVE_EVENTS.set(events);
     }
 
     public static void clear() {
         OBSERVE.remove();
+        OBSERVE_EVENTS.remove();
         RECORD.remove();
         REPLAY.remove();
     }
@@ -91,7 +94,7 @@ public final class ScantkHaplotypeReuse {
             }
         }
         final List<int[]> spans = new ArrayList<>();
-        if (!keep.isEmpty()) {
+        if (!keep.isEmpty() && Boolean.TRUE.equals(OBSERVE_EVENTS.get())) {
             EventMap.buildEventMapsForHaplotypes(keep, ref, refLoc, false, 0);
             for (final Haplotype h : keep) {
                 for (final Event e : h.getEventMap().getEvents()) {
