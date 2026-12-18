@@ -462,3 +462,40 @@ window counts per cell per Mb under a few definitions, and cells kept per joint
 indel site. E4b: joint prototype, compared with exact step by step (floor,
 +rescoring, +indel reassembly, +activity sidecar), with storage and joint cost.
 Also recorded in the plan doc's "Incremental calling" tab.
+
+## E4a: the GVCF floor and indel evidence windows (2026-12-17)
+
+Bulk + 10 PTA, 22:30,000,001-30,250,000; exact = scantk hc joint from K CREVs.
+Scripts (scratchpad): e4a/{gvcf.sh, joint.sh, events.sh}, e4a/tools/{indel_events.py, screen.py};
+vcfcmp.py gained --only snv|indel.
+
+Floor = per-cell stock GATK GVCF (BP_RESOLUTION, as gatk4_gvcf) + CombineGVCFs + GenotypeGVCFs, mmq60:
+
+| | SNVs | Indels |
+|---|---|---|
+| Records exact / floor | 430 / 421 | 161 / 156 |
+| Lost / gained / alleles changed | 24 / 15 / 0 | 13 / 8 / 38 positions |
+| Cell genotypes changed | 7.4% (mostly 0/1 -> ./.) | 16.9% (mostly 0/1 -> 0/0) |
+| Per-cell alt AD unchanged | 82.6% | 63.4% |
+
+SNV no-calls: a cell whose own run lacked the allele has only a NON_REF block,
+PL 0,0,X, so GenotypeGVCFs gives ./. GQ 0 even with alt reads (AD kept).
+Indels are worse: alleles differ at 38 of 161 positions (assembly context).
+Joint step cost: 24 s CPU vs 539 s exact (both mmq), about 22x less.
+Per-cell stock GATK: 312 + 361 s CPU for both mmq (not yet scantk-optimized).
+
+Indel evidence windows (mmq60; mmq1 similar, ~1.3-1.5x more windows):
+
+| Definition, pad 25 | Windows/Mb | KB/cell chr22 (zlib BED) | Alt-read cells kept | Sites with an alt cell kept | Cells kept/site (of 11) |
+|---|---|---|---|---|---|
+| A: any read with an indel | 1,091 | 262 | 93.9% | 97.5% | 8.4 |
+| B: same event in >= 2 reads | 441 | 108 | 73.2% | 96.9% | 6.2 |
+| B': events within 10 bp, >= 2 reads | 506 | 124 | 83.1% | 96.9% | 7.1 |
+| C: indel in the cell's own GVCF | 377 (region) | small | 69.6% | 98.1% | 5.9 |
+
+- Storage is negligible either way: A is ~0.4% of a cell's W CREV (~63 MB chr22).
+- 2-6 exact indel sites have alt reads but no CIGAR indel within 25 bp in any
+  cell (BWA soft-clips or mismatches; e.g. 30151315 in 9 cells + bulk); C (the
+  cell's own assembly) catches most of them. A union of A and C looks best.
+- Screening saves little at this test region's sites: 101 of 161 are germline
+  (in every cell). The saving is at rare/somatic indels and large panels.
