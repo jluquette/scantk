@@ -136,6 +136,11 @@ public final class ScantkHC extends AssemblyRegionWalker {
               + "samples are not meaningful", optional = true)
     public String assemblyScreen = null;
 
+    @Argument(fullName = "screen-assembly-only", doc = "E4b: with --assembly-screen, screened-out samples' reads "
+              + "are left out of local assembly only; every sample is still genotyped against the haplotypes",
+              optional = true)
+    public boolean screenAssemblyOnly = false;
+
     /** E4b --assembly-screen lines, by contig, in file order. */
     private java.util.Map<String, java.util.List<Object[]>> screen = null;
 
@@ -504,10 +509,20 @@ public final class ScantkHC extends AssemblyRegionWalker {
                         drop.add(r);
                     }
                 }
-                region.removeAll(drop);
+                if (screenAssemblyOnly) {
+                    org.broadinstitute.hellbender.tools.walkers.haplotypecaller.readthreading.ScantkAssemblyScreen.set(
+                            r -> keep.contains(org.broadinstitute.hellbender.utils.read.ReadUtils.getSampleName(r, h)));
+                } else {
+                    region.removeAll(drop);
+                }
             }
-            final List<VariantContext> calls = activityOnly ? java.util.Collections.emptyList()
-                    : b.engine.callRegion(region, featureContext, referenceContext);
+            final List<VariantContext> calls;
+            try {
+                calls = activityOnly ? java.util.Collections.emptyList()
+                        : b.engine.callRegion(region, featureContext, referenceContext);
+            } finally {
+                org.broadinstitute.hellbender.tools.walkers.haplotypecaller.readthreading.ScantkAssemblyScreen.clear();
+            }
             if (debugRegion != null && region.isActive() && !activityOnly) {
                 debugRegion(b, region, featureContext, referenceContext, calls);
             }

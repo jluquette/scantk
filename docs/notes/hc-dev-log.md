@@ -539,3 +539,40 @@ Findings:
   MAPQ vs 539 s for exact (both MAPQs). Each cell lacks most union alleles (970 of
   1,290 positions) because every PTA cell's GVCF has its own noise alleles: rescoring
   grows with cells x union, so the union must be filtered to supported alleles.
+
+## E4b v2: haplotype reuse at indels, filtered union, read-gated rescoring (2026-12-17)
+
+Changes (scripts in scratchpad e4b/, outputs e4b/v2/):
+- Haplotype reuse: `scantk hc --assembly-screen F --screen-assembly-only` leaves screened-out
+  cells' reads out of local assembly only; every cell is genotyped against the haplotypes.
+  Implemented by shadowing GATK 4.7's ReadThreadingAssembler (one marked line; scantk's jar
+  precedes GATK's on the classpath) with a ThreadLocal read screen (ScantkAssemblyScreen).
+  With no screen set, output is byte-identical to the unshadowed run.
+- Union filter: a GVCF lumps all non-reference reads, so GVCF-only rules are either lossy or
+  keep 82-85%. With a W-CREV pileup (samtools mpileup through the crev plugin, BQ >= 10):
+  keep an allele if its finding cells' PL0 sum >= 10 or another cell has >= 1 read showing
+  the same allele. Lossless here (0 of 639 / 714 exact alleles lost) but keeps 88%: PTA
+  noise alleles have real, often recurrent reads; exact calling rejects them only at QUAL 30.
+- Read-gated rescoring: a lacking cell is rescored only where its pileup shows the allele
+  (otherwise its GVCF block already genotypes it correctly). Rescored (cell, position) pairs
+  fall to 23-25%; per cell 970 -> 194 positions (562 -> 74 outside indel intervals).
+  Rescoring now grows with cells that show an allele, not cells x union.
+
+Cell genotypes changed vs exact (mmq60; mmq1 similar):
+
+| Step | SNV GT | SNV alt AD unchanged | Indel GT | Indel positions with changed alleles | Indel alt AD unchanged |
+|---|---|---|---|---|---|
+| (i) GVCF floor | 7.4% | 82.6% | 16.9% | 38 | 63.4% |
+| (ii) v1 rescoring (all lacking cells) | 2.2% | 84.2% | 5.5% | 15 | 73.2% |
+| (ii) v2 read-gated rescoring | 2.7% | 82.3% | 9.5% | 24 | 70.2% |
+| (iii) v2 + indel reassembly with haplotype reuse (screened) | 2.1% | 85.2% | 1.2% | 4 | 93.8% |
+| (iii) same, unscreened assembly | 2.1% | 85.3% | 1.1% | 3 | 93.9% |
+
+- Read-gated rescoring alone is weaker at indels (pileup allele matching of indels is
+  approximate), but reassembly covers indels, so (iii) beats v1 everywhere.
+- Screening again costs no accuracy, and here saves no CPU (7.9 of 11 cells kept;
+  most indel sites are germline).
+- Joint CPU per MAPQ (mmq60): rescoring 143 s (11 JVMs), merge 32 s, indel intervals 91 s,
+  pileups ~55 s: about 320 s, vs 539 s for exact at both MAPQs. Still JVM- and
+  tool-overhead dominated; not yet a cost result. A cost test needs a lean single-process
+  joint step and more cells.
