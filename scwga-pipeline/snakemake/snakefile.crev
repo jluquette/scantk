@@ -59,12 +59,13 @@ rule crev_make:
     benchmark:
         "crev/{sample}.benchmark.txt"
     params:
-        scheme=config.get('crev_scheme', 'K')
+        scheme=config.get('crev_scheme', 'K'),
+        ghosts='' if config.get('crev_ghosts', True) else '--no-ghosts'
     # scan2 call_mutations --crev-n-cores (default 1). -@ counts extra threads.
     threads: 1
     resources:
         mem_mb=4000
     shell:
         """
-        scantk crev make -@ $(( {threads} - 1 )) --scheme {params.scheme} -T {input.ref} -o {output.crev} {input.bam} >& {log}
+        scantk crev make -@ $(( {threads} - 1 )) --scheme {params.scheme} {params.ghosts} -T {input.ref} -o {output.crev} {input.bam} >& {log}
         """

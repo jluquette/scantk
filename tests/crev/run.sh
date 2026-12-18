@@ -9,12 +9,17 @@
 #      every member stored, and the forced ones carry ZIP64 records.
 #   2. The reads the scheme keeps from the BAM come back from each CREV with
 #      every field equal through htsjdk (scantk gatk PrintReads), and through
-#      samtools with scantk's crev: plugin except htslib's TLEN tie (below).
+#      samtools with scantk's crev: plugin except htslib's TLEN tie (below);
+#      the reads it drops come back as ghosts (SEQ and QUAL *, RG only), in
+#      place, if they have a position. Reading all the BAMs at once and all the
+#      CREVs at once (htsjdk's multi-input merge) gives the same reads in the
+#      same order.
 #      The samtools checks (2, 3) are skipped, with a message, when samtools'
 #      htslib has no plugin support.
 #   3. samtools depth and the binned-counts read selection give identical
 #      output from the BAMs and from the CREVs (the SCAN2 pipeline's commands).
-#   4. scantk count-cigars gives output identical to SCAN2's count_cigars.py,
+#   4. scantk crev info names the scheme; with --json it prints the manifest as stored.
+#   5. scantk count-cigars gives output identical to SCAN2's count_cigars.py,
 #      from the BAMs and from the CREVs (skipped if python3 lacks pysam).
 # Checks 2-4 also run on W0 and W CREVs: their reads must equal the K reads
 # with qualities rewritten as expect_quals.py computes them (written apart
@@ -85,21 +90,65 @@ print('  %d files: members stored, CRCs good, ZIP64 records where forced, scheme
 sys.exit(0 if ok else 1)
 EOF
 
+# The BAM's records as a K CREV holds them: reads SCAN2 never uses (unmapped,
+# secondary, QC fail, duplicate, MAPQ 0) become ghosts, or go if unplaced.
+ghosts() {
+    awk -F'\t' -v OFS='\t' '
+        function bit(x, b) { return int(x / b) % 2 }
+        /^@/ { print; next }
+        $3 == "*" { next }
+        bit($2, 4) || bit($2, 256) || bit($2, 512) || bit($2, 1024) || $5 == 0 { $10 = "*"; $11 = "*" }
+        { print }'
+}
+printreads() {  # printreads OUT INPUT...: htsjdk's reading, every record kept
+    local out=$1; shift
+    local args=(); for i in "$@"; do args+=(-I "$i"); done
+    "$SCANTK" gatk PrintReads --java-options "-Xmx1g -XX:ParallelGCThreads=1" -R "$REF" -L 22 \
+        --disable-sequence-dictionary-validation true --disable-tool-default-read-filters true \
+        "${args[@]}" -O $out > $out.log 2>&1
+}
+
+echo "scantk crev info"
+for s in "${samples[@]}"; do
+    for c in $s.crev $s.W0.crev; do
+        "$SCANTK" crev info --json $c > $c.info.json && "$SCANTK" crev info $c > $c.info.txt \
+            && grep -q "^scheme: $( [ $c = $s.crev ] && echo K || echo W0 )$" $c.info.txt && python3 - $c $c.info.json <<'PY' || status=1
+import json, sys, zipfile
+c, info = sys.argv[1:]
+want = zipfile.ZipFile(c).read('manifest.json')
+got = open(info, 'rb').read()
+ok = got == want and json.loads(got)['scheme'] == ('W0' if c.endswith('.W0.crev') else 'K')
+print('  %-44s %s' % (c, 'text names the scheme; --json prints the manifest as stored' if ok else 'DIFFERENT'))
+sys.exit(0 if ok else 1)
+PY
+    done
+done
+
 echo "reads through htsjdk (scantk gatk PrintReads) vs samtools' filter of the BAM"
 for s in "${samples[@]}"; do
-    samtools view -F 0x704 -q 1 --keep-tag RG "$DATA/$s.bam" > $s.bam.sam
+    samtools view --keep-tag RG "$DATA/$s.bam" | ghosts > $s.bam.sam
     for sc in W0 W; do
         python3 "$ROOT/tests/crev/expect_quals.py" $sc 37 "$REF" 22 < $s.bam.sam > $s.$sc.expected.sam
     done
     for c in $s.crev $s.z64.crev $s.W0.crev $s.W.crev; do
         case $c in *.W0.crev) want=$s.W0.expected.sam ;; *.W.crev) want=$s.W.expected.sam ;; *) want=$s.bam.sam ;; esac
-        "$SCANTK" gatk PrintReads --java-options "-Xmx1g -XX:ParallelGCThreads=1" -R "$REF" -L 22 \
-            --disable-sequence-dictionary-validation true -I "crev:$PWD/$c!/reads.cram" -O $c.htsjdk.sam > $c.htsjdk.log 2>&1 \
-            || { echo "  $c: PrintReads failed; see $OUT/$c.htsjdk.log"; status=1; continue; }
+        printreads $c.htsjdk.sam "crev:$PWD/$c!/reads.cram" \
+            || { echo "  $c: PrintReads failed; see $OUT/$c.htsjdk.sam.log"; status=1; continue; }
         samtools view $c.htsjdk.sam > $c.htsjdk.body
         check "$c" $want $c.htsjdk.body
     done
 done
+
+echo "all samples at once through htsjdk (the merge scantk hc and GATK read)"
+crevurls=(); for s in "${samples[@]}"; do crevurls+=("crev:$PWD/$s.crev!/reads.cram"); done
+bamin=(); for s in "${samples[@]}"; do bamin+=("$DATA/$s.bam"); done
+if printreads merged.bam.sam "${bamin[@]}" && printreads merged.crev.sam "${crevurls[@]}"; then
+    samtools view --keep-tag RG merged.bam.sam | ghosts > merged.bam.body
+    samtools view merged.crev.sam > merged.crev.body
+    check "merged order, K" merged.bam.body merged.crev.body
+else
+    echo "  PrintReads failed; see $OUT/merged.*.log"; status=1
+fi
 
 # Inputs as the SCAN2 pipeline names them: BAM paths, and CREV URLs.
 schemes=(K W0 W)

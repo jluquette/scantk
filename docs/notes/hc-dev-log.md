@@ -373,3 +373,28 @@ Size of the dropped reads on chr22: 4.2% of records (bulk), 25.5-29.5% (PTA),
 11.6% (MDA). Kept as ghost records (name, flag, position, MAPQ, CIGAR, mate
 fields, TLEN, RG; no SEQ/QUAL/other tags): 7.2 MB for PTA C1 against its 166 MB
 CREV (+4.3%). Fix not yet chosen.
+
+## Ghost records in CREVs; E2 exact from K CREVs (2026-12-17)
+
+Joe chose ghost records. `crev make` now keeps the reads SCAN2 never uses
+(unmapped with a position, secondary, QC fail, duplicate, MAPQ 0) as ghosts:
+name, flags, position, MAPQ, CIGAR, mate fields, TLEN and RG; SEQ and QUAL `*`.
+Reads without a position are still dropped. Manifest `format_version` 2, with
+`reads.ghosts` and `reads.ghosts_kept`. Ghosts stay optional (Joe: keep them
+while exact output is the goal; after many approximations they may stop being
+worth it): `crev make --no-ghosts`, `scan2 --crev-no-ghosts` (warns with
+`--hc-input crev`). Depth, binned counts and count-cigars already exclude every
+ghost by flag or MAPQ.
+
+Size on the 21 chr22 CREVs: +0.8% bulk, +3.9-9.7% PTA, +3.9-9.2% MDA, +5.2%
+in all (interleaved ghosts compress worse than the 4.3% a separate file of them
+suggested for PTA C1).
+
+Checks: tests/crev/run.sh adds a merged-order check (the three test samples
+read at once through htsjdk equal the BAMs' records, ghosts included, in order).
+11-sample merge at 22:30159500-30160300: 0 of 2,435 reads out of order (31
+before). E2 on 22:30,000,001-30,250,000 from ghost CREVs, against scantk hc on
+the BAMs: PTA 656/591 records and MDA 558/508, identical at both thresholds,
+regions identical; PTA mmq60 also equals stock GATK.
+
+`scantk crev info [--json] FILE` prints the manifest, readable by default.

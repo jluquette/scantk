@@ -49,7 +49,10 @@ static void usage(FILE *f)
     fprintf(f,
         "Usage: scantk crev make [-@ THREADS] [--scheme K|W0|W] -T REF.fa -o OUT.crev IN.bam\n"
         "\n"
-        "Writes the CREV file for one cell.\n"
+        "Writes the CREV file for one cell. Reads that SCAN2 never uses (unmapped,\n"
+        "secondary, QC fail, duplicate, MAPQ 0) are kept as ghost records when they\n"
+        "have a position: no bases, qualities or tags but RG, so that reading several\n"
+        "CREVs at once merges reads in the same order as reading the BAMs.\n"
         "  -T, --reference FILE   reference FASTA (with .fai); also used to read IN if it is a CRAM\n"
         "  -o, --output FILE      the CREV file to write; written whole, then renamed into place\n"
         "  -@, --threads INT      extra threads for CRAM compression [0]\n"
@@ -57,7 +60,10 @@ static void usage(FILE *f)
         "                         W0: weak/strong qualities; bases that differ from the\n"
         "                             reference keep their exact quality\n"
         "                         W: W0, and inserted bases keep their exact quality too\n"
-        "      --strong-q INT     the quality stored for strong bases (Q18 or above) in W0/W [37]\n");
+        "      --strong-q INT     the quality stored for strong bases (Q18 or above) in W0/W [37]\n"
+        "      --no-ghosts        drop unused reads entirely: a smaller file, but several CREVs read\n"
+        "                         at once no longer give exactly the BAMs' read order (GATK output\n"
+        "                         then differs slightly where it downsamples)\n");
 }
 
 static void json_str(kstring_t *s, const char *v)
@@ -78,7 +84,31 @@ static char *abspath(const char *p)
 }
 
 enum { N_INPUT, N_KEPT, N_UNMAPPED, N_SECONDARY, N_QCFAIL, N_DUP, N_MAPQ0,
-       N_BASES, N_EXACT, N_COUNTS };
+       N_GHOST, N_BASES, N_EXACT, N_COUNTS };
+
+/*
+ * A ghost: the record without bases, qualities or tags other than RG. htsjdk
+ * merges several inputs by coordinate, breaking ties by strand, name, flags,
+ * MAPQ and mate fields, but a file's own order at a tied start need not follow
+ * that comparator; the merged order then depends on every record of each file,
+ * and the downsampler keeps reads by that order. Ghosts keep everything the
+ * merge and the read query look at (position, CIGAR for the query's overlap,
+ * and the comparator's fields), so reading several CREVs gives the BAMs'
+ * order; every SCAN2 reader filters them out by their flags or MAPQ.
+ */
+static int make_ghost(bam1_t *g, const bam1_t *b)
+{
+    const bam1_core_t *c = &b->core;
+    uint8_t *rg = bam_aux_get(b, "RG");
+    const char *rgv = rg ? bam_aux2Z(rg) : NULL;
+    size_t l_aux = rgv ? strlen(rgv) + 4 : 0;
+    if (bam_set1(g, c->l_qname - c->l_extranul - 1, bam_get_qname(b), c->flag, c->tid, c->pos, c->qual,
+                 c->n_cigar, bam_get_cigar(b), c->mtid, c->mpos, c->isize, 0, NULL, NULL, l_aux) < 0)
+        return -1;
+    if (rgv && bam_aux_append(g, "RG", 'Z', (int)strlen(rgv) + 1, (const uint8_t *)rgv) < 0)
+        return -1;
+    return 0;
+}
 
 enum scheme { SCHEME_K, SCHEME_W0, SCHEME_W };
 static const char *scheme_name[] = {"K", "W0", "W"};
@@ -163,11 +193,12 @@ int crev_make_main(int argc, char **argv)
         {"threads", required_argument, NULL, '@'},
         {"scheme", required_argument, NULL, 's'},
         {"strong-q", required_argument, NULL, 1},
+        {"no-ghosts", no_argument, NULL, 2},
         {"help", no_argument, NULL, 'h'},
         {NULL, 0, NULL, 0}
     };
     const char *ref = NULL, *out = NULL;
-    int threads = 0, c, strong = 37;
+    int threads = 0, c, strong = 37, ghosts = 1;
     enum scheme sch = SCHEME_K;
     while ((c = getopt_long(argc, argv, "T:o:@:s:h", lopts, NULL)) >= 0) {
         switch (c) {
@@ -184,6 +215,7 @@ int crev_make_main(int argc, char **argv)
             strong = atoi(optarg);
             if (strong < 18 || strong > 93) { tool_err("crev make", "--strong-q must be 18 to 93"); return 2; }
             break;
+        case 2: ghosts = 0; break;
         case 'h': usage(stdout); return 0;
         default: usage(stderr); return 2;
         }
@@ -199,6 +231,7 @@ int crev_make_main(int argc, char **argv)
     samFile *fin = NULL, *fout = NULL;
     sam_hdr_t *hdr = NULL;
     bam1_t *b = bam_init1();
+    bam1_t *g = bam_init1();
     long long n[N_COUNTS] = {0};
     htsThreadPool pool = {NULL, 0};
     refcache rc = {NULL, -1, NULL, 0};
@@ -224,11 +257,17 @@ int crev_make_main(int argc, char **argv)
     while ((r = sam_read1(fin, hdr, b)) >= 0) {
         n[N_INPUT]++;
         uint16_t f = b->core.flag;
-        if (f & BAM_FUNMAP) { n[N_UNMAPPED]++; continue; }
-        if (f & BAM_FSECONDARY) { n[N_SECONDARY]++; continue; }
-        if (f & BAM_FQCFAIL) { n[N_QCFAIL]++; continue; }
-        if (f & BAM_FDUP) { n[N_DUP]++; continue; }
-        if (b->core.qual == 0) { n[N_MAPQ0]++; continue; }
+        int drop = (f & BAM_FUNMAP) ? N_UNMAPPED : (f & BAM_FSECONDARY) ? N_SECONDARY
+                 : (f & BAM_FQCFAIL) ? N_QCFAIL : (f & BAM_FDUP) ? N_DUP
+                 : b->core.qual == 0 ? N_MAPQ0 : -1;
+        if (drop >= 0) {
+            n[drop]++;
+            if (!ghosts || b->core.tid < 0) continue;   /* no position: never returned by a region query */
+            if (make_ghost(g, b) < 0) { tool_err("crev make", "out of memory"); goto done; }
+            if (sam_write1(fout, hdr, g) < 0) { tool_err("crev make", "cannot write %s", tmp_cram.s); goto done; }
+            n[N_GHOST]++;
+            continue;
+        }
         /* Keep RG only. */
         uint8_t *rg = bam_aux_get(b, "RG");
         char *rgv = rg ? strdup(bam_aux2Z(rg)) : NULL;
@@ -267,7 +306,7 @@ int crev_make_main(int argc, char **argv)
     struct tm tm;
     gmtime_r(&now, &tm);
     strftime(when, sizeof(when), "%Y-%m-%dT%H:%M:%SZ", &tm);
-    kputs("{\n  \"format\": \"crev\",\n  \"format_version\": 1,\n  \"scheme\": ", &manifest);
+    kputs("{\n  \"format\": \"crev\",\n  \"format_version\": 2,\n  \"scheme\": ", &manifest);
     json_str(&manifest, scheme_name[sch]);
     kputs(",\n", &manifest);
     if (sch != SCHEME_K)
@@ -284,8 +323,9 @@ int crev_make_main(int argc, char **argv)
     kputs("},\n", &manifest);
     ksprintf(&manifest,
         "  \"reads\": {\"input\": %lld, \"kept\": %lld, \"dropped\": {\"unmapped\": %lld, "
-        "\"secondary\": %lld, \"qc_fail\": %lld, \"duplicate\": %lld, \"mapq_0\": %lld}},\n",
-        n[N_INPUT], n[N_KEPT], n[N_UNMAPPED], n[N_SECONDARY], n[N_QCFAIL], n[N_DUP], n[N_MAPQ0]);
+        "\"secondary\": %lld, \"qc_fail\": %lld, \"duplicate\": %lld, \"mapq_0\": %lld}, "
+        "\"ghosts\": %lld, \"ghosts_kept\": %s},\n",
+        n[N_INPUT], n[N_KEPT], n[N_UNMAPPED], n[N_SECONDARY], n[N_QCFAIL], n[N_DUP], n[N_MAPQ0], n[N_GHOST], ghosts ? "true" : "false");
     kputs("  \"tags_kept\": [\"RG\"],\n", &manifest);
     kputs("  \"members\": {\"reads\": \"reads.cram\", \"reads_index\": \"reads.cram.crai\"},\n", &manifest);
     kputs("  \"cram_version\": \"3.1\"\n}\n", &manifest);
@@ -302,7 +342,8 @@ int crev_make_main(int argc, char **argv)
     }
     if (crev_zip_close(z) < 0) { tool_err("crev make", "cannot finish %s: %s", tmp_out.s, strerror(errno)); goto done; }
     if (rename(tmp_out.s, out) < 0) { tool_err("crev make", "cannot rename %s to %s: %s", tmp_out.s, out, strerror(errno)); goto done; }
-    fprintf(stderr, "crev make: %s: scheme %s, kept %lld of %lld reads\n", out, scheme_name[sch], n[N_KEPT], n[N_INPUT]);
+    fprintf(stderr, "crev make: %s: scheme %s, kept %lld of %lld reads, %lld more as ghosts\n",
+            out, scheme_name[sch], n[N_KEPT], n[N_INPUT], n[N_GHOST]);
     ret = 0;
 
  done:
@@ -310,6 +351,7 @@ int crev_make_main(int argc, char **argv)
     if (fin) sam_close(fin);
     if (hdr) sam_hdr_destroy(hdr);
     bam_destroy1(b);
+    bam_destroy1(g);
     if (pool.pool) hts_tpool_destroy(pool.pool);
     if (rc.fai) fai_destroy(rc.fai);
     free(rc.seq);

@@ -41,6 +41,7 @@ scan2_param_defaults = {
     'crev': False,          # make CREV files; depth, binned counts and CIGAR counts read them
     'hc_input': 'bam',      # what scantk hc reads: bam or crev
     'crev_scheme': 'K',     # CREV base qualities: K (exact), W0 or W (weak/strong)
+    'crev_ghosts': True,    # keep unused reads as ghost records (exact multi-sample read order)
     'abmodel_method': 'grid_search',    # or gradient_descent
     'depth_method': 'samtoolsdepth',
     'parsimony_phasing': False,
@@ -615,6 +616,10 @@ def check_crev_options(cfg):
         if cfg.get('crev_scheme', 'K') != 'K':
             error("--hc-input crev needs --crev-scheme K: HaplotypeCaller's "
                   "output depends on base qualities, which W0 and W change")
+        if not cfg.get('crev_ghosts', True):
+            warning("--hc-input crev with --crev-no-ghosts: scantk hc reads the cells in "
+                    "a slightly different order than from the BAMs, so where it downsamples "
+                    "(over 50 reads at one start) its output differs slightly from the BAMs'")
 
 
 def check_user_supplied_phasing(user_supplied_phasing):
@@ -1092,6 +1097,14 @@ if __name__ == "__main__":
              'times smaller. W: W0, keeping inserted bases exact too. Depth, binned '
              'counts and CIGAR counts are identical with every scheme; --hc-input '
              'crev needs K. [K]')
+    config_parser.add_argument('--crev-no-ghosts', dest='crev_ghosts', action='store_false',
+        default=None,
+        help='Leave out the ghost records (reads SCAN2 never uses, such as duplicates and '
+             'MAPQ 0, kept without bases or qualities). CREV files are about 5%% smaller '
+             '(0-10%% per sample), but with --hc-input crev scantk hc no longer gives '
+             'exactly the output it gives from the BAMs: it reads the cells in a slightly '
+             'different order, which changes which reads it keeps where it downsamples. '
+             'Depth, binned counts and CIGAR counts are unaffected.'),
 
     config_parser.add_argument('--gatk-vcf', type=str, metavar='VCF',
         help='SCAN2 runs GATK twice internally: once with a high read mapping quality '
