@@ -1050,3 +1050,17 @@ non-germline reassembly: regions grow slowly (1,962 / 2,092 / 2,250) but time pe
 n (17 / 66 / 211 ms at 5 / 11 / 21 cells): every cell with reads is genotyped in each region (PairHMM against
 the haplotypes, whose number also grows with cells), while the screen limits only who assembles (9.75 of 21
 cells kept per interval at 21).
+
+## B1: JFR profiles on the realigned data (2026-12-18)
+
+2.5 Mb (22:21.0-23.5 Mb), `p2/x25/b1/`, `e2/tools/prof.py`. Per-cell `hc` (`--call-mmq 60`): assembly 46% (PTA C1),
+41% (MDA C1), 38% (bulk); locus iteration/pileups 10-15%; "callRegion: other" 11-15%; annotations 6-7%;
+activity 4-5%; read realignment 2-4%; **PairHMM 1.6-2.4%** (native NEON). Max heap after GC 125-179 MB.
+
+`combine`, 21 cells, defaults, `--low-mmq 1`: assembly 18.2%; **activity: split pileup by sample 14.0%**; read
+input 9.4%; read realignment to best haplotype 9.2%; locus iteration 5.6%; **PairHMM 4.7%**; other (combine's
+own stages, GenotypeGVCFs, not classified by prof.py) 26.2%. Max heap after GC 2.4 GB.
+
+So a GPU PairHMM would save at most ~2% per cell and ~5% in combine: no case for GPU work now. In combine, the
+indel stage runs HaplotypeCaller's activity detection over all cells' pileups to build assembly regions
+(per-locus work linear in cells), although the indel intervals are already known: a candidate to remove.
