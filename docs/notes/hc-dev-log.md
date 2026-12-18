@@ -1039,12 +1039,14 @@ identical to the earlier run). Germline = the bulk GVCF calls a non-ref genotype
 AD/DP>=0.2: 2,264 SNVs and 516 indels in 22:21.0-23.5 Mb. A region is germline-indel if it overlaps a germline
 indel, germline-SNV if it overlaps only germline SNVs (`g1/an.py`). Share of all combine stage time:
 
-| cells | germline-indel reassembly | germline-SNV reassembly | germline rescoring (indel+SNV) | non-germline reassembly | non-germline rescoring | cells assembled per region: germline / not |
+| cells | germline-indel reassembly | germline-SNV reassembly | germline rescoring (indel+SNV) | non-germline reassembly | non-germline rescoring | cells with reads per region (all are genotyped): germline / not |
 |---|---|---|---|---|---|---|
 | 5 | 17.3% | 3.2% | 5.2% | 23.1% | 8.6% | 4.9 / 1.9 |
 | 11 | 15.0% | 4.8% | 5.6% | 28.2% | 7.7% | 10.7 / 5.8 |
 | 21 | 10.9% | 4.8% | 6.6% | 30.1% | 8.7% | 20.1 / 13.6 |
 
 Germline sites are ~22-26% of combine and their share falls with more cells. The growing part is
-non-germline reassembly: 2,250 regions at 21 cells, each assembling 13.6 of 21 cells, so the indel-window
-screen lets most cells through and its cost grows ~n per region.
+non-germline reassembly: regions grow slowly (1,962 / 2,092 / 2,250) but time per region grows faster than
+n (17 / 66 / 211 ms at 5 / 11 / 21 cells): every cell with reads is genotyped in each region (PairHMM against
+the haplotypes, whose number also grows with cells), while the screen limits only who assembles (9.75 of 21
+cells kept per interval at 21).
