@@ -990,3 +990,39 @@ In `p2/` (scratchpad), frozen build b6b71be (`p2/scantk`), all at `nice 10` besi
 - exact joint baseline, bulk + 10 PTA, 22:30,000,001-30,250,000, MAPQ 1 + 60 in one pass: 623 s CPU,
   0.80 GB; 640 records at MAPQ 1, 625 at MAPQ 60.
 All 22 jobs exited 0. The 10 Mb exact set (~6 h) waits for Joe's OK.
+
+## 2.5 Mb check on the realigned BAMs (2026-12-18)
+
+Exact vs `combine` (single run, `--low-mmq 1`) at 5/11/21 cells on 22:21,000,001-23,500,000 (the overnight
+region's first five chunks), realigned Gonzalez-Pena data (`p2/x25/`, build b6b71be), compared with the old
+data's outputs cut to the same region (`p2/x25/an.sh`). cs = the defaults (cap 32 + skip); maxc =
+`--gatk-accuracy max` + cap 32 + skip. Machine shared with the Umbreit download (load up to ~30), so CPU is
+indicative. Conclusion: realigned data behaves like the old data on cost and accuracy; no 10 Mb rerun.
+
+CPU (user+sys, s, summed over 5 chunks) and peak RSS:
+```
+n   run    new_cpu  new_rss_GB  old_cpu  note
+5   exact  1101     1.09        1123     both: MAPQ 1+60 one pass
+5   cs     307      2.07        -        old: single run
+5   maxc   358      2.06        758      old: separate MAPQ 60 + 1 runs
+11  exact  3889     1.03        4068     both: MAPQ 1+60 one pass
+11  cs     518      2.25        -        old: single run
+11  maxc   703      2.48        1713     old: separate MAPQ 60 + 1 runs
+21  exact  13717    0.93        13906    both: MAPQ 1+60 one pass
+21  cs     1233     3.46        1229     old: single run
+21  maxc   1984     3.07        1773     old: single run
+```
+
+Genotype changes vs exact (MAPQ 60 calls):
+```
+new n5 cs         snv   n=3970   GT 2.31%  lost 67; gained 28    indel n=1184   GT 0.34%  lost 17; gained 7   
+new n5 maxc       snv   n=3970   GT 0.19%  lost 45; gained 13    indel n=1184   GT 0.31%  lost 15; gained 6   
+old n5 maxc       snv   n=4011   GT 0.20%  lost 34; gained 12    indel n=1169   GT 0.28%  lost 23; gained 8   
+new n11 cs        snv   n=4631   GT 2.38%  lost 147; gained 117  indel n=1600   GT 0.50%  lost 50; gained 28  
+new n11 maxc      snv   n=4631   GT 0.31%  lost 94; gained 53    indel n=1600   GT 0.46%  lost 43; gained 15  
+old n11 maxc      snv   n=4611   GT 0.30%  lost 84; gained 23    indel n=1570   GT 0.52%  lost 39; gained 12  
+new n21 cs        snv   n=5616   GT 2.11%  lost 333; gained 214  indel n=2061   GT 0.65%  lost 59; gained 38  
+new n21 maxc      snv   n=5616   GT 0.31%  lost 197; gained 76   indel n=2061   GT 0.55%  lost 49; gained 25  
+old n21 cs        snv   n=5504   GT 2.48%  lost 300; gained 167  indel n=2020   GT 0.56%  lost 65; gained 38  
+old n21 maxc      snv   n=5504   GT 0.30%  lost 173; gained 60   indel n=2020   GT 0.50%  lost 45; gained 22  
+```
