@@ -1,0 +1,836 @@
+package io.github.jluquette.scantk.hc;
+
+import htsjdk.samtools.CigarElement;
+import htsjdk.samtools.SAMFileHeader;
+import htsjdk.samtools.SAMSequenceDictionary;
+import htsjdk.variant.variantcontext.Allele;
+import htsjdk.variant.variantcontext.VariantContext;
+import htsjdk.variant.variantcontext.VariantContextBuilder;
+import htsjdk.variant.variantcontext.writer.VariantContextWriter;
+import htsjdk.variant.vcf.VCFFileReader;
+import htsjdk.variant.vcf.VCFHeader;
+import htsjdk.variant.vcf.VCFHeaderLine;
+import java.io.File;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collection;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Iterator;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.TreeMap;
+import java.util.TreeSet;
+import java.util.stream.Collectors;
+import org.broadinstitute.barclay.argparser.Argument;
+import org.broadinstitute.barclay.argparser.ArgumentCollection;
+import org.broadinstitute.barclay.argparser.CommandLineArgumentParser;
+import org.broadinstitute.barclay.argparser.CommandLinePluginDescriptor;
+import org.broadinstitute.barclay.argparser.CommandLineProgramProperties;
+import org.broadinstitute.hellbender.cmdline.GATKPlugin.GATKAnnotationPluginDescriptor;
+import org.broadinstitute.hellbender.cmdline.GATKPlugin.GATKReadFilterPluginDescriptor;
+import org.broadinstitute.hellbender.cmdline.StandardArgumentDefinitions;
+import org.broadinstitute.hellbender.cmdline.argumentcollections.DbsnpArgumentCollection;
+import org.broadinstitute.hellbender.cmdline.programgroups.ShortVariantDiscoveryProgramGroup;
+import org.broadinstitute.hellbender.engine.AssemblyRegion;
+import org.broadinstitute.hellbender.engine.AssemblyRegionIterator;
+import org.broadinstitute.hellbender.engine.FeatureContext;
+import org.broadinstitute.hellbender.engine.FeatureInput;
+import org.broadinstitute.hellbender.engine.GATKPath;
+import org.broadinstitute.hellbender.engine.GATKTool;
+import org.broadinstitute.hellbender.engine.MultiIntervalLocalReadShard;
+import org.broadinstitute.hellbender.engine.ReadsPathDataSource;
+import org.broadinstitute.hellbender.engine.ReferenceContext;
+import org.broadinstitute.hellbender.engine.ReferenceDataSource;
+import org.broadinstitute.hellbender.engine.ScantkEngineAccess;
+import org.broadinstitute.hellbender.engine.filters.MappingQualityReadFilter;
+import org.broadinstitute.hellbender.engine.filters.ReadFilter;
+import org.broadinstitute.hellbender.engine.spark.AssemblyRegionArgumentCollection;
+import org.broadinstitute.hellbender.exceptions.UserException;
+import org.broadinstitute.hellbender.tools.walkers.GenotypeGVCFsAnnotationArgumentCollection;
+import org.broadinstitute.hellbender.tools.walkers.GenotypeGVCFsEngine;
+import org.broadinstitute.hellbender.tools.walkers.ReferenceConfidenceVariantContextMerger;
+import org.broadinstitute.hellbender.tools.walkers.annotator.Annotation;
+import org.broadinstitute.hellbender.tools.walkers.annotator.StandardAnnotation;
+import org.broadinstitute.hellbender.tools.walkers.annotator.StrandBiasBySample;
+import org.broadinstitute.hellbender.tools.walkers.annotator.VariantAnnotatorEngine;
+import org.broadinstitute.hellbender.tools.walkers.genotyper.GenotypeCalculationArgumentCollection;
+import org.broadinstitute.hellbender.tools.walkers.haplotypecaller.HaplotypeCallerArgumentCollection;
+import org.broadinstitute.hellbender.tools.walkers.haplotypecaller.HaplotypeCallerEngine;
+import org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ReferenceConfidenceMode;
+import org.broadinstitute.hellbender.tools.walkers.haplotypecaller.readthreading.ScantkAssemblyScreen;
+import org.broadinstitute.hellbender.utils.SimpleInterval;
+import org.broadinstitute.hellbender.utils.downsampling.PositionalDownsampler;
+import org.broadinstitute.hellbender.utils.downsampling.ReadsDownsamplingIterator;
+import org.broadinstitute.hellbender.utils.fasta.CachingIndexedFastaSequenceFile;
+import org.broadinstitute.hellbender.utils.iterators.ReadFilteringIterator;
+import org.broadinstitute.hellbender.utils.iterators.ReadTransformingIterator;
+import org.broadinstitute.hellbender.utils.read.GATKRead;
+import org.broadinstitute.hellbender.utils.read.ReadUtils;
+import org.broadinstitute.hellbender.utils.variant.GATKVariantContextUtils;
+
+/**
+ * scantk joint: the joint phase of two-phase calling (lean, single process; one MAPQ per run).
+ *
+ * Inputs per cell: its GVCF (BP_RESOLUTION, from scantk hc on the cell's BAM), its W CREV,
+ * and its indel events (the evidence-window member). Stages, for each interval:
+ *  1. candidates: every alt allele in any cell's GVCF, normalized to the longest REF there;
+ *  2. one pileup pass over all cells' W reads counting, per cell, reads showing each candidate;
+ *  3. filter: keep an allele if its finding cells' PL[0] sum reaches --min-finder-pl, or reads in
+ *     another cell show it; a cell "lacks" a position when reads in it show a kept allele its
+ *     GVCF does not hold;
+ *  4. rescoring: each cell's lacking positions re-genotyped from its own W reads with HaplotypeCaller's
+ *     engine (forced union alleles, no pruning, GVCF records), replacing its GVCF records there;
+ *  5. indel intervals (union indels, padded): one multi-sample HaplotypeCaller pass, assembly only from
+ *     cells whose indel windows overlap (every cell genotyped); its calls replace the merge inside;
+ *  6. everywhere else, GATK's GenotypeGVCFs engine on the (patched) cell records, in process.
+ * Without --cell-reads only stage 6 runs (CombineGVCFs + GenotypeGVCFs of the GVCFs).
+ */
+@CommandLineProgramProperties(
+        summary = "Joint phase of scantk's two-phase calling: genotype per-cell GVCFs together in one process, "
+                + "rescoring from W CREVs and reassembling at indels",
+        oneLineSummary = "Joint genotyping from per-cell GVCFs and W CREVs (scantk two-phase calling)",
+        programGroup = ShortVariantDiscoveryProgramGroup.class)
+public final class ScantkJoint extends GATKTool {
+
+    @Argument(fullName = "gvcf", doc = "A cell's GVCF (BP_RESOLUTION, indexed); one per cell")
+    public List<String> gvcfs = new ArrayList<>();
+
+    @Argument(fullName = "cell-reads", doc = "A cell's reads (W CREV: crev:PATH!/reads.cram), in --gvcf order",
+              optional = true)
+    public List<String> cellReads = new ArrayList<>();
+
+    @Argument(fullName = "indel-events", doc = "A cell's indel events (TSV), in --gvcf order", optional = true)
+    public List<String> indelEvents = new ArrayList<>();
+
+    @Argument(fullName = "mmq", doc = "Minimum mapping quality of the reads (as for the GVCFs)", optional = true)
+    public int mmq = 20;
+
+    @Argument(fullName = "hc-args", doc = "HaplotypeCaller arguments for rescoring and indel calling", optional = true)
+    public String hcArgString = "--dont-use-soft-clipped-bases --min-base-quality-score 10";
+
+    @Argument(fullName = "min-finder-pl", doc = "Keep an allele if its finding cells' PL[0] sum reaches this", optional = true)
+    public double minFinderPl = 20;
+
+    @Argument(fullName = "indel-padding", doc = "Padding of union indels into indel intervals", optional = true)
+    public int indelPadding = 50;
+
+    @Argument(fullName = "window-padding", doc = "Padding of each cell's indel evidence windows", optional = true)
+    public int windowPadding = 25;
+
+    @Argument(fullName = "indel-min-qual", doc = "QUAL needed for indel-interval calls", optional = true)
+    public double indelMinQual = 30;
+
+    @Argument(fullName = "no-rescore", doc = "Skip rescoring", optional = true)
+    public boolean noRescore = false;
+
+    @Argument(fullName = "no-indel", doc = "Skip the indel intervals", optional = true)
+    public boolean noIndel = false;
+
+    @Argument(fullName = "no-screen", doc = "Assemble indel intervals from all cells", optional = true)
+    public boolean noScreen = false;
+
+    @Argument(fullName = StandardArgumentDefinitions.OUTPUT_LONG_NAME,
+              shortName = StandardArgumentDefinitions.OUTPUT_SHORT_NAME, doc = "Output VCF")
+    public GATKPath outputFile;
+
+    @Argument(fullName = "keep-combined-raw-annotations", shortName = "keep-combined",
+              doc = "If specified, keep the combined raw annotations (as GenotypeGVCFs)",
+              mutex = {GenotypeGVCFsAnnotationArgumentCollection.KEEP_SPECIFIED_RAW_COMBINED_ANNOTATION_LONG_NAME},
+              optional = true)
+    protected boolean keepCombined = false;
+
+    @ArgumentCollection
+    private GenotypeCalculationArgumentCollection genotypeArgs = new GenotypeCalculationArgumentCollection();
+
+    @ArgumentCollection
+    private final DbsnpArgumentCollection dbsnp = new DbsnpArgumentCollection();
+
+    final GenotypeGVCFsAnnotationArgumentCollection genotypeGVCFsAnnotationArgs = new GenotypeGVCFsAnnotationArgumentCollection();
+
+    private static final int INDEL_SUPPORT_WINDOW = 10, MIN_PILEUP_BQ = 10, RESCORE_PADDING = 100;
+
+    @Override
+    public boolean requiresReference() {
+        return true;
+    }
+
+    @Override
+    public boolean useVariantAnnotations() {
+        return true;
+    }
+
+    @Override
+    public List<? extends CommandLinePluginDescriptor<?>> getPluginDescriptors() {
+        return Arrays.asList(new GATKReadFilterPluginDescriptor(getDefaultReadFilters()),
+                new GATKAnnotationPluginDescriptor(genotypeGVCFsAnnotationArgs,
+                        getDefaultVariantAnnotations(), getDefaultVariantAnnotationGroups()));
+    }
+
+    @Override
+    public List<Class<? extends Annotation>> getDefaultVariantAnnotationGroups() {
+        return Collections.singletonList(StandardAnnotation.class);
+    }
+
+    /** A candidate in one cell's GVCF: its REF, real alts and PL[0]. */
+    private static final class Cand {
+        final String ref;
+        final List<String> alts;
+        final int pl0;
+
+        Cand(final String ref, final List<String> alts, final int pl0) {
+            this.ref = ref;
+            this.alts = alts;
+            this.pl0 = pl0;
+        }
+    }
+
+    /** One cell: its GVCF, read forward, and what the joint step learns about it. */
+    private static final class Cell {
+        final VCFFileReader reader;
+        final String sample;
+        final String reads;
+        final String events;
+        Iterator<VariantContext> it;
+        VariantContext next;
+        final List<VariantContext> active = new ArrayList<>();
+        final TreeMap<Integer, Cand> cands = new TreeMap<>();
+        /** pileup: position -> allele key (base, +L, -L) -> reads */
+        final Map<Integer, Map<String, Integer>> pile = new HashMap<>();
+        final TreeSet<Integer> lack = new TreeSet<>();
+        final Map<Integer, VariantContext> override = new HashMap<>();
+        final List<int[]> windows = new ArrayList<>();
+
+        Cell(final String path, final String reads, final String events) {
+            reader = new VCFFileReader(new File(path), true);
+            final List<String> s = reader.getFileHeader().getGenotypeSamples();
+            if (s.size() != 1) {
+                throw new UserException.BadInput(path + ": expected one sample, found " + s.size());
+            }
+            sample = s.get(0);
+            this.reads = reads;
+            this.events = events;
+        }
+
+        void query(final SimpleInterval iv) {
+            it = reader.query(iv.getContig(), iv.getStart(), iv.getEnd());
+            next = it.hasNext() ? it.next() : null;
+            active.clear();
+        }
+
+        /** Reads in this cell showing ref>alt at p (indels: same type and length within 10 bp). */
+        int support(final int p, String ref, String alt) {
+            while (ref.length() > 1 && alt.length() > 1 && ref.charAt(ref.length() - 1) == alt.charAt(alt.length() - 1)) {
+                ref = ref.substring(0, ref.length() - 1);
+                alt = alt.substring(0, alt.length() - 1);
+            }
+            if (ref.length() == alt.length()) {
+                if (ref.length() == 1) {
+                    return pile.getOrDefault(p, Collections.emptyMap()).getOrDefault(alt.toUpperCase(), 0);
+                }
+                return indelReads(p, null);
+            }
+            final String want = ref.length() == 1 ? "+" + (alt.length() - 1)
+                    : alt.length() == 1 ? "-" + (ref.length() - 1) : null;
+            return indelReads(p, want);
+        }
+
+        private int indelReads(final int p, final String key) {
+            int n = 0;
+            for (int q = p - INDEL_SUPPORT_WINDOW; q <= p + INDEL_SUPPORT_WINDOW; q++) {
+                final Map<String, Integer> m = pile.get(q);
+                if (m == null) {
+                    continue;
+                }
+                for (final Map.Entry<String, Integer> e : m.entrySet()) {
+                    final char c = e.getKey().charAt(0);
+                    if ((c == '+' || c == '-') && (key == null || key.equals(e.getKey()))) {
+                        n += e.getValue();
+                    }
+                }
+            }
+            return n;
+        }
+    }
+
+    /** What stages 1-3 found in one interval. */
+    private static final class Work {
+        final SimpleInterval iv;
+        final TreeMap<Integer, String> refs = new TreeMap<>();
+        final TreeMap<Integer, TreeSet<String>> union = new TreeMap<>();
+        final List<SimpleInterval> indelIntervals = new ArrayList<>();
+        final List<Set<String>> screen = new ArrayList<>();
+        final List<VariantContext> indelCalls = new ArrayList<>();
+
+        Work(final SimpleInterval iv) {
+            this.iv = iv;
+        }
+
+        boolean insideIndel(final int p) {
+            int lo = 0, hi = indelIntervals.size() - 1;
+            while (lo <= hi) {
+                final int mid = (lo + hi) >>> 1;
+                final SimpleInterval x = indelIntervals.get(mid);
+                if (p < x.getStart()) {
+                    hi = mid - 1;
+                } else if (p > x.getEnd()) {
+                    lo = mid + 1;
+                } else {
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
+
+    /** HaplotypeCaller's argument collections, filled from an argument string. */
+    public static final class HcArgs {
+        @ArgumentCollection
+        public HaplotypeCallerArgumentCollection hc = new HaplotypeCallerArgumentCollection();
+        @ArgumentCollection
+        public AssemblyRegionArgumentCollection region = new AssemblyRegionArgumentCollection();
+        List<Annotation> annotations;
+    }
+
+    private HcArgs parseHcArgs(final String extra) {
+        final HcArgs a = new HcArgs();
+        final GATKAnnotationPluginDescriptor ad = new GATKAnnotationPluginDescriptor(
+                Collections.emptyList(), HaplotypeCallerEngine.getStandardHaplotypeCallerAnnotationGroups());
+        final CommandLineArgumentParser p = new CommandLineArgumentParser(a, Collections.singletonList(ad),
+                Collections.emptySet());
+        final String all = (hcArgString + " " + extra).trim();
+        if (!p.parseArguments(System.err, all.isEmpty() ? new String[0] : all.split("\\s+"))) {
+            throw new UserException.BadInput("--hc-args: could not parse '" + all + "'");
+        }
+        a.hc.dbsnp.dbsnp = dbsnp.dbsnp;
+        final Collection<Annotation> anns = new ArrayList<>(ad.getResolvedInstances());
+        a.annotations = new ArrayList<>(a.hc.emitReferenceConfidence != ReferenceConfidenceMode.NONE
+                ? HaplotypeCallerEngine.filterReferenceConfidenceAnnotations(anns) : anns);
+        return a;
+    }
+
+    private ReadFilter hcReadFilter(final SAMFileHeader header) {
+        final List<ReadFilter> filters = HaplotypeCallerEngine.makeStandardHCReadFilters();
+        for (final ReadFilter f : filters) {
+            if (f instanceof MappingQualityReadFilter) {
+                ((MappingQualityReadFilter) f).minMappingQualityScore = mmq;
+            }
+        }
+        return ReadFilter.fromList(filters, header);
+    }
+
+    private HaplotypeCallerEngine engine(final HcArgs a, final SAMFileHeader header) {
+        final VariantAnnotatorEngine ae = new VariantAnnotatorEngine(a.annotations, a.hc.dbsnp.dbsnp, a.hc.comps,
+                a.hc.emitReferenceConfidence != ReferenceConfidenceMode.NONE, false);
+        final HaplotypeCallerEngine e = new HaplotypeCallerEngine(a.hc, a.region, false, false, header,
+                new CachingIndexedFastaSequenceFile(referenceArguments.getReferenceSpecifier()), ae);
+        NativePairHMM.install(e);
+        return e;
+    }
+
+    /** HaplotypeCaller's read stream over intervals, as a stock run with -L intervals would see it. */
+    private AssemblyRegionIterator regions(final HcArgs a, final HaplotypeCallerEngine e, final ReadsPathDataSource ds,
+                                           final List<SimpleInterval> intervals) {
+        final SAMFileHeader h = ds.getHeader();
+        final MultiIntervalLocalReadShard shard = new MultiIntervalLocalReadShard(intervals, a.region.assemblyRegionPadding, ds);
+        Iterator<GATKRead> reads = shard.iterator();
+        reads = new ReadTransformingIterator(reads, HaplotypeCallerEngine.makeStandardHCReadTransformer());
+        reads = new ReadFilteringIterator(reads, hcReadFilter(h));
+        if (a.region.maxReadsPerAlignmentStart > 0) {
+            reads = new ReadsDownsamplingIterator(reads, new PositionalDownsampler(a.region.maxReadsPerAlignmentStart, h));
+        }
+        return new AssemblyRegionIterator(new BranchShard(shard.getIntervals(), shard.getPaddedIntervals(), reads),
+                h, ScantkEngineAccess.reference(this), features, e, a.region, false);
+    }
+
+    private static boolean realAlt(final Allele a) {
+        return !a.isSymbolic() && !a.equals(Allele.SPAN_DEL);
+    }
+
+    private static boolean hasRealAlt(final VariantContext vc) {
+        return vc.getAlternateAlleles().stream().anyMatch(ScantkJoint::realAlt);
+    }
+
+    private static List<SimpleInterval> mergeSpans(final String contig, final List<int[]> spans) {
+        spans.sort(Comparator.comparingInt(x -> x[0]));
+        final List<SimpleInterval> out = new ArrayList<>();
+        int a = -1, b = -1;
+        for (final int[] s : spans) {
+            if (a >= 0 && s[0] <= b) {
+                b = Math.max(b, s[1]);
+            } else {
+                if (a >= 0) {
+                    out.add(new SimpleInterval(contig, a, b));
+                }
+                a = Math.max(1, s[0]);
+                b = s[1];
+            }
+        }
+        if (a >= 0) {
+            out.add(new SimpleInterval(contig, a, b));
+        }
+        return out;
+    }
+
+    // ---- stage 1: candidates
+    private void candidates(final Work w, final List<Cell> cells) {
+        for (final Cell c : cells) {
+            c.query(w.iv);
+            while (c.next != null) {
+                final VariantContext vc = c.next;
+                c.next = c.it.hasNext() ? c.it.next() : null;
+                if (!hasRealAlt(vc) || vc.getStart() < w.iv.getStart()) {
+                    continue;
+                }
+                final List<String> alts = vc.getAlternateAlleles().stream().filter(ScantkJoint::realAlt)
+                        .map(Allele::getBaseString).collect(Collectors.toList());
+                final int[] pl = vc.getGenotype(0).getPL();
+                c.cands.put(vc.getStart(), new Cand(vc.getReference().getBaseString(), alts, pl == null ? 0 : pl[0]));
+                final String longest = w.refs.get(vc.getStart());
+                if (longest == null || vc.getReference().length() > longest.length()) {
+                    w.refs.put(vc.getStart(), vc.getReference().getBaseString());
+                }
+            }
+        }
+        for (final Cell c : cells) {
+            for (final Map.Entry<Integer, Cand> e : c.cands.subMap(w.iv.getStart(), true, w.iv.getEnd(), true).entrySet()) {
+                final String lr = w.refs.get(e.getKey());
+                final TreeSet<String> u = w.union.computeIfAbsent(e.getKey(), k -> new TreeSet<>());
+                for (final String a : e.getValue().alts) {
+                    u.add(a + lr.substring(e.getValue().ref.length()));
+                }
+            }
+        }
+    }
+
+    // ---- stage 2: pileup of all cells' W reads at the candidates
+    private void pileup(final Work w, final List<Cell> cells, final ReadsPathDataSource all) {
+        final Set<Integer> snvAt = new HashSet<>(), indelAt = new HashSet<>();
+        for (final Map.Entry<Integer, TreeSet<String>> e : w.union.entrySet()) {
+            final int p = e.getKey();
+            snvAt.add(p);
+            if (w.refs.get(p).length() > 1 || e.getValue().stream().anyMatch(a -> a.length() != 1)) {
+                for (int q = p - INDEL_SUPPORT_WINDOW; q <= p + INDEL_SUPPORT_WINDOW; q++) {
+                    indelAt.add(q);
+                }
+            }
+        }
+        final SAMFileHeader h = all.getHeader();
+        final Map<String, Cell> bySample = new HashMap<>();
+        cells.forEach(c -> bySample.put(c.sample, c));
+        final ReadFilter filter = hcReadFilter(h);
+        final Iterator<GATKRead> it = all.query(w.iv);
+        while (it.hasNext()) {
+            final GATKRead r = it.next();
+            if (!filter.test(r)) {
+                continue;
+            }
+            final Cell c = bySample.get(ReadUtils.getSampleName(r, h));
+            if (c == null) {
+                continue;
+            }
+            final byte[] bases = r.getBasesNoCopy(), quals = r.getBaseQualitiesNoCopy();
+            int ref = r.getStart(), rd = 0;
+            for (final CigarElement ce : r.getCigarElements()) {
+                final int n = ce.getLength();
+                switch (ce.getOperator()) {
+                    case M: case EQ: case X:
+                        for (int i = 0; i < n; i++) {
+                            if (snvAt.contains(ref + i) && quals[rd + i] >= MIN_PILEUP_BQ) {
+                                c.pile.computeIfAbsent(ref + i, k -> new HashMap<>())
+                                        .merge(String.valueOf((char) Character.toUpperCase(bases[rd + i])), 1, Integer::sum);
+                            }
+                        }
+                        ref += n;
+                        rd += n;
+                        break;
+                    case I:
+                        if (rd > 0 && indelAt.contains(ref - 1) && quals[rd - 1] >= MIN_PILEUP_BQ) {
+                            c.pile.computeIfAbsent(ref - 1, k -> new HashMap<>()).merge("+" + n, 1, Integer::sum);
+                        }
+                        rd += n;
+                        break;
+                    case D:
+                        if (rd > 0 && indelAt.contains(ref - 1) && quals[rd - 1] >= MIN_PILEUP_BQ) {
+                            c.pile.computeIfAbsent(ref - 1, k -> new HashMap<>()).merge("-" + n, 1, Integer::sum);
+                        }
+                        ref += n;
+                        break;
+                    case N:
+                        ref += n;
+                        break;
+                    case S:
+                        rd += n;
+                        break;
+                    default:
+                        break;
+                }
+            }
+        }
+    }
+
+    // ---- stage 3: allele filter, lacking positions, indel intervals and their screens
+    private int[] filter(final Work w, final List<Cell> cells) {
+        int before = 0, after = 0;
+        for (final Iterator<Map.Entry<Integer, TreeSet<String>>> ei = w.union.entrySet().iterator(); ei.hasNext(); ) {
+            final Map.Entry<Integer, TreeSet<String>> e = ei.next();
+            final int p = e.getKey();
+            final String lr = w.refs.get(p);
+            before += e.getValue().size();
+            e.getValue().removeIf(a -> {
+                int pl0 = 0;
+                final List<Cell> others = new ArrayList<>();
+                for (final Cell c : cells) {
+                    if (holds(c, p, lr, a)) {
+                        pl0 += c.cands.get(p).pl0;
+                    } else {
+                        others.add(c);
+                    }
+                }
+                return pl0 < minFinderPl && others.stream().noneMatch(c -> c.support(p, lr, a) > 0);
+            });
+            after += e.getValue().size();
+            if (e.getValue().isEmpty()) {
+                ei.remove();
+            }
+        }
+        for (final Cell c : cells) {
+            for (final Map.Entry<Integer, TreeSet<String>> e : w.union.entrySet()) {
+                final int p = e.getKey();
+                final String lr = w.refs.get(p);
+                if (e.getValue().stream().anyMatch(a -> !holds(c, p, lr, a) && c.support(p, lr, a) > 0)) {
+                    c.lack.add(p);
+                }
+            }
+        }
+        final List<int[]> spans = new ArrayList<>();
+        for (final Map.Entry<Integer, TreeSet<String>> e : w.union.entrySet()) {
+            final String lr = w.refs.get(e.getKey());
+            if (e.getValue().stream().anyMatch(a -> a.length() != lr.length())) {
+                spans.add(new int[] {e.getKey() - indelPadding, e.getKey() + lr.length() + indelPadding});
+            }
+        }
+        w.indelIntervals.addAll(mergeSpans(w.iv.getContig(), spans));
+        for (final SimpleInterval x : w.indelIntervals) {
+            final Set<String> keep = new HashSet<>();
+            for (final Cell c : cells) {
+                if (c.windows.stream().anyMatch(y -> y[0] <= x.getEnd() && y[1] >= x.getStart())) {
+                    keep.add(c.sample);
+                }
+            }
+            w.screen.add(keep);
+        }
+        return new int[] {before, after};
+    }
+
+    private static boolean holds(final Cell c, final int p, final String lr, final String a) {
+        final Cand k = c.cands.get(p);
+        if (k == null) {
+            return false;
+        }
+        for (final String x : k.alts) {
+            if ((x + lr.substring(k.ref.length())).equals(a)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void loadWindows(final Cell c, final String contig) {
+        c.windows.clear();
+        if (c.events != null) {
+            final int col = mmq >= 60 ? 6 : 5;
+            try {
+                for (final String line : Files.readAllLines(Paths.get(c.events))) {
+                    final String[] t = line.split("\t");
+                    if (t.length > col && t[0].equals(contig) && Integer.parseInt(t[col].trim()) > 0) {
+                        c.windows.add(new int[] {Integer.parseInt(t[1]) + 1 - windowPadding,
+                                Integer.parseInt(t[2]) + windowPadding});
+                    }
+                }
+            } catch (final IOException ex) {
+                throw new UserException.CouldNotReadInputFile(c.events, ex);
+            }
+        }
+        for (final Map.Entry<Integer, Cand> e : c.cands.entrySet()) {
+            final Cand k = e.getValue();
+            if (k.alts.stream().anyMatch(a -> a.length() != k.ref.length())) {
+                c.windows.add(new int[] {e.getKey() - windowPadding, e.getKey() + k.ref.length() + windowPadding});
+            }
+        }
+    }
+
+    // ---- stage 4: rescoring each cell at its lacking positions
+    private void rescore(final List<Work> works, final Cell c, final HcArgs a) {
+        final Map<String, List<int[]>> spans = new TreeMap<>();
+        for (final Work w : works) {
+            for (final int p : c.lack.subSet(w.iv.getStart(), true, w.iv.getEnd(), true)) {
+                spans.computeIfAbsent(w.iv.getContig(), k -> new ArrayList<>()).add(
+                        new int[] {p - RESCORE_PADDING, p + w.refs.get(p).length() - 1 + RESCORE_PADDING});
+            }
+        }
+        if (spans.isEmpty()) {
+            return;
+        }
+        try (ReadsPathDataSource ds = new ReadsPathDataSource(new GATKPath(c.reads).toPath(), makeSamReaderFactory())) {
+            final HaplotypeCallerEngine e = engine(a, ds.getHeader());
+            final ReferenceDataSource reference = ScantkEngineAccess.reference(this);
+            for (final Map.Entry<String, List<int[]>> s : spans.entrySet()) {
+                final AssemblyRegionIterator it = regions(a, e, ds, mergeSpans(s.getKey(), s.getValue()));
+                while (it.hasNext()) {
+                    final AssemblyRegion region = it.next();
+                    for (final VariantContext vc : e.callRegion(region, new FeatureContext(features, region.getPaddedSpan()),
+                            new ReferenceContext(reference, region.getPaddedSpan()))) {
+                        if (c.lack.contains(vc.getStart()) && !c.override.containsKey(vc.getStart())) {
+                            c.override.put(vc.getStart(), vc);
+                        }
+                    }
+                }
+            }
+            e.shutdown();
+        }
+    }
+
+    // ---- stage 5: indel intervals, one multi-sample pass with screened assembly
+    private void indels(final Work w, final HaplotypeCallerEngine e, final HcArgs a, final ReadsPathDataSource all) {
+        if (w.indelIntervals.isEmpty()) {
+            return;
+        }
+        final SAMFileHeader h = all.getHeader();
+        final AssemblyRegionIterator it = regions(a, e, all, w.indelIntervals);
+        final ReferenceDataSource reference = ScantkEngineAccess.reference(this);
+        while (it.hasNext()) {
+            final AssemblyRegion region = it.next();
+            if (!noScreen) {
+                final Set<String> keep = new HashSet<>();
+                for (int i = 0; i < w.indelIntervals.size(); i++) {
+                    if (w.indelIntervals.get(i).overlaps(region.getPaddedSpan())) {
+                        keep.addAll(w.screen.get(i));
+                    }
+                }
+                ScantkAssemblyScreen.set(r -> keep.contains(ReadUtils.getSampleName(r, h)));
+            }
+            try {
+                for (final VariantContext vc : e.callRegion(region, new FeatureContext(features, region.getPaddedSpan()),
+                        new ReferenceContext(reference, region.getPaddedSpan()))) {
+                    if (vc.getPhredScaledQual() >= indelMinQual && w.insideIndel(vc.getStart())) {
+                        w.indelCalls.add(vc);
+                    }
+                }
+            } finally {
+                ScantkAssemblyScreen.clear();
+            }
+        }
+    }
+
+    // ---- stage 6: in-process CombineGVCFs + GenotypeGVCFs
+    private void genotype(final Work w, final List<Cell> cells, final GenotypeGVCFsEngine engine,
+                          final ReferenceConfidenceVariantContextMerger merger, final List<VariantContext> out,
+                          final long[] counts) {
+        final SimpleInterval iv = w.iv;
+        cells.forEach(c -> c.query(iv));
+        while (true) {
+            int p = Integer.MAX_VALUE;
+            for (final Cell c : cells) {
+                if (c.next != null) {
+                    p = Math.min(p, c.next.getStart());
+                }
+            }
+            if (p == Integer.MAX_VALUE) {
+                break;
+            }
+            boolean variant = false;
+            final List<VariantContext> here = new ArrayList<>();
+            for (final Cell c : cells) {
+                final int pos = p;
+                c.active.removeIf(vc -> vc.getEnd() < pos);
+                // as CombineGVCFs: a cell's new record replaces its earlier overlapping ones
+                if (c.next != null && c.next.getStart() == p) {
+                    c.active.clear();
+                }
+                final VariantContext patch = c.override.get(p);
+                while (c.next != null && c.next.getStart() == p) {
+                    if (patch == null) {
+                        variant |= hasRealAlt(c.next);
+                        c.active.add(c.next);
+                    }
+                    c.next = c.it.hasNext() ? c.it.next() : null;
+                }
+                if (patch != null) {
+                    variant |= hasRealAlt(patch);
+                    c.active.add(patch);
+                }
+                here.addAll(c.active);
+            }
+            if (!variant || p < iv.getStart() || w.insideIndel(p)) {
+                continue;
+            }
+            counts[0]++;
+            final SimpleInterval loc = new SimpleInterval(iv.getContig(), p, p);
+            final VariantContext vc = engine.callRegion(loc, here,
+                    new ReferenceContext(ScantkEngineAccess.reference(this), loc),
+                    new FeatureContext(features, loc), merger, false, 3.5, 3.0, 1e-3, false);
+            if (vc != null && !GATKVariantContextUtils.isSpanningDeletionOnly(vc)) {
+                out.add(vc);
+            }
+        }
+    }
+
+    private static final class Clock {
+        final Map<String, Double> secs = new java.util.LinkedHashMap<>();
+        long t = System.nanoTime();
+
+        void lap(final String stage) {
+            final long now = System.nanoTime();
+            secs.merge(stage, (now - t) / 1e9, Double::sum);
+            t = now;
+        }
+    }
+
+    @Override
+    public void traverse() {
+        if (gvcfs.isEmpty()) {
+            throw new UserException.BadInput("give each cell's GVCF with --gvcf");
+        }
+        final boolean full = !cellReads.isEmpty();
+        if (full && cellReads.size() != gvcfs.size()) {
+            throw new UserException.BadInput("--cell-reads: give one per --gvcf, in the same order");
+        }
+        if (!indelEvents.isEmpty() && indelEvents.size() != gvcfs.size()) {
+            throw new UserException.BadInput("--indel-events: give one per --gvcf, in the same order");
+        }
+        if (full && features == null) {
+            throw new UserException.BadInput("rescoring needs --dbsnp");
+        }
+        final Clock clock = new Clock();
+        final List<Cell> cells = new ArrayList<>();
+        for (int i = 0; i < gvcfs.size(); i++) {
+            cells.add(new Cell(gvcfs.get(i), full ? cellReads.get(i) : null,
+                    indelEvents.isEmpty() ? null : indelEvents.get(i)));
+        }
+        // in sample-name order, as CombineGVCFs merges its inputs (alt allele order follows it)
+        cells.sort(Comparator.comparing(c -> c.sample));
+        final VCFHeader first = cells.get(0).reader.getFileHeader();
+        final VCFHeader combined = new VCFHeader(first.getMetaDataInInputOrder(),
+                cells.stream().map(c -> c.sample).collect(Collectors.toList()));
+        final SAMSequenceDictionary dict = getBestAvailableSequenceDictionary();
+        final List<SimpleInterval> intervals = hasUserSuppliedIntervals() ? getTraversalIntervals()
+                : dict.getSequences().stream()
+                        .map(s -> new SimpleInterval(s.getSequenceName(), 1, s.getSequenceLength()))
+                        .collect(Collectors.toList());
+        final List<Work> works = intervals.stream().map(Work::new).collect(Collectors.toList());
+
+        ReadsPathDataSource all = null;
+        HaplotypeCallerEngine indelEngine = null;
+        if (full) {
+            final List<Path> paths = cells.stream().map(c -> new GATKPath(c.reads).toPath()).collect(Collectors.toList());
+            all = new ReadsPathDataSource(paths, makeSamReaderFactory());
+            long lack = 0, kept = 0;
+            int before = 0, after = 0, nIndel = 0;
+            for (final Work w : works) {
+                candidates(w, cells);
+                clock.lap("candidates");
+                pileup(w, cells, all);
+                clock.lap("pileup");
+                for (final Cell c : cells) {
+                    loadWindows(c, w.iv.getContig());
+                }
+                final int[] ba = filter(w, cells);
+                before += ba[0];
+                after += ba[1];
+                nIndel += w.indelIntervals.size();
+                kept += w.screen.stream().mapToInt(Set::size).sum();
+                clock.lap("filter");
+            }
+            for (final Cell c : cells) {
+                lack += c.lack.size();
+            }
+            logger.info(String.format("scantk joint: union alleles %d -> %d after the read filter; lacking positions per cell %.1f; "
+                    + "%d indel intervals, cells kept per interval %.2f of %d", before, after, lack / (double) cells.size(),
+                    nIndel, kept / (double) Math.max(1, nIndel), cells.size()));
+
+            if (!noRescore && lack > 0) {
+                final File unionFile = new File(outputFile.toString() + ".union.vcf");
+                final VCFHeader uh = new VCFHeader();
+                uh.setSequenceDictionary(dict);
+                try (VariantContextWriter uw = createVCFWriter(new GATKPath(unionFile.getPath()))) {
+                    uw.writeHeader(uh);
+                    for (final Work w : works) {
+                        for (final Map.Entry<Integer, TreeSet<String>> e : w.union.entrySet()) {
+                            final List<Allele> al = new ArrayList<>();
+                            al.add(Allele.create(w.refs.get(e.getKey()), true));
+                            e.getValue().forEach(a -> al.add(Allele.create(a, false)));
+                            uw.add(new VariantContextBuilder("union", w.iv.getContig(), e.getKey(),
+                                    e.getKey() + w.refs.get(e.getKey()).length() - 1, al).make());
+                        }
+                    }
+                }
+                @SuppressWarnings("unchecked")
+                final FeatureInput<VariantContext> alleles = (FeatureInput<VariantContext>)
+                        addFeatureInputsAfterInitialization(unionFile.getPath(), "alleles", VariantContext.class, 0);
+                final HcArgs rescoreArgs = parseHcArgs("--min-pruning 1000000 --emit-ref-confidence BP_RESOLUTION");
+                rescoreArgs.hc.alleles = alleles;
+                for (final Cell c : cells) {
+                    rescore(works, c, rescoreArgs);
+                }
+                clock.lap("rescore");
+                logger.info("scantk joint: rescored records patched in: "
+                        + cells.stream().mapToInt(c -> c.override.size()).sum());
+            }
+            if (!noIndel) {
+                final HcArgs indelArgs = parseHcArgs("");
+                indelEngine = engine(indelArgs, all.getHeader());
+                for (final Work w : works) {
+                    indels(w, indelEngine, indelArgs, all);
+                }
+                clock.lap("indel");
+            } else {
+                works.forEach(w -> w.indelIntervals.clear());
+            }
+        }
+
+        final Collection<Annotation> annotations = makeVariantAnnotations();
+        final VariantAnnotatorEngine annotationEngine = new VariantAnnotatorEngine(annotations, dbsnp.dbsnp,
+                Collections.emptyList(), false, keepCombined, Collections.emptySet());
+        final ReferenceConfidenceVariantContextMerger merger =
+                new ReferenceConfidenceVariantContextMerger(annotationEngine, combined, false, false, true);
+        final boolean keepSB = annotations.stream().anyMatch(a -> a instanceof StrandBiasBySample);
+        final GenotypeGVCFsEngine engine = new GenotypeGVCFsEngine(annotationEngine, genotypeArgs, false, combined, keepSB);
+        final Set<VCFHeaderLine> lines = new LinkedHashSet<>(getDefaultToolVCFHeaderLines());
+        if (indelEngine != null) {
+            lines.addAll(indelEngine.makeVCFHeader(dict, Collections.emptySet()).getMetaDataInInputOrder());
+        }
+        VariantContextWriter writer = createVCFWriter(outputFile);
+        writer = engine.setupVCFWriter(lines, keepCombined, dbsnp, writer);
+        final long[] counts = new long[1];
+        long written = 0;
+        for (final Work w : works) {
+            final List<VariantContext> out = new ArrayList<>();
+            genotype(w, cells, engine, merger, out, counts);
+            out.addAll(w.indelCalls);
+            out.sort(Comparator.comparingInt(VariantContext::getStart));
+            out.forEach(writer::add);
+            written += out.size();
+        }
+        clock.lap("genotype");
+        writer.close();
+        if (indelEngine != null) {
+            indelEngine.shutdown();
+        }
+        if (all != null) {
+            all.close();
+        }
+        cells.forEach(c -> c.reader.close());
+        logger.info("scantk joint: " + counts[0] + " positions genotyped from GVCF records, " + written + " records written");
+        logger.info("scantk joint: seconds by stage " + clock.secs.entrySet().stream()
+                .map(e -> String.format("%s %.1f", e.getKey(), e.getValue())).collect(Collectors.joining(", ")));
+    }
+}

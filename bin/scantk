@@ -92,6 +92,8 @@ run_java() {  # run_java <main class> <tool> args...
 
 cmd=${1:-help}; [ $# -gt 0 ] && shift
 case $cmd in
+    joint)
+        run_java io.github.jluquette.scantk.hc.ScantkMain ScantkJoint "$@" ;;
     hc)
         run_java io.github.jluquette.scantk.hc.ScantkMain ScantkHC "$@" ;;
     crev)
