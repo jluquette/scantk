@@ -196,6 +196,42 @@ public final class ScantkCombine extends GATKTool {
     @Argument(fullName = "diagnostics", doc = "Write per-region, per-cell read and haplotype counts of joint "
               + "reassembly to this TSV", optional = true)
     public String diagnostics = null;
+
+    @Argument(fullName = "low-mmq", doc = "Also report AD and DP down to this mapping quality as FORMAT AD_MMQn/DP_MMQn: "
+              + "the GVCFs must come from scantk hc --minimum-mapping-quality n --call-mmq (their AD_MMQn/DP_MMQn), and "
+              + "wherever this run scores reads (rescoring, joint reassembly) the cells' reads with mapping quality from n "
+              + "up to --mmq are scored against the haplotypes, never assembled and never used for genotypes",
+              optional = true)
+    public Integer lowMmq = null;
+
+    @Argument(fullName = "low-mmq-scoring-min", doc = "With --low-mmq: lowest mapping quality scored (default "
+              + "--mapping-quality-threshold-for-genotyping, 20, as GATK counts AD and DP)", optional = true)
+    public int lowScoringMin = -1;
+
+    private final Map<HaplotypeCallerEngine, org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkLowMq.Config> lowConfigs = new java.util.IdentityHashMap<>();
+    private long lowMismatch = 0;
+    /**
+     * --low-mmq reads come from a second data source over the same files: a query on the source an
+     * AssemblyRegionIterator is reading would end that iterator's stream.
+     */
+    private final Map<ReadsPathDataSource, ReadsPathDataSource> lowSources = new java.util.IdentityHashMap<>();
+
+    private ReadsPathDataSource openReads(final List<Path> paths) {
+        final ReadsPathDataSource ds = new ReadsPathDataSource(paths, makeSamReaderFactory());
+        if (lowMmq != null) {
+            lowSources.put(ds, new ReadsPathDataSource(paths, makeSamReaderFactory()));
+        }
+        return ds;
+    }
+
+    private void closeReads(final ReadsPathDataSource ds) {
+        lowCursors.remove(ds);
+        final ReadsPathDataSource low = lowSources.remove(ds);
+        if (low != null) {
+            low.close();
+        }
+        ds.close();
+    }
     private java.io.PrintWriter diag = null;
 
     private boolean patchMode() {
@@ -442,7 +478,122 @@ public final class ScantkCombine extends GATKTool {
         final HaplotypeCallerEngine e = new HaplotypeCallerEngine(a.hc, a.region, false, false, header,
                 new CachingIndexedFastaSequenceFile(referenceArguments.getReferenceSpecifier()), ae);
         NativePairHMM.install(e);
+        if (lowMmq != null) {
+            lowConfigs.put(e, new org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkLowMq.Config(e, lowMmq, lowScoringMin));
+        }
         return e;
+    }
+
+    /**
+     * --low-mmq: one data source's reads with mapping quality from --low-mmq up to --mmq, handed out per
+     * region. One query runs forward from the first span to the contig's end; a span before the last
+     * one's start (a new stage or contig) starts a new query.
+     */
+    private final class LowCursor {
+        private final ReadsPathDataSource ds;
+        private final ReadFilter filter;
+        private Iterator<GATKRead> reads = null;
+        private String contig = null;
+        private int floor = 0;
+        private final java.util.ArrayDeque<GATKRead> held = new java.util.ArrayDeque<>();
+        private GATKRead peek = null;
+
+        LowCursor(final ReadsPathDataSource ds) {
+            this.ds = ds;
+            final List<ReadFilter> filters = HaplotypeCallerEngine.makeStandardHCReadFilters();
+            for (final ReadFilter f : filters) {
+                if (f instanceof MappingQualityReadFilter) {
+                    ((MappingQualityReadFilter) f).minMappingQualityScore = lowMmq;
+                }
+            }
+            this.filter = ReadFilter.fromList(filters, ds.getHeader());
+        }
+
+        List<GATKRead> overlapping(final SimpleInterval span) {
+            if (reads == null || !span.getContig().equals(contig) || span.getStart() < floor) {
+                contig = span.getContig();
+                final int len = ds.getHeader().getSequenceDictionary().getSequence(contig).getSequenceLength();
+                reads = new ReadTransformingIterator(ds.query(new SimpleInterval(contig, span.getStart(), len)),
+                        HaplotypeCallerEngine.makeStandardHCReadTransformer());
+                held.clear();
+                peek = null;
+            }
+            floor = span.getStart();
+            while (true) {
+                if (peek == null) {
+                    if (!reads.hasNext()) {
+                        break;
+                    }
+                    final GATKRead r = reads.next();
+                    if (r.getMappingQuality() >= mmq || !filter.test(r)) {
+                        continue;
+                    }
+                    peek = r;
+                }
+                if (peek.getStart() > span.getEnd()) {
+                    break;
+                }
+                held.add(peek);
+                peek = null;
+            }
+            held.removeIf(r -> r.getEnd() < span.getStart());
+            final List<GATKRead> out = new ArrayList<>();
+            for (final GATKRead r : held) {
+                if (r.getStart() <= span.getEnd()) {
+                    out.add(r);
+                }
+            }
+            return out;
+        }
+    }
+
+    private final Map<ReadsPathDataSource, LowCursor> lowCursors = new java.util.IdentityHashMap<>();
+
+    private List<GATKRead> lowReads(final ReadsPathDataSource ds, final SimpleInterval padded) {
+        return lowCursors.computeIfAbsent(ds, d -> new LowCursor(lowSources.get(d))).overlapping(padded);
+    }
+
+    /** e.callRegion, with --low-mmq's reads scored against the region's haplotypes. */
+    private List<VariantContext> call(final HaplotypeCallerEngine e, final ReadsPathDataSource ds, final AssemblyRegion region) {
+        final ReferenceContext ref = new ReferenceContext(ScantkEngineAccess.reference(this), region.getPaddedSpan());
+        final FeatureContext feat = new FeatureContext(features, region.getPaddedSpan());
+        if (lowMmq == null) {
+            return e.callRegion(region, feat, ref);
+        }
+        org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkLowMq.begin(lowConfigs.get(e), lowReads(ds, region.getPaddedSpan()), region);
+        try {
+            return org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkLowMq.finish(e.callRegion(region, feat, ref));
+        } finally {
+            org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkLowMq.clear();
+        }
+    }
+
+    private static int[] ints(final Object o) {
+        if (o instanceof int[]) {
+            return (int[]) o;
+        }
+        if (o instanceof List) {
+            return ((List<?>) o).stream().mapToInt(x -> Integer.parseInt(x.toString())).toArray();
+        }
+        return java.util.Arrays.stream(o.toString().split(",")).mapToInt(Integer::parseInt).toArray();
+    }
+
+    /** A GVCF record with each genotype's AD/DP replaced by its AD_MMQn/DP_MMQn. */
+    private VariantContext lowAsStandard(final VariantContext vc) {
+        final String ak = org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkLowMq.adKey(lowMmq), dk = org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkLowMq.dpKey(lowMmq);
+        final List<Genotype> gs = new ArrayList<>();
+        for (final Genotype g : vc.getGenotypes()) {
+            if (g.hasExtendedAttribute(ak)) {
+                final GenotypeBuilder b = new GenotypeBuilder(g).AD(ints(g.getExtendedAttribute(ak)));
+                if (g.hasExtendedAttribute(dk)) {
+                    b.DP(ints(g.getExtendedAttribute(dk))[0]);
+                }
+                gs.add(b.make());
+            } else {
+                gs.add(g);
+            }
+        }
+        return new VariantContextBuilder(vc).genotypes(gs).make();
     }
 
     /** HaplotypeCaller's read stream over intervals, as a stock run with -L intervals would see it. */
@@ -700,11 +851,14 @@ public final class ScantkCombine extends GATKTool {
 
     // ---- stage 4: rescoring each cell at its lacking positions
     private void rescore(final List<Work> works, final Cell c, final HcArgs a) {
-        try (ReadsPathDataSource ds = new ReadsPathDataSource(new GATKPath(c.reads).toPath(), makeSamReaderFactory())) {
+        final ReadsPathDataSource ds = openReads(Collections.singletonList(new GATKPath(c.reads).toPath()));
+        try {
             final HaplotypeCallerEngine e = engine(a, ds.getHeader());
             replayPooled(works, c, a, e, ds);
             rescoreAlone(works, c, a, e, ds);
             e.shutdown();
+        } finally {
+            closeReads(ds);
         }
     }
 
@@ -723,8 +877,7 @@ public final class ScantkCombine extends GATKTool {
                 region.addAll(cellReads(ds, r.paddedSpan, a, h));
                 ScantkHaplotypeReuse.replay(r);
                 try {
-                    for (final VariantContext vc : e.callRegion(region, new FeatureContext(features, region.getPaddedSpan()),
-                            new ReferenceContext(reference, region.getPaddedSpan()))) {
+                    for (final VariantContext vc : call(e, ds, region)) {
                         if (here.contains(vc.getStart()) && !c.override.containsKey(vc.getStart())) {
                             c.override.put(vc.getStart(), vc);
                         }
@@ -775,8 +928,7 @@ public final class ScantkCombine extends GATKTool {
                 final AssemblyRegionIterator it = regions(a, e, ds, mergeSpans(s.getKey(), s.getValue()));
                 while (it.hasNext()) {
                     final AssemblyRegion region = it.next();
-                    for (final VariantContext vc : e.callRegion(region, new FeatureContext(features, region.getPaddedSpan()),
-                            new ReferenceContext(reference, region.getPaddedSpan()))) {
+                    for (final VariantContext vc : call(e, ds, region)) {
                         if (c.lack.contains(vc.getStart()) && !c.override.containsKey(vc.getStart())) {
                             c.override.put(vc.getStart(), vc);
                         }
@@ -840,8 +992,7 @@ public final class ScantkCombine extends GATKTool {
                 }
             }
             try {
-                for (final VariantContext vc : e.callRegion(region, new FeatureContext(features, region.getPaddedSpan()),
-                        new ReferenceContext(reference, region.getPaddedSpan()))) {
+                for (final VariantContext vc : call(e, all, region)) {
                     if (vc.getPhredScaledQual() >= indelMinQual && w.insideIndel(vc.getStart())) {
                         final VariantContextBuilder b = new VariantContextBuilder(
                                 screened.isEmpty() ? vc : homRefFromGvcf(vc, screened, cursors));
@@ -913,8 +1064,17 @@ public final class ScantkCombine extends GATKTool {
             if (r.hasAD()) {
                 ad[0] = r.getAD()[0];
             }
-            gts.add(new GenotypeBuilder(g.getSampleName(), Collections.nCopies(2, vc.getReference()))
-                    .DP(r.hasDP() ? r.getDP() : ad[0]).GQ(r.hasGQ() ? r.getGQ() : p[1]).AD(ad).PL(pl).make());
+            final GenotypeBuilder gb = new GenotypeBuilder(g.getSampleName(), Collections.nCopies(2, vc.getReference()))
+                    .DP(r.hasDP() ? r.getDP() : ad[0]).GQ(r.hasGQ() ? r.getGQ() : p[1]).AD(ad).PL(pl);
+            if (lowMmq != null && r.hasExtendedAttribute(org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkLowMq.adKey(lowMmq))) {
+                final List<Integer> ad1 = new ArrayList<>(Collections.nCopies(nAlt + 1, 0));
+                ad1.set(0, ints(r.getExtendedAttribute(org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkLowMq.adKey(lowMmq)))[0]);
+                gb.attribute(org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkLowMq.adKey(lowMmq), ad1);
+                if (r.hasExtendedAttribute(org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkLowMq.dpKey(lowMmq))) {
+                    gb.attribute(org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkLowMq.dpKey(lowMmq), ints(r.getExtendedAttribute(org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkLowMq.dpKey(lowMmq)))[0]);
+                }
+            }
+            gts.add(gb.make());
         }
         final VariantContextBuilder b = new VariantContextBuilder(vc).genotypes(gts);
         VariantContextUtils.calculateChromosomeCounts(b, true);
@@ -999,9 +1159,45 @@ public final class ScantkCombine extends GATKTool {
                     new ReferenceContext(ScantkEngineAccess.reference(this), loc),
                     new FeatureContext(features, loc), merger, false, 3.5, 3.0, 1e-3, false);
             if (vc != null && !GATKVariantContextUtils.isSpanningDeletionOnly(vc)) {
-                out.add(vc);
+                if (lowMmq == null) {
+                    out.add(vc);
+                } else {
+                    // the second genotyping must not consume random draws (QD jitter) the next sites would get
+                    final RandomState random = RandomState.capture();
+                    final VariantContext low = engine.callRegion(loc,
+                            here.stream().map(this::lowAsStandard).collect(Collectors.toList()),
+                            new ReferenceContext(ScantkEngineAccess.reference(this), loc),
+                            new FeatureContext(features, loc), merger, false, 3.5, 3.0, 1e-3, false);
+                    random.restore();
+                    out.add(withLow(vc, low));
+                }
             }
         }
+    }
+
+    /**
+     * --low-mmq: vc with AD_MMQn/DP_MMQn from low, the same GVCF records genotyped with AD/DP swapped
+     * for AD_MMQn/DP_MMQn (so GATK's own allele remapping carries them; genotypes depend on PLs only).
+     */
+    private VariantContext withLow(final VariantContext vc, final VariantContext low) {
+        if (low == null || !low.getAlleles().equals(vc.getAlleles())) {
+            lowMismatch++;
+            return vc;
+        }
+        final String ak = org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkLowMq.adKey(lowMmq), dk = org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkLowMq.dpKey(lowMmq);
+        final List<Genotype> gs = new ArrayList<>();
+        for (final Genotype g : vc.getGenotypes()) {
+            final Genotype l = low.getGenotype(g.getSampleName());
+            final GenotypeBuilder b = new GenotypeBuilder(g);
+            if (l != null && l.hasAD()) {
+                b.attribute(ak, java.util.Arrays.stream(l.getAD()).boxed().collect(Collectors.toList()));
+            }
+            if (l != null && l.hasDP()) {
+                b.attribute(dk, l.getDP());
+            }
+            gs.add(b.make());
+        }
+        return new VariantContextBuilder(vc).genotypes(gs).make();
     }
 
     private static final class Clock {
@@ -1045,6 +1241,18 @@ public final class ScantkCombine extends GATKTool {
             cells.add(new Cell(gvcfs.get(i), full ? cellReads.get(i) : null,
                     indelEvents.isEmpty() ? null : indelEvents.get(i)));
         }
+        if (lowMmq != null) {
+            if (lowMmq >= mmq) {
+                throw new UserException.BadInput("--low-mmq must be below --mmq");
+            }
+            for (final Cell c : cells) {
+                if (!c.reader.getFileHeader().hasFormatLine(org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkLowMq.adKey(lowMmq))) {
+                    throw new UserException.BadInput("--low-mmq " + lowMmq + ": " + c.path + " has no FORMAT "
+                            + org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkLowMq.adKey(lowMmq) + " (make it with scantk hc --minimum-mapping-quality " + lowMmq
+                            + " --call-mmq " + mmq + ")");
+                }
+            }
+        }
         // in sample-name order, as CombineGVCFs merges its inputs (alt allele order follows it)
         cells.sort(Comparator.comparing(c -> c.sample));
         final VCFHeader first = cells.get(0).reader.getFileHeader();
@@ -1061,7 +1269,7 @@ public final class ScantkCombine extends GATKTool {
         HaplotypeCallerEngine indelEngine = null;
         if (full) {
             final List<Path> paths = cells.stream().map(c -> new GATKPath(c.reads).toPath()).collect(Collectors.toList());
-            all = new ReadsPathDataSource(paths, makeSamReaderFactory());
+            all = openReads(paths);
             long lack = 0, kept = 0;
             int before = 0, after = 0, nIndel = 0;
             for (final Work w : works) {
@@ -1147,6 +1355,9 @@ public final class ScantkCombine extends GATKTool {
         final boolean keepSB = annotations.stream().anyMatch(a -> a instanceof StrandBiasBySample);
         final GenotypeGVCFsEngine engine = new GenotypeGVCFsEngine(annotationEngine, genotypeArgs, false, combined, keepSB);
         final Set<VCFHeaderLine> lines = new LinkedHashSet<>(getDefaultToolVCFHeaderLines());
+        if (lowMmq != null) {
+            lines.addAll(org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkLowMq.headerLines(lowMmq));
+        }
         if (indelEngine != null) {
             lines.addAll(indelEngine.makeVCFHeader(dict, Collections.emptySet()).getMetaDataInInputOrder());
             lines.add(new htsjdk.variant.vcf.VCFInfoHeaderLine(NHAP, 1, htsjdk.variant.vcf.VCFHeaderLineType.Integer,
@@ -1175,10 +1386,14 @@ public final class ScantkCombine extends GATKTool {
             indelEngine.shutdown();
         }
         if (all != null) {
-            all.close();
+            closeReads(all);
         }
         cells.forEach(c -> c.reader.close());
         logger.info("scantk combine: " + counts[0] + " positions genotyped from GVCF records, " + written + " records written");
+        if (lowMmq != null) {
+            logger.info("scantk combine: " + org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkLowMq.adKey(lowMmq) + ": " + org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkLowMq.summary()
+                    + "; GVCF-genotyped records without (allele mismatch) " + lowMismatch);
+        }
         if (screenRefGq > 0) {
             logger.info(String.format("scantk combine: cell-regions screened out of joint genotyping %d of %d",
                     screenedCellRegions, cellRegions));
