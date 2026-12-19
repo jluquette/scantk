@@ -164,6 +164,8 @@ final class ActivitySidecar {
         private final List<GATKRead> window = new ArrayList<>();
         private GATKRead peeked;
         long positions, samplePositions;
+        /** largest read window and region (reads) held, for memory diagnostics */
+        static long maxWindow, maxRegionReads;
 
         RegionIterator(final Iterator<GATKRead> reads, final List<SimpleInterval> intervals, final SAMFileHeader header,
                        final AssemblyRegionArgumentCollection args, final HaplotypeCallerEngine engine,
@@ -271,6 +273,8 @@ final class ActivitySidecar {
                     keep.add(r);
                 }
             }
+            maxWindow = Math.max(maxWindow, window.size());
+            maxRegionReads = Math.max(maxRegionReads, region.getReads().size());
             window.clear();
             window.addAll(keep);
         }

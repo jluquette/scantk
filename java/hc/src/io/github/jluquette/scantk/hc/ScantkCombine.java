@@ -78,6 +78,9 @@ import org.broadinstitute.hellbender.utils.downsampling.ReadsDownsamplingIterato
 import org.broadinstitute.hellbender.utils.fasta.CachingIndexedFastaSequenceFile;
 import org.broadinstitute.hellbender.utils.iterators.ReadFilteringIterator;
 import org.broadinstitute.hellbender.utils.iterators.ReadTransformingIterator;
+import htsjdk.samtools.SAMRecord;
+import org.broadinstitute.hellbender.utils.read.SAMRecordToGATKReadAdapter;
+import org.broadinstitute.hellbender.transformers.ReadTransformer;
 import org.broadinstitute.hellbender.utils.read.GATKRead;
 import org.broadinstitute.hellbender.utils.read.ReadUtils;
 import org.broadinstitute.hellbender.utils.variant.GATKVariantContextUtils;
@@ -775,7 +778,7 @@ public final class ScantkCombine extends GATKTool {
                 contig = span.getContig();
                 final int len = ds.getHeader().getSequenceDictionary().getSequence(contig).getSequenceLength();
                 reads = new ReadTransformingIterator(ds.query(new SimpleInterval(contig, span.getStart(), len)),
-                        HaplotypeCallerEngine.makeStandardHCReadTransformer());
+                        loadTransformer());
                 held.clear();
                 peek = null;
             }
@@ -863,7 +866,7 @@ public final class ScantkCombine extends GATKTool {
         final SAMFileHeader h = ds.getHeader();
         final MultiIntervalLocalReadShard shard = new MultiIntervalLocalReadShard(intervals, a.region.assemblyRegionPadding, ds);
         Iterator<GATKRead> reads = shard.iterator();
-        reads = new ReadTransformingIterator(reads, HaplotypeCallerEngine.makeStandardHCReadTransformer());
+        reads = new ReadTransformingIterator(reads, loadTransformer());
         reads = new ReadFilteringIterator(reads, hcReadFilter(h));
         if (a.region.maxReadsPerAlignmentStart > 0) {
             reads = new ReadsDownsamplingIterator(reads, new PositionalDownsampler(a.region.maxReadsPerAlignmentStart, h));
@@ -877,7 +880,7 @@ public final class ScantkCombine extends GATKTool {
         final SAMFileHeader h = ds.getHeader();
         final MultiIntervalLocalReadShard shard = new MultiIntervalLocalReadShard(intervals, a.region.assemblyRegionPadding, ds);
         Iterator<GATKRead> reads = shard.iterator();
-        reads = new ReadTransformingIterator(reads, HaplotypeCallerEngine.makeStandardHCReadTransformer());
+        reads = new ReadTransformingIterator(reads, loadTransformer());
         reads = new ReadFilteringIterator(reads, hcReadFilter(h));
         if (a.region.maxReadsPerAlignmentStart > 0) {
             reads = new ReadsDownsamplingIterator(reads, new PositionalDownsampler(a.region.maxReadsPerAlignmentStart, h));
@@ -1169,11 +1172,37 @@ public final class ScantkCombine extends GATKTool {
 
     private long replayed = 0, qualPruned = 0;
 
+    /**
+     * Read tags HaplotypeCaller can use (GATK 4.7.0.0 source): RG (sample), BI/BD (PairHMM indel
+     * penalties), OQ (--use-original-qualities), NM/SA/XM (pileup detection). Every other tag is
+     * dropped when a read is loaded: reading RG decodes all of a BAM record's tags into objects,
+     * about 40% of a read's heap with typical aligner tags, and a removed tag is not decoded again.
+     */
+    static final Set<String> KEPT_TAGS = Set.of("RG", "BI", "BD", "OQ", "NM", "SA", "XM");
+
+    /** HaplotypeCaller's standard load transformer, then unused tags removed. */
+    private static ReadTransformer loadTransformer() {
+        return HaplotypeCallerEngine.makeStandardHCReadTransformer().andThen(ScantkCombine::stripTags);
+    }
+
+    static GATKRead stripTags(final GATKRead read) {
+        if (read instanceof SAMRecordToGATKReadAdapter) {
+            final SAMRecord rec = ((SAMRecordToGATKReadAdapter) read).getEncapsulatedSamRecord();
+            rec.getCigar();  // a CIGAR of over 65,535 operations is decoded from the CG tag: decode it first
+            for (final SAMRecord.SAMTagAndValue t : rec.getAttributes()) {
+                if (!KEPT_TAGS.contains(t.tag)) {
+                    rec.setAttribute(t.tag, null);
+                }
+            }
+        }
+        return read;
+    }
+
     /** One cell's reads over a span, through HaplotypeCaller's transformer, filters and downsampler. */
     private List<GATKRead> cellReads(final ReadsPathDataSource ds, final SimpleInterval span, final HcArgs a,
                                      final SAMFileHeader h) {
         Iterator<GATKRead> reads = ds.query(span);
-        reads = new ReadTransformingIterator(reads, HaplotypeCallerEngine.makeStandardHCReadTransformer());
+        reads = new ReadTransformingIterator(reads, loadTransformer());
         reads = new ReadFilteringIterator(reads, hcReadFilter(h));
         if (a.region.maxReadsPerAlignmentStart > 0) {
             reads = new ReadsDownsamplingIterator(reads, new PositionalDownsampler(a.region.maxReadsPerAlignmentStart, h));
@@ -1738,6 +1767,8 @@ public final class ScantkCombine extends GATKTool {
         if (skipIdentical) {
             logger.info("scantk combine: " + NativePairHMM.skipStats());
         }
+        logger.info("scantk combine: indel stage held at most " + ActivitySidecar.RegionIterator.maxWindow
+                + " reads in its window, " + ActivitySidecar.RegionIterator.maxRegionReads + " in one region");
         logger.info("scantk combine: BAM sequence dictionaries: " + sharedDicts.values().stream().mapToInt(List::size).sum()
                 + " distinct, " + dictsShared + " header copies shared");
         logger.info("scantk combine: seconds by stage " + clock.secs.entrySet().stream()

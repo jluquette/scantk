@@ -1198,3 +1198,36 @@ activity mode: no SNV changes, indel genotypes 0-0.04%, at most 2 records gained
 combine CPU at 21 cells (13-19% of the indel stage), less than the 14% the JFR profile gave for activity,
 since the per-region work still runs. Timings were taken under heavy load (load average 20-30), one run each.
 Decision proposed: intervals mode (no sidecar, no storage) as the default.
+
+## 2026-12-19: future direction: streaming reads into assembly (combine)
+
+Recorded at Joe's request, not scheduled. GATK's read-threading assembly graph only sums k-mer
+counts over reads, so reads could in principle be streamed into the graph cell by cell and dropped,
+instead of holding every participating cell's reads for the region. Retries at a larger k would
+need a second pass over the reads (re-query the BAMs). Before relying on it, check GATK's
+ReadThreadingGraph/ReadThreadingAssembler for steps that need all reads at once (non-unique k-mer
+detection, dangling-end recovery, pruning) and whether read order changes any output. Heap
+profiles show the graph itself is small (~0.1 MB at 83 cells); the cost is the reads.
+
+## 2026-12-19: decisions for scantk hc rough calling (phase 2), from Joe
+
+- Goal: fold as much of SCAN2's per-cell calling as possible into `scantk hc` (rough calls, refined
+  later by combine). Not in scope: FDR prior/FDR (need the whole cell, noisy), burdens, signatures,
+  permutations; indel calls stay rough (no cross-sample panel per cell).
+- Output must not depend on how the user splits the genome. The AB model is fit per chromosome
+  (as SCAN2 does), so whole chromosomes are the smallest valid unit. hc supports both internal
+  threads (one process per cell, e.g. 16-32 threads) and per-chromosome processes (many 1-thread
+  jobs for clusters). Tools must detect sub-chromosome intervals and warn that output then differs,
+  recommending internal threading instead of chunking.
+- Timing at real depth (Gonzalez-Pena PTA C2, ~32x, chr22:20-30 Mb, light load): 533 s wall,
+  571 s CPU, 0.98 GB RSS; bulk (~33x) 192 s wall, 222 s CPU. About 57 CPU-s per Mb for PTA: chr1
+  ~4 CPU-h, whole cell ~40-46 CPU-h.
+- Storage: the per-cell GVCF and hc's other outputs go into the cell's CREV (one file per cell to
+  track). A later `crev compact --archive` keeps only what future cross-sample panels need.
+  Avoid concurrent CREV writers (single writer per CREV by design).
+- Phasing: from the bulk's own scantk hc GVCF through a rough GenotypeGVCFs, then the phaser.
+  Not bcftools (wasted work, indel calls and indel nomenclature differ from GATK).
+- C code: shared between r-scan2 and scantk in a new library `lib-scantk` (scantk replaces SCAN2
+  long-term). hc runs two programs: Java pass 1 over the reads, C pass 2 over pass 1's tables.
+- Combine memory: drop read tags HaplotypeCaller never reads (verified in the GATK 4.7.0.0 source).
+  No "slim stand-in" reads; revisit combine memory after IAP is understood.
