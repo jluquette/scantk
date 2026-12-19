@@ -111,7 +111,7 @@ rule scatter_compute_ab_ests_and_models:
     input:
         config_yaml='scan.yaml',
         inttab='call_mutations/integrated_table.tab.gz',
-        abfits=lambda wildcards: "ab_model" + ("_use_fit" if wildcards.sample in config['abmodel_use_fit'].keys() else ("" if config['abmodel_method'] == "grid_search" else "_gradient")) + "/{sample}/fits.rda"
+        abfits=lambda wildcards: "ab_model" + ("_use_fit" if wildcards.sample in config['abmodel_use_fit'].keys() else "") + "/{sample}/fits.rda"
     output:
         tab=temp('call_mutations/{sample}/ab_ests_and_models.{chrom}.tab'),
         tabgz=temp('call_mutations/{sample}/ab_ests_and_models.{chrom}.tab.gz'),

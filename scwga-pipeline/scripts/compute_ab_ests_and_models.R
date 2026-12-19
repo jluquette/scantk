@@ -59,6 +59,11 @@ if (n.cores > 1) {
 }
 
 object <- make_scan(config.path=config.yaml, single.cell=single.cell)
+# AB estimator (kalman or per_site); configs made before the option existed: auto
+# (kalman for fits with a Matern kernel, per_site for Gaussian fits)
+ab.estimator <- object@config$ab_estimator
+options(scan2.ab.estimator=if (is.null(ab.estimator)) 'auto' else ab.estimator)
+cat('AB estimator:', getOption('scan2.ab.estimator'), '\n')
 
 # Restrict the analysis set to a set of chromosomes, if specified
 if (length(chroms) > 0)

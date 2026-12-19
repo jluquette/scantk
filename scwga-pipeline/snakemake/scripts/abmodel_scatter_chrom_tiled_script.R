@@ -15,7 +15,14 @@ if ('snakemake' %in% ls()) {
             snakemake@params['sc_sample'],
             snakemake@params['chrom'],
             snakemake@output['rda'],
+            snakemake@params['method'],
+            snakemake@params['likelihood'],
+            snakemake@params['kernel'],
             snakemake@params['n_tiles'],
+            snakemake@params['tile_size'],
+            snakemake@params['samples_per_step'],
+            snakemake@params['refine_steps'],
+            snakemake@params['gradient_runs'],
             n_cores=snakemake@threads
         ))
         ret
@@ -25,9 +32,10 @@ if ('snakemake' %in% ls()) {
 }
 
 args <- commandArgs(trailingOnly=TRUE)
-if (length(args) < 6) {
-    cat('if n.cores is unspecified, default is 1\n')
-    stop("usage: abmodel_scatter_chrom_tiled_script.R integrated_table.tab.bgz config.yaml sc_sample_id chromosome out.rda n.tiles [n.cores]")
+if (length(args) != 14) {
+    stop(paste("usage: abmodel_scatter_chrom_tiled_script.R integrated_table.tab.bgz config.yaml sc_sample_id",
+        "chromosome out.rda method likelihood kernel n.tiles tile.size samples.per.step refine.steps",
+        "gradient.runs n.cores"))
 }
 
 int.tab.bgz <- args[1]
@@ -35,29 +43,33 @@ config.yaml <- args[2]
 sc.sample <- args[3]
 chrom <- args[4]
 out.rda <- args[5]
-n.tiles <- as.integer(args[6])
-library(future)
-if (length(args) == 7) {
-    plan(multicore)
-    n.cores <- as.integer(args[7])
-} else {
-    plan(sequential)
-    n.cores <- 1
-}
+method <- args[6]
+likelihood <- args[7]
+kernel <- args[8]
+n.tiles <- as.integer(args[9])
+tile.size <- as.integer(args[10])
+samples.per.step <- as.integer(args[11])
+refine.steps <- as.integer(args[12])
+gradient.runs <- as.integer(args[13])
+n.cores <- as.integer(args[14])
 
 if (file.exists(out.rda))
     stop(paste('output file', out.rda, 'already exists, please delete it first'))
-
 
 suppressMessages(library(scan2))
 suppressMessages(library(future))
 
 cat(future::availableCores(), "cores detected by library(future),", n.cores, "requested by user", "\n")
-plan(multicore, workers=n.cores)
+if (n.cores > 1) plan(multicore, workers=n.cores) else plan(sequential)
 options(scan2.threads=n.cores)  # threaded r-scan2 code
 s <- make_scan(config.path=config.yaml, single.cell=sc.sample)
 
-f <- compute_ab_fits(s, path=int.tab.bgz, chroms=chrom, n.tiles=n.tiles)
+# the four settings are given explicitly, so the mode only names a starting point
+f <- compute_ab_fits(s, path=int.tab.bgz, chroms=chrom, n.cores=n.cores,
+    method=method, likelihood=likelihood, kernel=kernel,
+    n.tiles=n.tiles, hsnp.tilesize=tile.size,
+    logp.samples.per.step=samples.per.step, refine.n.steps=refine.steps,
+    gradient.runs=gradient.runs)
 
 save(f, file=out.rda)
 

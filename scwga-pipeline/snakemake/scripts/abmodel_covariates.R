@@ -17,7 +17,8 @@ if ('snakemake' %in% ls()) {
             snakemake@params['genome'],
             snakemake@output['tab'],
             snakemake@output['tabgz'],
-            snakemake@threads
+            snakemake@threads,
+            snakemake@params['ab_estimator']
         ))
         ret
     }
@@ -26,8 +27,8 @@ if ('snakemake' %in% ls()) {
 }
 
 args <- commandArgs(trailingOnly=TRUE)
-if (length(args) != 8) {
-    stop("usage: spatial_sens_abmodel.R integrated_table.tab.gz abfits.rda regions.bed.gz singlecell_id genome_string out.tab out.tab.gz n_cores")
+if (length(args) < 8 || length(args) > 9) {
+    stop("usage: spatial_sens_abmodel.R integrated_table.tab.gz abfits.rda regions.bed.gz singlecell_id genome_string out.tab out.tab.gz n_cores [ab_estimator]")
 }
 
 integrated.table.path <- args[1]
@@ -38,6 +39,8 @@ genome.string <- args[5]
 out.tab <- args[6]
 out.tab.gz <- args[7]
 n.cores <- as.integer(args[8])
+# auto: kalman for fits with a Matern kernel, per_site for Gaussian fits
+ab.estimator <- if (length(args) == 9) args[9] else 'auto'
 
 for (f in c(out.tab, out.tab.gz))
     if (file.exists(f))
@@ -49,6 +52,7 @@ suppressMessages(library(future))
 suppressMessages(library(progressr))
 plan(multicore, workers=n.cores)
 options(scan2.threads=n.cores)  # threaded r-scan2 code
+options(scan2.ab.estimator=ab.estimator)
 ab.fits <- get(load(abfits.path))
 
 sens.regions <- data.table::fread(bed.path)
