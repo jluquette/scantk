@@ -1064,3 +1064,71 @@ own stages, GenotypeGVCFs, not classified by prof.py) 26.2%. Max heap after GC 2
 So a GPU PairHMM would save at most ~2% per cell and ~5% in combine: no case for GPU work now. In combine, the
 indel stage runs HaplotypeCaller's activity detection over all cells' pileups to build assembly regions
 (per-locus work linear in cells), although the indel intervals are already known: a candidate to remove.
+
+## Decisions after G1, and the single-cell-evidence breakdown (2026-12-18)
+
+- Germline-site pruning (G2/G3) is tabled (Joe): germline sites are ~22-26% of combine and shrinking in share.
+- Joe: the per-cell `hc` should write activity (approximate is fine now) so combine never recomputes it; combine
+  currently reruns HaplotypeCaller's activity detection over all cells (14% of its CPU at 21 cells).
+- Joe: the lever is gating which cells assemble and propose haplotypes. Breakdown of joint-reassembly regions
+  by cells with indel evidence before assembly (the screen's windows: indel events with >= 1 MAPQ 60 read, or
+  an indel allele in the cell's GVCF, padded 25 bp) and cells with alt reads in the region's indel-stage calls
+  after (`p2/x25/g1/single.py`, 2.5 Mb):
+```
+== 21 cells: 2940 joint-reassembly regions, 722 s
+  cells with indel evidence before assembly: 0    regions   418 (14.2%)  time  0.3%
+      after: no indel-stage call                             418 (100.0%)
+  cells with indel evidence before assembly: 1    regions   290 ( 9.9%)  time  1.7%
+      after: alt reads in 1 cells (>=2 reads: 1)              89 (30.7%)
+      after: alt reads in 2+ cells (>=2 reads: 1)              7 ( 2.4%)
+      after: alt reads in 2+ cells (>=2 reads: 2+)            26 ( 9.0%)
+      after: no indel-stage call                             168 (57.9%)
+  cells with indel evidence before assembly: 2-3  regions   384 (13.1%)  time  5.9%
+      after: alt reads in 1 cells (>=2 reads: 1)              78 (20.3%)
+      after: alt reads in 2+ cells (>=2 reads: 1)             66 (17.2%)
+      after: alt reads in 2+ cells (>=2 reads: 2+)            91 (23.7%)
+      after: no indel-stage call                             149 (38.8%)
+  cells with indel evidence before assembly: 4+   regions  1848 (62.9%)  time 92.1%
+      after: alt reads in 1 cells (>=2 reads: 1)              46 ( 2.5%)
+      after: alt reads in 2+ cells (>=2 reads: 0)              1 ( 0.1%)
+      after: alt reads in 2+ cells (>=2 reads: 1)             93 ( 5.0%)
+      after: alt reads in 2+ cells (>=2 reads: 2+)          1428 (77.3%)
+      after: no indel-stage call                             280 (15.2%)
+== 11 cells: 2715 joint-reassembly regions, 235 s
+  cells with indel evidence before assembly: 0    regions   696 (25.6%)  time  0.6%
+      after: no indel-stage call                             696 (100.0%)
+  cells with indel evidence before assembly: 1    regions   303 (11.2%)  time  2.6%
+      after: alt reads in 1 cells (>=2 reads: 1)              91 (30.0%)
+      after: alt reads in 2+ cells (>=2 reads: 1)              5 ( 1.7%)
+      after: alt reads in 2+ cells (>=2 reads: 2+)            18 ( 5.9%)
+      after: no indel-stage call                             189 (62.4%)
+  cells with indel evidence before assembly: 2-3  regions   368 (13.6%)  time  8.3%
+      after: alt reads in 1 cells (>=2 reads: 1)              51 (13.9%)
+      after: alt reads in 2+ cells (>=2 reads: 1)             61 (16.6%)
+      after: alt reads in 2+ cells (>=2 reads: 2+)           116 (31.5%)
+      after: no indel-stage call                             140 (38.0%)
+  cells with indel evidence before assembly: 4+   regions  1348 (49.7%)  time 88.4%
+      after: alt reads in 1 cells (>=2 reads: 1)              18 ( 1.3%)
+      after: alt reads in 2+ cells (>=2 reads: 0)              1 ( 0.1%)
+      after: alt reads in 2+ cells (>=2 reads: 1)             63 ( 4.7%)
+      after: alt reads in 2+ cells (>=2 reads: 2+)          1072 (79.5%)
+      after: no indel-stage call                             194 (14.4%)
+== 5 cells: 2523 joint-reassembly regions, 64 s
+  cells with indel evidence before assembly: 0    regions  1028 (40.7%)  time  1.6%
+      after: no indel-stage call                            1028 (100.0%)
+  cells with indel evidence before assembly: 1    regions   272 (10.8%)  time  4.7%
+      after: alt reads in 1 cells (>=2 reads: 1)              88 (32.4%)
+      after: alt reads in 2+ cells (>=2 reads: 1)              6 ( 2.2%)
+      after: alt reads in 2+ cells (>=2 reads: 2+)            13 ( 4.8%)
+      after: no indel-stage call                             165 (60.7%)
+  cells with indel evidence before assembly: 2-3  regions   601 (23.8%)  time 31.7%
+      after: alt reads in 1 cells (>=2 reads: 1)              52 ( 8.7%)
+      after: alt reads in 2+ cells (>=2 reads: 1)             69 (11.5%)
+      after: alt reads in 2+ cells (>=2 reads: 2+)           306 (50.9%)
+      after: no indel-stage call                             174 (29.0%)
+  cells with indel evidence before assembly: 4+   regions   622 (24.7%)  time 61.9%
+      after: alt reads in 1 cells (>=2 reads: 1)               5 ( 0.8%)
+      after: alt reads in 2+ cells (>=2 reads: 1)             15 ( 2.4%)
+      after: alt reads in 2+ cells (>=2 reads: 2+)           555 (89.2%)
+      after: no indel-stage call                              47 ( 7.6%)
+```
