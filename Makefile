@@ -41,7 +41,7 @@ else
   PLUGIN_LDFLAGS := -shared
 endif
 CREV_SRC := c/crev/zipmember.c c/crev/hfile_crev.c
-TOOLS_SRC := c/tools/main.c c/tools/crev_make.c c/tools/count_cigars.c c/crev/zipwrite.c $(CREV_SRC)
+TOOLS_SRC := c/tools/main.c c/tools/crev_make.c c/tools/crev_info.c c/tools/count_cigars.c c/crev/zipwrite.c $(CREV_SRC)
 C_HDR := $(wildcard c/crev/*.h c/tools/*.h)
 
 all: build/scantk-hc.jar $(NATIVE_LIB) build/scantk-tools $(PLUGIN)

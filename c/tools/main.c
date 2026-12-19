@@ -20,7 +20,8 @@ int main(int argc, char **argv)
 {
     crev_register();   /* crev: URLs work without the htslib plugin */
     if (argc >= 2 && strcmp(argv[1], "crev-make") == 0) return crev_make_main(argc - 1, argv + 1);
+    if (argc >= 2 && strcmp(argv[1], "crev-info") == 0) return crev_info_main(argc - 1, argv + 1);
     if (argc >= 2 && strcmp(argv[1], "count-cigars") == 0) return count_cigars_main(argc - 1, argv + 1);
-    fprintf(stderr, "Usage: scantk-tools crev-make|count-cigars ...\n");
+    fprintf(stderr, "Usage: scantk-tools crev-make|crev-info|count-cigars ...\n");
     return 2;
 }

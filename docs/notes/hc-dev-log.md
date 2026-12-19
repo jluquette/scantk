@@ -265,3 +265,936 @@ CREV exactly, even with W0/W qualities, or those steps keep reading BAMs.
   and store the recalibration table, re-applied on reading). That is the
   next branch (`crev make --bqsr-table`, approved 2026-12-17). Depth,
   binned counts and CIGAR counts are exact either way.
+
+## E1: joint activity from single-sample runs (2026-12-17)
+
+**Question.** Within one SCAN2 run, can each cell's part of joint active-region
+detection be computed once, alone, and combined later with output identical to
+joint calling (`gatk4_joint`, i.e. `scantk hc` joint)?
+
+**How isActive works (GATK 4.7.0.0).** At each position, for each sample alone:
+reference-versus-any log10 likelihoods from that sample's pileup, plus soft-clip
+observations (alt elements next to a soft clip). The samples are then combined as
+a fake two-allele site by the activity genotyper; activity = qualToProb(QUAL).
+The combination uses the likelihoods as integer PLs (GenotypeBuilder.PL), and
+the soft-clip running average is fed sample by sample in split order.
+
+**The one cross-sample coupling** is downsampling: `--max-reads-per-alignment-start`
+(default 50) caps reads per start position across all samples together, with
+random draws in read order. Single-sample dumps are made without downsampling;
+the joint step recomputes a sample-position from its pileup wherever the joint
+pileup differs (checked by depth and an order-sensitive pileup hash).
+
+**Code (branch `e1-activity`, experimental options of `scantk hc`).**
+`--activity-dump PREFIX` (single-sample run), `--activity-replay PREFIX` (one
+per sample), `--activity-verify`, `--region-log PREFIX`; `ActivityEvaluator`
+rebuilds isActive from per-sample parts with GATK's own objects.
+
+**Test.** Gonzalez-Pena NA12878, b37 22:30,000,001-31,000,000, pipeline HC
+arguments (MAPQ 1 and 60 in one run). Two within-run sets: bulk + 10 PTA cells,
+bulk + 10 MDA cells.
+
+| | PTA mmq1 | PTA mmq60 | MDA mmq1 | MDA mmq60 |
+|---|---|---|---|---|
+| VCF records, replay vs joint | 2,585 identical | 2,363 identical | 2,297 identical | 2,003 identical |
+| Regions (active), replay vs joint | 7,481 (4,653) identical | 7,539 (4,626) identical | 7,601 (4,642) identical | 8,021 (3,714) identical |
+| Sample-positions taken from dumps | 98.3% | 98.9% | 99.7% | 100% |
+| Recomputed (joint downsampling changed the pileup) | 182,604 | 116,727 | 22,812 | 0 |
+| Dump likelihoods differing from joint, same pileup | 0 | 0 | 0 | 0 |
+
+Only the `##scantkCommandLine` header line differs. With `--activity-verify`,
+the rebuilt activity equals the engine's at every position (0 differences).
+
+**Size of the per-cell activity file** (3 integer PLs per covered position, plus
+rare soft-clip observations): 2.0-2.5 MB per Mb per MAPQ threshold as gzipped
+varints; 1.3-1.5 MB with columnar xz. Genome-wide about 4 GB per cell per
+threshold. MAPQ 1 and 60 streams are identical at only 21% (PTA C1) and 55%
+(bulk) of positions.
+
+**Timing.** Single-sample runs 1.1 min each; joint over 11 samples 36.8 min
+(PTA) and 17.3 min (MDA) for this 1 Mb.
+
+## E2: exact joint step from K CREVs and per-cell activity files (2026-12-17)
+
+**Design.** `scantk hc --activity-regions --activity-replay PREFIX...` replaces
+GATK's AssemblyRegionIterator with `FileActivityRegionIterator`: activity at
+every interval position from the per-cell PL files (no pileups), GATK's
+BandPassActivityProfile and region rules, reads given to regions exactly as
+GATK does. Cross-cell downsampling (50 reads per start) is handled by
+`OverflowTracker` ahead of the downsampler: at a start with more than 50 reads,
+each sample with reads there is stale over their span, and its pileup column is
+rebuilt from the downsampled reads with AlignmentStateMachine (LIBS's per-read
+logic). Reads are pulled exactly as far as LIBS would have pulled them when
+each region is called (next covered position plus one look-ahead read), because
+the downsampler and QD jitter share GATK's random generator. Per-cell pass:
+`--activity-dump --activity-only --max-reads-per-alignment-start 0`.
+
+**Test** (b37 22:30,000,001-30,250,000, Gonzalez-Pena; per-cell dumps from
+BAMs, joint from K CREVs; baseline = joint `scantk hc` from BAMs).
+
+| | PTA (bulk + 10) | MDA (bulk + 10) |
+|---|---|---|
+| Records mmq1 / mmq60 | 656 / 591, identical to a baseline run | 558 / 508, identical |
+| Regions | identical | identical |
+| Sample-positions rebuilt (stale) | 1.5% / 1.1% | 0.06% / 0 |
+| Wall, baseline vs E2 | 509 s vs 497 s | 237 s vs 229 s |
+| Peak RSS, baseline vs E2 | 1.27 vs 1.37 GB | 1.24 vs 1.24 GB |
+| Max heap after GC | 728 vs 803 MB | 632 vs 547 MB |
+
+Per-cell activity pass: 12 s wall per cell (about 3 s CPU, the rest JVM
+start), peak RSS 0.49 GB; files 0.5 MB per threshold per cell for 250 kb.
+K CREVs (whole chr22): 23 s per sample, peak 600 MB.
+
+**Profile, PTA baseline (JFR, `e2/tools/prof.py`):** assembly 62.5% of CPU,
+realignment to best haplotype 11.3%, activity 12.9% (split 5.8%, combine 7.0%),
+PairHMM 5.5% (native), locus iteration 2.6%. E2 removes the split and locus
+iteration; its activity cost is the combine (6.0% PTA, 10.9% MDA). Sampled
+allocation about 280 GB per PTA run: assembly 53%, PairHMM 24%, realignment 11%.
+
+**Correction: not nondeterminism; K CREVs change the multi-sample merge order.**
+An earlier version of this entry blamed JFR. Grouped by input, every run is
+repeatable: all K-CREV runs (baseline and E2) give one output, and all BAM runs
+(scantk hc and stock GATK, with or without JFR) give another, the GATK one.
+Checks: 12 in-place re-calls of the site's region with shifted identity hashes
+(`--debug-region`) never changed; forced C1-only and C2-only JIT changed nothing.
+
+Cause: htsjdk's MergingSamRecordIterator merges the 11 inputs with
+SAMRecordCoordinateComparator (start, then strand, name, flags, MAPQ, mate,
+TLEN), but each BAM's order at tied starts does not follow that comparator. The
+merged order therefore depends on every record in each file. The K CREV drops
+duplicates and MAPQ-0 reads (GATK filters them only after the merge), so the
+merged order at tied starts changes: 31 swaps among 2,435 reads at 22:30159500-30160300.
+The 50-per-start downsampler keeps reads by input order, so different reads are
+kept: one read of DP and rank sums at 22:30159867 and 22:30212194. Merging BAMs
+filtered with `samtools view -F 1024 -q 1` reproduces the CREV order exactly.
+Every kept record decodes identical to the BAM except the dropped NH tag.
+
+Size of the dropped reads on chr22: 4.2% of records (bulk), 25.5-29.5% (PTA),
+11.6% (MDA). Kept as ghost records (name, flag, position, MAPQ, CIGAR, mate
+fields, TLEN, RG; no SEQ/QUAL/other tags): 7.2 MB for PTA C1 against its 166 MB
+CREV (+4.3%). Fix not yet chosen.
+
+## Ghost records in CREVs; E2 exact from K CREVs (2026-12-17)
+
+Joe chose ghost records. `crev make` now keeps the reads SCAN2 never uses
+(unmapped with a position, secondary, QC fail, duplicate, MAPQ 0) as ghosts:
+name, flags, position, MAPQ, CIGAR, mate fields, TLEN and RG; SEQ and QUAL `*`.
+Reads without a position are still dropped. Manifest `format_version` 2, with
+`reads.ghosts` and `reads.ghosts_kept`. Ghosts stay optional (Joe: keep them
+while exact output is the goal; after many approximations they may stop being
+worth it): `crev make --no-ghosts`, `scan2 --crev-no-ghosts` (warns with
+`--hc-input crev`). Depth, binned counts and count-cigars already exclude every
+ghost by flag or MAPQ.
+
+Size on the 21 chr22 CREVs: +0.8% bulk, +3.9-9.7% PTA, +3.9-9.2% MDA, +5.2%
+in all (interleaved ghosts compress worse than the 4.3% a separate file of them
+suggested for PTA C1).
+
+Checks: tests/crev/run.sh adds a merged-order check (the three test samples
+read at once through htsjdk equal the BAMs' records, ghosts included, in order).
+11-sample merge at 22:30159500-30160300: 0 of 2,435 reads out of order (31
+before). E2 on 22:30,000,001-30,250,000 from ghost CREVs, against scantk hc on
+the BAMs: PTA 656/591 records and MDA 558/508, identical at both thresholds,
+regions identical; PTA mmq60 also equals stock GATK.
+
+`scantk crev info [--json] FILE` prints the manifest, readable by default.
+
+## E3: joint step from W CREVs (2026-12-17)
+
+Principle (Joe): K CREVs exist only in the per-cell step; the joint step works
+from long-term storage (W CREVs) plus per-cell sidecars. E3 measures what W
+qualities cost at the joint step and whether assembly survives them.
+
+GATK 4.7 assembly uses base qualities only through Q >= 10 cuts (k-mer filter
+`qual >= minBaseQualityToUseInAssembly`; tail clipping at minBaseQualityScore - 1),
+which W/W0 levels (2 / 11 / strong) preserve. New: the region log records each
+region's haplotype count and an order-independent fingerprint (taken in NativePairHMM).
+
+Bulk + 10 PTA, 22:30,000,001-30,250,000, against exact (K CREVs; identical to the
+earlier BAM run). Chr22 CREVs for the set: K 2,518 MB, W0 695 MB, W 698 MB.
+`s` = regions from the per-cell activity sidecar (made from K).
+
+| | W0 / W | W0s / Ws |
+|---|---|---|
+| Region bounds same, mmq60 / mmq1 | 84.7% / 57.0% | 99.9% / 99.6% |
+| Same-bounds active regions with identical haplotype sets | 100% (727 / 490) | 100% (881 / 966) |
+| Records lost+gained, mmq60 / mmq1 | 1 / 10 | 1 / 1 |
+| Records with a GT change, mmq60 / mmq1 | 2.9% / 4.2% | 2.9% / 2.6% |
+| Cell genotypes changed, mmq60 / mmq1 | 18 / 31 of ~7,000 | 18 / 18 |
+| Per-cell AD unchanged / off by 1 / 2-5 / >5 (mmq60, Ws) | | 97.5% / 2.2% / 0.3% / 0 |
+
+W and W0 give the same results (W's exact insertion qualities buy nothing here).
+Changed genotypes are borderline calls: 35 of 36 in single cells, exact GQ
+mostly <= 6 (e.g. 1/1 vs 0/1 at AD 1,11 with AD unchanged). INFO annotations
+change at nearly every record (BaseQRankSum etc.), QUAL at ~43% (95th pct |dQUAL| ~25).
+Wall time and RSS about equal to exact (490-530 s, 1.2-1.35 GB).
+
+Conclusions: assembly is exact from W reads; regions are (nearly) exact with the
+activity sidecar (the few differences: stale positions rebuilt from W quals);
+what W loses lands in PairHMM likelihoods and quality-based annotations, mostly
+at low-GQ single-cell genotypes and one-read AD shifts. Script:
+scratchpad e3/tools/vcfcmp.py.
+
+## Two-phase design and E4 plan (2026-12-17)
+
+Governing goal (Joe, "extremely critical"): split `scantk hc` into a per-cell
+phase with full information (the BAM; no K CREV needed) and a joint phase on a
+cut-down source (likely W CREVs) plus optional sidecars. Push as much work as
+possible per cell. Purpose: (1) SCAN2 runs of 100s-1000s of cells, with rich
+sidecars for the best approximation of joint calling; (2) cross-sample panels
+from old data, where less fidelity is tolerated. Exact output (scantk_joint)
+is only the reference.
+
+Design:
+- Per cell (BAM): single-cell HC (assembly, PairHMM); writes per-site evidence
+  for its alleles, indel evidence windows, optionally the activity profile.
+- Joint (W CREVs + evidence): union of alleles; SNVs merged GVCF-style, with
+  targeted CREV rescoring for cells lacking evidence for an allele (fixes
+  GVCF's AD loss); indels reassembled (Joe: worth some performance), using
+  reads only from cells whose indel evidence window covers the site; all cells
+  scored against the new haplotypes; joint genotyping and annotation.
+- Indel evidence windows (Joe): kept only where they contain indels, stored in
+  the CREV as a tabix-indexed member; a panel bitmap (bins x cells) can skip
+  cells cheaply.
+
+E4a: GVCF + GenotypeGVCFs floor vs exact (SNVs and indels separately); indel
+window counts per cell per Mb under a few definitions, and cells kept per joint
+indel site. E4b: joint prototype, compared with exact step by step (floor,
++rescoring, +indel reassembly, +activity sidecar), with storage and joint cost.
+Also recorded in the plan doc's "Incremental calling" tab.
+
+## E4a: the GVCF floor and indel evidence windows (2026-12-17)
+
+Bulk + 10 PTA, 22:30,000,001-30,250,000; exact = scantk hc joint from K CREVs.
+Scripts (scratchpad): e4a/{gvcf.sh, joint.sh, events.sh}, e4a/tools/{indel_events.py, screen.py};
+vcfcmp.py gained --only snv|indel.
+
+Floor = per-cell stock GATK GVCF (BP_RESOLUTION, as gatk4_gvcf) + CombineGVCFs + GenotypeGVCFs, mmq60:
+
+| | SNVs | Indels |
+|---|---|---|
+| Records exact / floor | 430 / 421 | 161 / 156 |
+| Lost / gained / alleles changed | 24 / 15 / 0 | 13 / 8 / 38 positions |
+| Cell genotypes changed | 7.4% (mostly 0/1 -> ./.) | 16.9% (mostly 0/1 -> 0/0) |
+| Per-cell alt AD unchanged | 82.6% | 63.4% |
+
+SNV no-calls: a cell whose own run lacked the allele has only a NON_REF block,
+PL 0,0,X, so GenotypeGVCFs gives ./. GQ 0 even with alt reads (AD kept).
+Indels are worse: alleles differ at 38 of 161 positions (assembly context).
+Joint step cost: 24 s CPU vs 539 s exact (both mmq), about 22x less.
+Per-cell stock GATK: 312 + 361 s CPU for both mmq (not yet scantk-optimized).
+
+Indel evidence windows (mmq60; mmq1 similar, ~1.3-1.5x more windows):
+
+| Definition, pad 25 | Windows/Mb | KB/cell chr22 (zlib BED) | Alt-read cells kept | Sites with an alt cell kept | Cells kept/site (of 11) |
+|---|---|---|---|---|---|
+| A: any read with an indel | 1,091 | 262 | 93.9% | 97.5% | 8.4 |
+| B: same event in >= 2 reads | 441 | 108 | 73.2% | 96.9% | 6.2 |
+| B': events within 10 bp, >= 2 reads | 506 | 124 | 83.1% | 96.9% | 7.1 |
+| C: indel in the cell's own GVCF | 377 (region) | small | 69.6% | 98.1% | 5.9 |
+
+- Storage is negligible either way: A is ~0.4% of a cell's W CREV (~63 MB chr22).
+- 2-6 exact indel sites have alt reads but no CIGAR indel within 25 bp in any
+  cell (BWA soft-clips or mismatches; e.g. 30151315 in 9 cells + bulk); C (the
+  cell's own assembly) catches most of them. A union of A and C looks best.
+- Screening saves little at this test region's sites: 101 of 161 are germline
+  (in every cell). The saving is at rare/somatic indels and large panels.
+
+## E4b: joint-phase prototype from W CREVs (2026-12-17)
+
+Built from GATK machinery to measure accuracy first (scripts: scratchpad e4b/;
+new scantk hc --assembly-screen keeps only listed samples' reads in an assembly region).
+- Union: every alt allele in any cell's GVCF (1,290 positions at mmq60, 251 with indels).
+- Rescoring: per cell, stock HC on its W CREV at positions where its GVCF lacks a
+  union allele, --alleles union, --min-pruning 1e6 (no assembly), GVCF; patched into
+  the cell's GVCF; then CombineGVCFs + GenotypeGVCFs.
+- Indel intervals (union indels +-50 bp, 205 intervals, 23 kb): discovery from
+  screened cells' W reads (windows: any indel read or own GVCF indel, pad 25; 7.7 of
+  11 cells kept), then a scoring pass over all cells with the discovered alleles forced.
+
+Cell genotypes changed vs exact, mmq60 (mmq1 similar):
+
+| Step | SNV GT | Indel GT | Indel positions with changed alleles | Indel alt AD unchanged |
+|---|---|---|---|---|
+| (i) GVCF floor | 7.4% | 16.9% | 38 | 63% |
+| (ii) + targeted rescoring | 2.2% | 5.5% | 15 | 73% |
+| (iii) + indel reassembly, scoring with assembly pruned | 4.3% | 5.7% | 27 | 80% |
+| (iii) unscreened discovery | 4.7% | 5.6% | 26 | 80% |
+| diagnostic: scoring pass with full assembly | 1.7% | 1.1% | 28* | 94% |
+
+* mostly forced noise alleles at repeats (SCAN2 trims alleles no genotype carries)
+  and low-threshold SNVs forced into calls (62 gained SNVs).
+
+Findings:
+- Rescoring is the big win (the GVCF no-call fix).
+- Reassembly with forced alleles and no assembly in the scoring pass makes things
+  worse: each allele gets its own ref+1 haplotype, so reads carrying nearby phased
+  variants score badly (AD jumps >5 at SNVs inside intervals). With full haplotypes,
+  genotypes inside intervals come out close to exact. Next: reuse the screened
+  discovery's haplotypes (not alleles) to score all cells; needs a callRegion hook.
+- Screening costs no accuracy here (screened ~ unscreened).
+- The activity sidecar (--activity-replay with -L intervals) gave identical output;
+  unverified whether it engaged.
+- Cost is not representative: 11-22 separate JVMs; rescoring took 265-395 s CPU per
+  MAPQ vs 539 s for exact (both MAPQs). Each cell lacks most union alleles (970 of
+  1,290 positions) because every PTA cell's GVCF has its own noise alleles: rescoring
+  grows with cells x union, so the union must be filtered to supported alleles.
+
+## E4b v2: haplotype reuse at indels, filtered union, read-gated rescoring (2026-12-17)
+
+Changes (scripts in scratchpad e4b/, outputs e4b/v2/):
+- Haplotype reuse: `scantk hc --assembly-screen F --screen-assembly-only` leaves screened-out
+  cells' reads out of local assembly only; every cell is genotyped against the haplotypes.
+  Implemented by shadowing GATK 4.7's ReadThreadingAssembler (one marked line; scantk's jar
+  precedes GATK's on the classpath) with a ThreadLocal read screen (ScantkAssemblyScreen).
+  With no screen set, output is byte-identical to the unshadowed run.
+- Union filter: a GVCF lumps all non-reference reads, so GVCF-only rules are either lossy or
+  keep 82-85%. With a W-CREV pileup (samtools mpileup through the crev plugin, BQ >= 10):
+  keep an allele if its finding cells' PL0 sum >= 10 or another cell has >= 1 read showing
+  the same allele. Lossless here (0 of 639 / 714 exact alleles lost) but keeps 88%: PTA
+  noise alleles have real, often recurrent reads; exact calling rejects them only at QUAL 30.
+- Read-gated rescoring: a lacking cell is rescored only where its pileup shows the allele
+  (otherwise its GVCF block already genotypes it correctly). Rescored (cell, position) pairs
+  fall to 23-25%; per cell 970 -> 194 positions (562 -> 74 outside indel intervals).
+  Rescoring now grows with cells that show an allele, not cells x union.
+
+Cell genotypes changed vs exact (mmq60; mmq1 similar):
+
+| Step | SNV GT | SNV alt AD unchanged | Indel GT | Indel positions with changed alleles | Indel alt AD unchanged |
+|---|---|---|---|---|---|
+| (i) GVCF floor | 7.4% | 82.6% | 16.9% | 38 | 63.4% |
+| (ii) v1 rescoring (all lacking cells) | 2.2% | 84.2% | 5.5% | 15 | 73.2% |
+| (ii) v2 read-gated rescoring | 2.7% | 82.3% | 9.5% | 24 | 70.2% |
+| (iii) v2 + indel reassembly with haplotype reuse (screened) | 2.1% | 85.2% | 1.2% | 4 | 93.8% |
+| (iii) same, unscreened assembly | 2.1% | 85.3% | 1.1% | 3 | 93.9% |
+
+- Read-gated rescoring alone is weaker at indels (pileup allele matching of indels is
+  approximate), but reassembly covers indels, so (iii) beats v1 everywhere.
+- Screening again costs no accuracy, and here saves no CPU (7.9 of 11 cells kept;
+  most indel sites are germline).
+- Joint CPU per MAPQ (mmq60): rescoring 143 s (11 JVMs), merge 32 s, indel intervals 91 s,
+  pileups ~55 s: about 320 s, vs 539 s for exact at both MAPQs. Still JVM- and
+  tool-overhead dominated; not yet a cost result. A cost test needs a lean single-process
+  joint step and more cells.
+
+## Lean joint step: `scantk combine` (2026-12-18)
+
+`scantk combine` (ScantkCombine; first named `scantk joint`, renamed because the exact path is
+`--gatk scantk_joint`) does the E4b v2 joint phase in one JVM per MAPQ: candidates from the
+per-cell GVCFs, one pileup pass over all W CREVs, the read-gated allele filter, in-process
+rescoring (one single-sample HC engine per cell, forced union alleles, `--min-pruning 1000000`,
+BP_RESOLUTION, records patched into the cell's GVCF stream), screened indel reassembly (one
+multi-sample HC engine over the indel intervals, assembly from screened cells only, QUAL >= 30
+calls replace the merge inside), and GATK's GenotypeGVCFsEngine + ReferenceConfidenceVariantContextMerger
+in process elsewhere. HC arguments are parsed from `--hc-args` with barclay into
+HaplotypeCallerArgumentCollection and AssemblyRegionArgumentCollection.
+
+Checks:
+- Without `--cell-reads` it is CombineGVCFs + GenotypeGVCFs: 627/627 records equal in QUAL, GT,
+  AD, DP at mmq1; 576/577 at mmq60 (22:30085166, a homopolymer multi-allelic indel, keeps one
+  extra low-AC allele; CombineGVCFs merges twice, combine once). Inputs are merged in sample-name
+  order and a cell's new record replaces its earlier overlapping ones, as CombineGVCFs does.
+- 11 cells, 250 kb: equals the E4b v2 prototype except 2 of ~7,000 cell genotypes per MAPQ.
+  Fixed on the way: the prototype's pileup support check sent SNVs at positions with a longer
+  REF (a co-located deletion) to the indel-read count.
+- e2e (CI) now also checks one cell's GVCF from one `scantk hc` pass against `gatk
+  HaplotypeCaller -ERC BP_RESOLUTION` at MAPQ 60 and 1: identical.
+
+### Cost test: bulk + 10 PTA + 10 MDA, 22:30,000,001-31,000,000 (4 x 250 kb)
+
+| | CPU (s) | Notes |
+|---|---|---|
+| Exact (`scantk hc` joint on the BAMs, both MAPQs in one pass) | 6,368 | regions 1,351 / 2,431 / 1,828 / 758; peak RSS <= 0.95 GB |
+| Per-cell phase (`scantk hc` GVCF, both MAPQs, 21 cells) | 1,314 | mean 63 s per cell per Mb with 8 at once; 44-61 s alone |
+| `scantk combine` (both MAPQs, 4 regions) | 2,763 | mmq60 1,095 + mmq1 1,668; peak RSS 1.8-2.8 GB (-Xmx3000M) |
+
+- Region 1 is the 11-cell test region: exact 539 s (11 cells) -> 1,351 s (21 cells), 2.5x for 1.9x cells.
+- Two-phase total 4,077 s vs exact 6,368 s (1.6x). `combine` alone costs 2.1x the per-cell phase.
+- Accuracy vs exact, cell genotypes changed at shared records: SNV 1.75% (mmq60) / 2.16% (mmq1),
+  indel 0.53% / 0.91%; records lost/gained SNV 116/80 of 1,872 (mmq60), indel 18/15 of 954.
+- Per 250 kb: union alleles 1,800-3,000, lacking positions per cell 160-440, indel intervals
+  250-350 with 9-14 of 21 cells kept for assembly.
+
+### Profiles (JFR; Java samples plus native samples inside NEON PairHMM and compression)
+
+`scantk combine`, all 8 runs (shares of sampled CPU):
+
+| Stage | Share | Inside |
+|---|---|---|
+| Indel intervals | 76.4% | PairHMM 67.2%, assembly 3.2%, isActive 2.4%, realignment 1.5% |
+| Rescoring | 18.6% | PairHMM 8.3%, assembly 2.7%, GVCF reading 1.8%, realignment 1.3%, ref-conf model 1.0% |
+| Pileup, candidates, filter, GenotypeGVCFs | 4.8% | mostly GVCF reading |
+
+The joint step is dominated by PairHMM at indel intervals: every cell's reads are scored against
+the reassembled haplotypes, even cells whose own GVCF already holds the allele (most intervals are
+germline or noise indels). Assembly is only 6%.
+
+Per-cell `scantk hc` GVCF, 1 Mb, run alone:
+
+| Cell | CPU (wall) | Assembly | PairHMM | Ref-conf model | GVCF writing | Other |
+|---|---|---|---|---|---|---|
+| Bulk | 53 s (33 s) | 24.8% | 17.4% | 25.2% | 8.1% | pileups 6.5%, callRegion other 5.6% |
+| PTA C1 | 61 s (39 s) | 33.8% | 28.0% | 13.2% | 5.1% | annotations 4.5%, realignment 4.2% |
+| MDA C1 | 44 s (24 s) | 26.9% | 24.7% | 17.1% | 10.9% | callRegion other 4.0% |
+
+Sampled CPU is only 14-23 s of the 44-61 s: the rest is JIT compilation, GC and JVM startup, which a
+1 Mb run does not amortize. So 63 s/Mb overstates the per-cell cost; the steady-state rate
+needs a longer run.
+
+## Accuracy ceiling of scantk hc + combine: K/W x reassembly scope (2026-12-18)
+
+New `scantk combine` knobs: `--no-read-gate` (rescore wherever a cell's GVCF lacks a union
+allele) and `--reassembly-scope indel|lacking|all` (where joint reassembly with every cell
+genotyped replaces the GVCF merge: union indels; also union sites where some cell lacks an
+allele, +-50 bp; the whole interval). Rescoring now skips positions inside reassembly intervals
+(their merge output was discarded anyway); default output unchanged at both MAPQs.
+
+Bulk + 10 PTA, 250 kb, against exact; "max" = `--no-read-gate --min-finder-pl 0 --no-screen`.
+Cell genotypes changed at shared records (SNV / indel); combine CPU per MAPQ.
+
+| Setting | mmq60 SNV | mmq60 indel | mmq1 SNV | mmq1 indel | CPU mmq60 / mmq1 |
+|---|---|---|---|---|---|
+| Defaults (W, indel scope, read gate, screened) | 2.06% | 1.17% | 2.11% | 1.42% | 115 / 166 s |
+| max, W, scope indel | 1.72% | 1.17% | 1.43% | 1.36% | 165 / 207 s |
+| max, W, scope lacking | 0.47% | 1.11% | 0.43% | 1.13% | 166 / 230 s |
+| max, W, scope all | 0.21% | 0.46% | 0.31% | 0.78% | 280 / 374 s |
+| max, K, scope indel | 1.66% | 0.75% | 1.37% | 0.82% | 173 / 212 s |
+| max, K, scope lacking | 0.26% | 0.69% | 0.27% | 0.53% | 165 / 255 s |
+| max, K, scope all | 0 (identical) | 0 | 0 | 0 | 291 / 378 s |
+| E3 joint HC from W + activity sidecar | 0.21% | 0.46% | 0.15% | 0.52% | |
+
+- K + scope all is record-for-record identical to exact (591 and 656 records). Not guaranteed in
+  general (combine merges cells in sample-name order, not the pipeline's -I order, and does not
+  replay GATK's random state), but here the differences never came into play. W + scope all is
+  identical to E3's joint run from W.
+- Reassembly scope is the knob that matters: SNV changes 1.7% -> 0.3% -> 0 (K) as it widens.
+  The SNV gap at scope indel is the GVCF merge itself (per-cell haplotypes and regions).
+- Scope lacking costs no more than max at scope indel (rescoring is replaced by reassembly; 562 /
+  619 intervals instead of ~200) and cuts SNV changes 4-5x. Its CPU is all reassembly PairHMM,
+  which proposal A (score only lacking cells) targets.
+- W vs K adds ~0.2% SNV and ~0.3-0.6% indel at every scope. The activity sidecar helps W at
+  mmq1 (combine does not use it yet).
+- Read gate, finder filter and screening together cost 0.3-0.7% SNV and nothing at indels.
+
+## Proposal A (score only lacking cells against pooled haplotypes) and B (QUAL bound) (2026-12-18)
+
+Built: `--reassembly-genotyping joint|patch` (named `all|lacking` when first built) and `--min-qual-bound N` (+ `--qual-bound-read-phred`, 45).
+`patch`: the multi-sample engine only assembles (the shadowed assembler records each region's
+haplotypes and returns the reference alone, so no PairHMM); each cell lacking a union allele in a
+region is then genotyped alone (BP_RESOLUTION, union alleles forced) against the recorded haplotypes
+over the same region spans, and its records at the lacking positions are patched into the GVCF merge.
+Padded spans matched in every case (0 misses).
+
+Bulk + 10 PTA, 250 kb, W CREVs, against exact; cell genotypes changed SNV / indel, combine CPU:
+
+| Setting | mmq60 | mmq1 | CPU mmq60 / mmq1 |
+|---|---|---|---|
+| defaults (scope indel, joint reassembly) | 2.06% / 1.17% | 2.11% / 1.42% | 115 / 166 s |
+| defaults + A (patch) | 2.30% / 6.70% | 2.33% / 6.12% | 126 / 155 s |
+| max, scope lacking, joint genotyping | 0.47% / 1.11% | 0.43% / 1.13% | 166 / 230 s |
+| max, scope lacking + A (patch) | 0.70% / 1.49% | 0.56% / 2.09% | 255 / 338 s |
+| max, scope all + A (patch, K) | 0.48% / 0.68% | 0.46% / 1.31% | 378 / 457 s |
+| defaults + B (30) | 2.04% / 1.18% | 2.09% / 1.42% | 127 / 168 s |
+| max, scope lacking + B (30) | 0.47% / 0.94% | 0.43% / 1.24% | 155 / 235 s |
+
+- A is slower and less accurate. Nearly every cell lacks some union allele in nearly every region
+  (5,600 single-cell scorings over ~560 regions at max settings; ~1,000 over ~200 even with the
+  read gate), so A does about as much PairHMM as joint genotyping, plus per-cell reference-confidence
+  work. Scoring without the forced union alleles changed neither cost nor accuracy (tested, removed).
+- A loses accuracy at indels (6.7% vs 1.2% at defaults): cells that hold the allele keep their own
+  GVCF representation of nearby indels, and the merge mixes representations that joint
+  reassembly would unify.
+- The joint step's PairHMM is not duplicated work: it scores reads against pooled haplotypes the
+  per-cell step never saw. Cutting it needs fewer regions or fewer reads per region, not fewer cells.
+- B at 30 drops 40-290 alleles per run; accuracy unchanged within noise, CPU change small (-7% at
+  max/scope lacking mmq60, noise elsewhere).
+- Both left as knobs, off by default.
+
+## Where joint-reassembly PairHMM work goes (2026-12-18)
+
+`scantk combine --diagnostics FILE` (output unchanged) writes, per assembled region and cell: non-ref
+haplotypes, their events, haplotype bases, reads and read bases, and the reads overlapping an event
+(+-1 bp). An observe mode of the assembler hook builds the event maps. Analysis: grid/tools/diag.py
+in the scratchpad (not committed). Work proxy: read bases x haplotype bases (before HC's trimming).
+Bulk + 10 PTA, 250 kb, W CREVs, defaults (194-220 regions) and max/scope lacking (577-648 regions).
+
+- Reads overlapping no haplotype difference: 24-30% of reads, 16-19% of PairHMM work.
+- Haplotypes per region: regions with more than 64 non-ref haplotypes (about a third of regions)
+  carry 80-92% of the work; 15 (defaults, mmq60) to 126 (scope lacking, mmq1) regions hit GATK's
+  cap of 128. Regions with up to 32 haplotypes are about half of all regions and 4-9% of work.
+  One individual has at most 2 germline haplotypes per region plus rare somatic ones.
+- Cell screens from the cell's own GVCF over the region (skipped share of work; skipped cells that
+  exact genotypes non-ref, of ~1,300-2,900):
+  - no variant record: 31-45% of work; 190-390 missed;
+  - no variant record and non-ref AD <= 1: 7-14%; 70-200 missed;
+  - no variant record and non-ref AD == 0: <1%; 0-2 missed;
+  - no variant record and min GQ >= 20: 18-22%; 1-3 missed;
+  - all three: 5-9%; 1-2 missed.
+- Native PairHMM (option 3): already NEON, 4 haplotypes per pass, double precision, bit-identical to
+  GATK's Java. Further speed means giving that up: single precision with double fallback (GATK's Intel
+  path; ~2x lanes) and fused multiply-add.
+
+## Haplotype cap, identical-haplotype skipping, GQ cell screen (2026-12-18)
+
+New `scantk combine` knobs (all for joint reassembly):
+- `--max-haplotypes N` (128 = HaplotypeCaller's default): haplotypes taken per assembly graph. Calls
+  from joint reassembly now carry INFO `SCANTK_NHAP` (non-ref haplotypes assembled in the region)
+  and `SCANTK_HAPCAP` (the region reached N), for filtering.
+- `--skip-identical-haplotypes` (approximation; scantk's native PairHMM only, so not on x86 where
+  GATK's AVX PairHMM is kept): a read is not scored against a haplotype identical to the reference
+  haplotype over the read +-10 bp; it gets the reference likelihood times len(ref)/len(hap).
+  Positions come from the likelihood matrix's reads (the PairHMM's processed copies are unaligned).
+- `--screen-ref-gq G`: a cell whose GVCF has no variant record and GQ >= G throughout an assembly
+  region feeds assembly but is left out of PairHMM; its genotype in that region's calls is 0/0 with
+  PL/GQ/DP/AD from its GVCF reference record; AC/AN/AF recomputed.
+
+Bulk + 10 PTA, 250 kb, W CREVs, against exact (cell GTs changed SNV / indel), combine CPU (8 runs
+at once, so CPU totals only):
+
+| Setting | mmq60 | mmq1 | CPU mmq60 / mmq1 |
+|---|---|---|---|
+| defaults | 2.06 / 1.17% | 2.11 / 1.42% | 120 / 171 s |
+| + cap 32 | 2.07 / 1.35% | 2.11 / 1.62% | 90 / 117 s |
+| + cap 16 | 2.10 / 1.41% | 2.17 / 1.98% | 83 / 111 s |
+| + cap 8 | 2.14 / 2.14% | 2.18 / 2.55% | 78 / 94 s |
+| + skip identical | 2.06 / 1.17% | 2.11 / 1.42% | 110 / 150 s |
+| + GQ screen 20 | 2.06 / 1.23% | 2.11 / 1.62% | 135 / 161 s |
+| max, scope lacking | 0.47 / 1.11% | 0.43 / 1.13% | 161 / 244 s |
+| + cap 32 | 0.50 / 1.46% | 0.43 / 1.44% | 117 / 144 s |
+| + cap 16 | 0.54 / 1.41% | 0.52 / 1.85% | 111 / 116 s |
+| + skip identical | 0.47 / 1.17% | 0.43 / 1.18% | 164 / 200 s |
+| + GQ screen 20 | 0.47 / 1.17% | 0.43 / 1.34% | 200 / 242 s |
+
+- Cap: 32 cuts combine CPU 25-41% for +0.0-0.03% SNV and +0.2-0.35% indel changes; 16 cuts 31-52%.
+  At the default 128, 17 calls (defaults, mmq60) carry SCANTK_HAPCAP.
+- Skip identical: 27-31% of read-haplotype pairs skipped (GATK trims regions to ~40-230 bp around
+  the variants first, so fewer than the pre-trim estimate); output unchanged except +0.05% indel
+  at max/mmq1; CPU -8 to -18% (noisy).
+- GQ screen: 40-45% of cell-regions screened, accuracy about unchanged, but CPU went up 12-24%:
+  per-region GVCF queries (11 cells x every region, and per call for screened cells) cost more
+  than the PairHMM saved. Needs the GVCF records held in memory (they are already read in stage 1)
+  before it can pay; not done.
+- A bug found and fixed on the way: the skip path multiplied a near-2^1020 sum before dividing.
+
+### GQ screen fix and all three knobs together (2026-12-18)
+
+The screen now reads each cell's GVCF forward once per interval (a cursor; assembly regions come in
+order) instead of an index query per region and per call. Output unchanged (8 runs identical).
+
+| Setting (W, 11 cells, 250 kb) | mmq60 SNV / indel | mmq1 SNV / indel | CPU mmq60 / mmq1 |
+|---|---|---|---|
+| defaults | 2.06 / 1.17% | 2.11 / 1.42% | 120 / 171 s |
+| + GQ screen 20 | 2.06 / 1.23% | 2.11 / 1.62% | 122 / 156 s |
+| + cap 32 + skip | 2.07 / 1.35% | 2.11 / 1.62% | 86 / 106 s |
+| + cap 32 + skip + screen | 2.07 / 1.41% | 2.11 / 1.83% | 86 / 108 s |
+| + cap 16 + skip + screen | 2.10 / 1.47% | 2.17 / 2.14% | 77 / 96 s |
+| max, scope lacking | 0.47 / 1.11% | 0.43 / 1.13% | 161 / 244 s |
+| + GQ screen 20 | 0.47 / 1.17% | 0.43 / 1.34% | 168 / 214 s |
+| + cap 32 + skip | 0.50 / 1.52% | 0.43 / 1.50% | 116 / 116 s |
+| + cap 32 + skip + screen | 0.50 / 1.57% | 0.43 / 1.71% | 108 / 128 s |
+| + cap 16 + skip + screen | 0.54 / 1.52% | 0.51 / 2.07% | 96 / 111 s |
+
+- All three at cap 32: combine CPU -28 to -48%; SNV changes +0.00-0.03%, indel +0.24-0.58%.
+- The screen still saves little (-12% to +4% alone; within noise on top of cap + skip) and costs
+  +0.06-0.21% indel. Cap and skip carry the savings.
+
+### Overnight scaling run (started 2026-12-18 03:17)
+
+Joe asked for a ~6 h wall run, not all of chr22 ("full chr22 would be overkill").
+
+- Region 22:21,000,001-31,000,000 (10 Mb, includes the 1 Mb l5 region) in 20 chunks of 500 kb.
+- Cell sets ov/sets/5 (bulk + PTA C1-2 + MDA C1-2), 11 (bulk + C1-5 of each), 21 (all).
+- Per-cell scantk hc once per cell over the whole 10 Mb (steady-state rate), MAPQ 1 + 60 in one pass;
+  exact (scantk hc joint) per chunk per set; combine per chunk per set, defaults and maxc
+  (max accuracy: scope lacking, no read gate, finder PL 0, no screen, cap 32, skip), MAPQ 60 and 1.
+- Frozen build 4a5bad3 in scratchpad ov/scantk so later builds cannot change it; 10 jobs at a time.
+  CPU totals (user+sys) are the cost measure.
+
+### MAPQ 1 as FORMAT fields of the MAPQ 60 output (2026-12-18)
+
+Goal (Joe): drop the separate MAPQ 1 calling; record MAPQ 1 AD/DP in the MAPQ 60 output; in combine,
+MAPQ 1 reads are scored by PairHMM, never assembled.
+
+Findings that shaped it:
+- r-scan2 uses only the bulk's MAPQ 1 alt count (annotate_gatk_lowmq -> balt.lowmq -> lowmq.test,
+  bulk.lowmq rescue filter). Cells' MAPQ 1 columns are unused.
+- GATK HaplotypeCaller drops reads below --mapping-quality-threshold-for-genotyping (default 20)
+  before genotyping and re-adds them for annotations with no likelihoods, so they count in neither
+  AD nor DP (DP is the informative-read count). The reference model filters them too. "MAPQ 1"
+  AD/DP have always been MAPQ >= 20 counts; MAPQ 1-19 reads only shape activity and assembly.
+
+Design:
+- ScantkLowMq (package haplotypecaller) plus a shadowed HaplotypeCallerGenotypingEngine with one
+  hook after makeAnnotatedCall. Around each engine call scantk sets the region's reads with MAPQ
+  [n, call MAPQ). They go through the engine's own steps (finalizeRegion, trim to the genotyping
+  region = the trimmed haplotypes' extent, stub and genotyping-MAPQ filters, PairHMM with
+  filterPoorly, realignment to the best haplotype) and their informative best-allele counts are added
+  to AD/DP as AD_MMQn/DP_MMQn. Reference records get the reference model's ref/non-ref counts of
+  those reads (realigned reads inside the genotyping window when the region has calls, else the
+  region's unrealigned reads, as GATK does).
+- scantk hc --minimum-mapping-quality 1 --call-mmq 60: one engine at 60; a filtered tee branch
+  (copies only MAPQ 1-59 reads) feeds the hook. --low-mmq-scoring-min overrides the 20.
+- scantk combine --mmq 60 --low-mmq 1: rescoring and joint reassembly get the hook (reads from a
+  second data source per input, streamed forward: a query on the source an AssemblyRegionIterator
+  reads ends its stream, and per-region queries doubled the cost). GVCF-genotyped sites run
+  GenotypeGVCFs a second time with AD_MMQn/DP_MMQn swapped into AD/DP, so GATK's own allele
+  remapping carries them; random state restored around it (QD jitter).
+
+Results (250 kb, 22:30,000,001-30,250,000):
+- hc, bulk and PTA C1: masked output identical to GATK HaplotypeCaller at MAPQ 60 (250,000
+  records). Against GATK at MAPQ 1: variant records AD identical 327/329 (bulk), 326/358 (PTA);
+  reference positions 99.94% / 99.3% identical; bulk non-ref presence differs at 3 of 249,655.
+  Remaining differences: regions active only with MAPQ 1-19 reads (MAPQ 1 run realigns/filters
+  there), which needs low-MAPQ assembly to reproduce, ruled out by design.
+- combine, 11 cells, W, defaults: masked output identical to the --mmq 60 run (590 records).
+  CPU 162 s vs 139 + 193 s for the two separate runs (-51%).
+- Bulk MAPQ 1 alt count vs exact MAPQ 1 calling (523 shared sites): alt > 0 agrees 513 (new) vs
+  514 (separate MAPQ 1 combine); identical counts 480 vs 494; off by 2+ 10 vs 1 (to inspect).
+- Joe (2026-12-18): next, MAPQ 1 only in the bulk's hc run; in combine, compute the bulk's
+  AD_MMQ1 by PairHMM wherever it is not known (assembly cost to be designed first).
+
+Large run: frozen build 2f27394 in scratchpad m1/scantk; per-cell hc --call-mmq 60 for 21 cells over
+the overnight 10 Mb, then combine --low-mmq 1 per chunk, defaults and maxc, 3 jobs at a time.
+
+Large run results so far (10 Mb, 21 cells; the overnight run's outputs as baseline):
+- Per-cell hc --call-mmq 60: masked output identical to the overnight MAPQ 60 GVCF for all 21 cells
+  (10,000,000 records each, 0 differ). Against the MAPQ 1 GVCF: bulk reference AD identical 99.73%,
+  alt > 0 agrees 99.96%; bulk variant AD identical 14,662/15,122. PTA cells 98.6-99.0% reference AD
+  identical, MDA 99.3-99.8%. CPU 4,865 s for 21 cells vs 9,941 s for the two-output build (machine
+  heavily loaded by the overnight run, so timings are noisy).
+- combine --low-mmq 1, defaults: masked output identical to the overnight MAPQ 60 combine in
+  chunks 1-10 (the ones finished then). CPU there 4,622 s vs 3,578 s for MAPQ 60 alone.
+
+### Overnight results (finished 2026-12-18 09:43; 300/300 jobs exit 0)
+
+10 Mb (22:21-31 Mb), CPU = user + sys summed over chunks. The machine was oversubscribed for part of
+the run (the no-separate-MAPQ 1 run beside it, load up to ~55 on 12 cores), so CPU is noisy.
+
+| | exact (hc joint) | combine def, 60 + 1 | combine maxc, 60 + 1 |
+|---|---|---|---|
+| 5 cells | 6,131 s | 1,263 + 2,068 = 3,331 s | 1,367 + 1,923 = 3,290 s |
+| 11 cells | 28,009 s | 3,412 + 6,478 = 9,889 s | 3,394 + 5,398 = 8,792 s |
+| 21 cells | 102,508 s | 9,708 + 18,145 = 27,852 s | 8,807 + 14,688 = 23,494 s |
+
+Per-cell hc: 473 s/cell (two outputs), 232 s/cell with --call-mmq 60. Peak RSS: hc 1.5 GB,
+exact 1.6 GB, combine up to 3.1 GB at 21 cells (-Xmx3000M).
+Exact grows ~n^2 (3.7-4.6x per doubling); combine ~n^1.5 (2.7-2.8x).
+21 cells, everything: exact 102.5k s vs per-cell hc + single-run combine 4.9k + 12.7k (def) or
+11.0k (maxc) = 17.6k / 15.8k s (5.8-6.5x less).
+
+Accuracy vs exact (cell genotype changes):
+| | SNV def / maxc | indel def / maxc |
+|---|---|---|
+| 5, mmq60 | 2.16 / 0.19% | 0.37 / 0.33% |
+| 11, mmq60 | 2.26 / 0.32% | 0.51 / 0.50% |
+| 21, mmq60 | 2.05 / 0.32% | 0.62 / 0.68% |
+| 5, mmq1 | 2.19 / 0.35% | 0.50 / 0.43% |
+| 11, mmq1 | 2.53 / 0.57% | 0.72 / 0.80% |
+| 21, mmq1 | 2.49 / 0.64% | 0.94 / 1.18% |
+
+Single-run MAPQ 1 (21 cells): combine --low-mmq 1 masked output identical to the MAPQ 60 combine
+(def 29,506 and maxc 29,478 records, 0 differ). CPU 12,727 s (def) / 10,965 s (maxc) vs 27,852 /
+23,494 s for the two runs (-54%). Bulk MAPQ 1 alt > 0 vs exact on the same sites: def 1.06%
+disagree (separate MAPQ 1 combine 0.79%), maxc 0.21% (separate 0.08%). Alt count identical
+def 91.2% (93.4%), maxc 94.0% (96.2%). The gap is regions where only MAPQ 1-19 reads make GATK
+assemble or realign (by design not assembled).
+
+### Defaults + cap 32 + skip at 10 Mb, 21 cells (2026-12-18)
+
+combine --mmq 60 --low-mmq 1 --max-haplotypes 32 --skip-identical-haplotypes on the single-run GVCFs
+(m1/big, setting "cs"). Ran on a quiet machine; def and maxc ran overnight under heavy load.
+
+| Setting | CPU | indel stage | SNV GT chg | indel GT chg | bulk MAPQ 1 alt>0 vs exact |
+|---|---|---|---|---|---|
+| def | 12,727 s | 11,156 s | 2.05% | 0.62% | 1.09% |
+| def + cap 32 + skip | 6,783 s | 4,375 s | 2.06% | 0.75% | 1.11% |
+| maxc (max + cap 32 + skip) | 10,965 s | 10,295 s | 0.32% | 0.68% | 0.22% |
+
+Bulk MAPQ 1 disagreements concentrate at GVCF-merged SNV sites where the bulk GVCF lacks the allele
+(227 of 270 for def; 0 of 10,057 where the bulk GVCF has it). There, the bulk reference record's
+non-ref pileup count misses 12 of 646 exact alt>0 sites vs 129 for the GenotypeGVCFs remapping.
+
+### combine defaults: cap 32 + skip (2026-12-18)
+
+Joe: defaults + cap + skip is the direction; make it the default, keep the accurate settings
+available. --max-haplotypes now defaults to 32 and --skip-identical-haplotypes to true.
+Most accurate: --max-haplotypes 128 --skip-identical-haplotypes false (plus, for max accuracy,
+--reassembly-scope lacking --no-read-gate --min-finder-pl 0 --no-screen).
+Checked on 11 cells, 250 kb, --low-mmq 1: no flags == old build with explicit cap 32 + skip;
+--max-haplotypes 128 --skip-identical-haplotypes false == old defaults (records identical).
+
+### combine --gatk-accuracy default|max (2026-12-18)
+
+Joe asked for presets that set the accuracy options together. default: --reassembly-scope indel,
+read gate on, --min-finder-pl 20, indel-interval screen on, --max-haplotypes 32,
+--skip-identical-haplotypes true. max: lacking, gate off, 0, screen off, 128, false. Any of those
+options given on its own overrides the preset (the options are null until given); the effective
+values are logged. Checked on 11 cells, 250 kb: default == previous defaults; max == old build with
+the six options given; max + --max-haplotypes 32 --skip-identical-haplotypes true == old maxc;
+--no-screen alone == old build with it; a bad preset is refused.
+
+### Ghosts off by default (2026-12-18)
+
+Joe: --no-ghosts is the production default; ghosts are only for work that must stay exact. They
+keep their value later: e.g. once happy with pipeline v2.1, a new feature on top of it that must
+preserve 2.1's output would use ghost CREVs for optimization and testing.
+`crev make` now writes no ghosts unless --ghosts (--no-ghosts still accepted); the pipeline's
+--crev-ghosts keeps them (--crev-no-ghosts still accepted; crev_ghosts defaults to false), and
+--hc-input crev without --crev-ghosts warns. tests/crev and tests/e2e make their CREVs with --ghosts
+(they check exact order and output); tests/crev also checks that the default keeps none. Both pass.
+
+## Realigned Gonzalez-Pena chr22 and CREV size by MAPQ cutoff (2026-12-18)
+
+All 21 chr22 BAMs realigned with bwa mem 0.7.19 to hs37d5 + Picard MarkDuplicates (`pena2/align.sh`;
+pairs paired-end, unpaired reads and reads without their mate single-end); no failures. Reads MAPQ 60
+after realignment (of reads CREVs keep or would ghost): bulk 88.7%, PTA 90.9%, MDA 90.1% (MDA was
+~40% with the submitters' alignment). The original SRA-aligned BAMs were then deleted (Joe's OK).
+
+W CREVs of whole chr22 at MAPQ cutoffs (mean MB; change vs cutoff 1 without ghosts). Ghost versions
+keep reads below the cutoff as ghosts (made by flagging them QC-fail), as exactness work would need.
+
+| | cutoff 1 | 20 | 40 | 60 |
+|---|---|---|---|---|
+| Bulk, no ghosts | 25.9 | 24.9 (-4.0%) | 23.9 (-7.6%) | 23.1 (-10.8%) |
+| Bulk, ghosts | 37.8 (+46%) | 37.6 | 37.1 | 36.8 (+42%) |
+| PTA (10), no ghosts | 56.3 | 55.4 (-1.5%) | 53.9 (-4.3%) | 51.8 (-7.9%) |
+| PTA, ghosts | 67.7 (+20%) | 67.5 | 66.7 | 65.5 (+16%) |
+| MDA (10), no ghosts | 32.4 | 31.9 (-1.6%) | 31.2 (-3.9%) | 29.8 (-8.1%) |
+| MDA, ghosts | 36.6 (+13%) | 36.7 | 36.5 | 36.1 (+11%) |
+
+So on properly aligned data a MAPQ cutoff saves at most ~8-11% (cutoff 60); turning ghosts off saves
+more (13-46%), which is already the default. Scripts: `crevq/one.sh`.
+
+## Umbreit et al. 2020 RPE-1 data (started 2026-12-18)
+
+PRJNA602546 (ENA run table: `umbreit/ena.tsv`). 82 single cells (40 bridge daughters in 20 sister
+pairs, 12 granddaughters in 3 quartets, 10 micronucleated G2 mothers, 20 micronucleus daughters in 10
+pairs; NovaSeq ~30x and HiSeq 4-15x) for scaling `combine`. SRA holds them aligned (bwa mem 0.7.12, hg38
++ sponge). Region dumps from SRA are too slow (~6 min per Mb per cell, ~100 s with 8 streams), so
+`umbreit/get.sh` downloads each run's .sra from the NCBI S3 mirror (~50-65 MB/s; ~1 TB in all),
+extracts chr22 with a local sam-dump, deletes the .sra and realigns (`umbreit/align.sh`: bwa mem 0.7.19,
+Broad hg38 alt-aware, MarkDuplicates, keep chr22). Bulk (decision): the deep Bridge Population 5a bulk is
+a 160 GB file, too big for this disk, so the bulk is a pool of the HiSeq bulks of populations 1a, 2b, 4b
+(~39x); each population's clonal mutations sit at ~1/6 VAF in it. Mechanical daughters (~4x) and the
+Zhang-era cells are left out.
+
+## New baseline inputs on the realigned Gonzalez-Pena BAMs (2026-12-18)
+
+In `p2/` (scratchpad), frozen build b6b71be (`p2/scantk`), all at `nice 10` beside the Umbreit download:
+- indel events, whole chr22, 21 cells (`p2/events.sh`, as e4a): 1.30M event lines in all;
+- W CREVs without ghosts, whole chr22: the cutoff-1 CREVs of the MAPQ-cutoff run, linked (`p2/crev/`);
+- per-cell GVCFs over the overnight 10 Mb (22:21-31 Mb), every cell `--call-mmq 60` (AD_MMQ1/DP_MMQ1
+  kept for cells too: Joe decided 2026-12-18 not to drop them, as they may be useful downstream).
+  CPU (user+sys) per cell: bulk 153 s, PTA mean 275 s, MDA mean 188 s; peak RSS <= 1.09 GB. (Machine
+  shared with the download, so timings are indicative only.)
+- exact joint baseline, bulk + 10 PTA, 22:30,000,001-30,250,000, MAPQ 1 + 60 in one pass: 623 s CPU,
+  0.80 GB; 640 records at MAPQ 1, 625 at MAPQ 60.
+All 22 jobs exited 0. The 10 Mb exact set (~6 h) waits for Joe's OK.
+
+## 2.5 Mb check on the realigned BAMs (2026-12-18)
+
+Exact vs `combine` (single run, `--low-mmq 1`) at 5/11/21 cells on 22:21,000,001-23,500,000 (the overnight
+region's first five chunks), realigned Gonzalez-Pena data (`p2/x25/`, build b6b71be), compared with the old
+data's outputs cut to the same region (`p2/x25/an.sh`). cs = the defaults (cap 32 + skip); maxc =
+`--gatk-accuracy max` + cap 32 + skip. Machine shared with the Umbreit download (load up to ~30), so CPU is
+indicative. Conclusion: realigned data behaves like the old data on cost and accuracy; no 10 Mb rerun.
+
+CPU (user+sys, s, summed over 5 chunks) and peak RSS:
+```
+n   run    new_cpu  new_rss_GB  old_cpu  note
+5   exact  1101     1.09        1123     both: MAPQ 1+60 one pass
+5   cs     307      2.07        -        old: single run
+5   maxc   358      2.06        758      old: separate MAPQ 60 + 1 runs
+11  exact  3889     1.03        4068     both: MAPQ 1+60 one pass
+11  cs     518      2.25        -        old: single run
+11  maxc   703      2.48        1713     old: separate MAPQ 60 + 1 runs
+21  exact  13717    0.93        13906    both: MAPQ 1+60 one pass
+21  cs     1233     3.46        1229     old: single run
+21  maxc   1984     3.07        1773     old: single run
+```
+
+Genotype changes vs exact (MAPQ 60 calls):
+```
+new n5 cs         snv   n=3970   GT 2.31%  lost 67; gained 28    indel n=1184   GT 0.34%  lost 17; gained 7   
+new n5 maxc       snv   n=3970   GT 0.19%  lost 45; gained 13    indel n=1184   GT 0.31%  lost 15; gained 6   
+old n5 maxc       snv   n=4011   GT 0.20%  lost 34; gained 12    indel n=1169   GT 0.28%  lost 23; gained 8   
+new n11 cs        snv   n=4631   GT 2.38%  lost 147; gained 117  indel n=1600   GT 0.50%  lost 50; gained 28  
+new n11 maxc      snv   n=4631   GT 0.31%  lost 94; gained 53    indel n=1600   GT 0.46%  lost 43; gained 15  
+old n11 maxc      snv   n=4611   GT 0.30%  lost 84; gained 23    indel n=1570   GT 0.52%  lost 39; gained 12  
+new n21 cs        snv   n=5616   GT 2.11%  lost 333; gained 214  indel n=2061   GT 0.65%  lost 59; gained 38  
+new n21 maxc      snv   n=5616   GT 0.31%  lost 197; gained 76   indel n=2061   GT 0.55%  lost 49; gained 25  
+old n21 cs        snv   n=5504   GT 2.48%  lost 300; gained 167  indel n=2020   GT 0.56%  lost 65; gained 38  
+old n21 maxc      snv   n=5504   GT 0.30%  lost 173; gained 60   indel n=2020   GT 0.50%  lost 45; gained 22  
+```
+
+## A1 and G1: where combine's time goes, germline vs not (2026-12-18)
+
+**A1** (`p2/x25/a1/`): combine (defaults) with and without `--low-mmq 1`, run in pairs under the same load, 2.5 Mb.
+The MAPQ 1 work is 10.9% of combine's CPU at 5 cells, 6.6% at 11, 6.2% at 21 (peak RSS 3.08 vs 2.38 GB at 21).
+So bulk-only MAPQ 1 (A3) can save at most that; its value is mainly filling the bulk's missing counts (A4).
+
+**G1** (`p2/x25/g1/`): `--diagnostics` now also times each joint-reassembly region (column region_ns) and
+each rescoring region (TSV.rescore.tsv); output unchanged (checked: n5 chunk 1 identical with and without, and
+identical to the earlier run). Germline = the bulk GVCF calls a non-ref genotype, GQ>=20, DP>=10, alt
+AD/DP>=0.2: 2,264 SNVs and 516 indels in 22:21.0-23.5 Mb. A region is germline-indel if it overlaps a germline
+indel, germline-SNV if it overlaps only germline SNVs (`g1/an.py`). Share of all combine stage time:
+
+| cells | germline-indel reassembly | germline-SNV reassembly | germline rescoring (indel+SNV) | non-germline reassembly | non-germline rescoring | cells with reads per region (all are genotyped): germline / not |
+|---|---|---|---|---|---|---|
+| 5 | 17.3% | 3.2% | 5.2% | 23.1% | 8.6% | 4.9 / 1.9 |
+| 11 | 15.0% | 4.8% | 5.6% | 28.2% | 7.7% | 10.7 / 5.8 |
+| 21 | 10.9% | 4.8% | 6.6% | 30.1% | 8.7% | 20.1 / 13.6 |
+
+Germline sites are ~22-26% of combine and their share falls with more cells. The growing part is
+non-germline reassembly: regions grow slowly (1,962 / 2,092 / 2,250) but time per region grows faster than
+n (17 / 66 / 211 ms at 5 / 11 / 21 cells): every cell with reads is genotyped in each region (PairHMM against
+the haplotypes, whose number also grows with cells), while the screen limits only who assembles (9.75 of 21
+cells kept per interval at 21).
+
+## B1: JFR profiles on the realigned data (2026-12-18)
+
+2.5 Mb (22:21.0-23.5 Mb), `p2/x25/b1/`, `e2/tools/prof.py`. Per-cell `hc` (`--call-mmq 60`): assembly 46% (PTA C1),
+41% (MDA C1), 38% (bulk); locus iteration/pileups 10-15%; "callRegion: other" 11-15%; annotations 6-7%;
+activity 4-5%; read realignment 2-4%; **PairHMM 1.6-2.4%** (native NEON). Max heap after GC 125-179 MB.
+
+`combine`, 21 cells, defaults, `--low-mmq 1`: assembly 18.2%; **activity: split pileup by sample 14.0%**; read
+input 9.4%; read realignment to best haplotype 9.2%; locus iteration 5.6%; **PairHMM 4.7%**; other (combine's
+own stages, GenotypeGVCFs, not classified by prof.py) 26.2%. Max heap after GC 2.4 GB.
+
+So a GPU PairHMM would save at most ~2% per cell and ~5% in combine: no case for GPU work now. In combine, the
+indel stage runs HaplotypeCaller's activity detection over all cells' pileups to build assembly regions
+(per-locus work linear in cells), although the indel intervals are already known: a candidate to remove.
+
+## Decisions after G1, and the single-cell-evidence breakdown (2026-12-18)
+
+- Germline-site pruning (G2/G3) is tabled (Joe): germline sites are ~22-26% of combine and shrinking in share.
+- Joe: the per-cell `hc` should write activity (approximate is fine now) so combine never recomputes it; combine
+  currently reruns HaplotypeCaller's activity detection over all cells (14% of its CPU at 21 cells).
+- Joe: the lever is gating which cells assemble and propose haplotypes. Breakdown of joint-reassembly regions
+  by cells with indel evidence before assembly (the screen's windows: indel events with >= 1 MAPQ 60 read, or
+  an indel allele in the cell's GVCF, padded 25 bp) and cells with alt reads in the region's indel-stage calls
+  after (`p2/x25/g1/single.py`, 2.5 Mb):
+```
+== 21 cells: 2940 joint-reassembly regions, 722 s
+  cells with indel evidence before assembly: 0    regions   418 (14.2%)  time  0.3%
+      after: no indel-stage call                             418 (100.0%)
+  cells with indel evidence before assembly: 1    regions   290 ( 9.9%)  time  1.7%
+      after: alt reads in 1 cells (>=2 reads: 1)              89 (30.7%)
+      after: alt reads in 2+ cells (>=2 reads: 1)              7 ( 2.4%)
+      after: alt reads in 2+ cells (>=2 reads: 2+)            26 ( 9.0%)
+      after: no indel-stage call                             168 (57.9%)
+  cells with indel evidence before assembly: 2-3  regions   384 (13.1%)  time  5.9%
+      after: alt reads in 1 cells (>=2 reads: 1)              78 (20.3%)
+      after: alt reads in 2+ cells (>=2 reads: 1)             66 (17.2%)
+      after: alt reads in 2+ cells (>=2 reads: 2+)            91 (23.7%)
+      after: no indel-stage call                             149 (38.8%)
+  cells with indel evidence before assembly: 4+   regions  1848 (62.9%)  time 92.1%
+      after: alt reads in 1 cells (>=2 reads: 1)              46 ( 2.5%)
+      after: alt reads in 2+ cells (>=2 reads: 0)              1 ( 0.1%)
+      after: alt reads in 2+ cells (>=2 reads: 1)             93 ( 5.0%)
+      after: alt reads in 2+ cells (>=2 reads: 2+)          1428 (77.3%)
+      after: no indel-stage call                             280 (15.2%)
+== 11 cells: 2715 joint-reassembly regions, 235 s
+  cells with indel evidence before assembly: 0    regions   696 (25.6%)  time  0.6%
+      after: no indel-stage call                             696 (100.0%)
+  cells with indel evidence before assembly: 1    regions   303 (11.2%)  time  2.6%
+      after: alt reads in 1 cells (>=2 reads: 1)              91 (30.0%)
+      after: alt reads in 2+ cells (>=2 reads: 1)              5 ( 1.7%)
+      after: alt reads in 2+ cells (>=2 reads: 2+)            18 ( 5.9%)
+      after: no indel-stage call                             189 (62.4%)
+  cells with indel evidence before assembly: 2-3  regions   368 (13.6%)  time  8.3%
+      after: alt reads in 1 cells (>=2 reads: 1)              51 (13.9%)
+      after: alt reads in 2+ cells (>=2 reads: 1)             61 (16.6%)
+      after: alt reads in 2+ cells (>=2 reads: 2+)           116 (31.5%)
+      after: no indel-stage call                             140 (38.0%)
+  cells with indel evidence before assembly: 4+   regions  1348 (49.7%)  time 88.4%
+      after: alt reads in 1 cells (>=2 reads: 1)              18 ( 1.3%)
+      after: alt reads in 2+ cells (>=2 reads: 0)              1 ( 0.1%)
+      after: alt reads in 2+ cells (>=2 reads: 1)             63 ( 4.7%)
+      after: alt reads in 2+ cells (>=2 reads: 2+)          1072 (79.5%)
+      after: no indel-stage call                             194 (14.4%)
+== 5 cells: 2523 joint-reassembly regions, 64 s
+  cells with indel evidence before assembly: 0    regions  1028 (40.7%)  time  1.6%
+      after: no indel-stage call                            1028 (100.0%)
+  cells with indel evidence before assembly: 1    regions   272 (10.8%)  time  4.7%
+      after: alt reads in 1 cells (>=2 reads: 1)              88 (32.4%)
+      after: alt reads in 2+ cells (>=2 reads: 1)              6 ( 2.2%)
+      after: alt reads in 2+ cells (>=2 reads: 2+)            13 ( 4.8%)
+      after: no indel-stage call                             165 (60.7%)
+  cells with indel evidence before assembly: 2-3  regions   601 (23.8%)  time 31.7%
+      after: alt reads in 1 cells (>=2 reads: 1)              52 ( 8.7%)
+      after: alt reads in 2+ cells (>=2 reads: 1)             69 (11.5%)
+      after: alt reads in 2+ cells (>=2 reads: 2+)           306 (50.9%)
+      after: no indel-stage call                             174 (29.0%)
+  cells with indel evidence before assembly: 4+   regions   622 (24.7%)  time 61.9%
+      after: alt reads in 1 cells (>=2 reads: 1)               5 ( 0.8%)
+      after: alt reads in 2+ cells (>=2 reads: 1)             15 ( 2.4%)
+      after: alt reads in 2+ cells (>=2 reads: 2+)           555 (89.2%)
+      after: no indel-stage call                              47 ( 7.6%)
+```
+
+## Gating replay: stricter cell evidence for joint reassembly (2026-12-18)
+
+`p2/x25/g1/gate.py N` replays definitions of which cells may assemble on the G1 runs (2.5 Mb, defaults). current =
+combine's screen (indel event >= 1 MAPQ 60 read, or own GVCF indel, within 25 bp); ev2 = events need >= 2 reads;
+match1/match2 = event of the same type and length as a union indel allele within 10 bp (>= 1 / >= 2 reads), or own
+GVCF indel; gvcf = own GVCF indel only. Risk is measured on the current output: a "supported allele" has >= 2 alt
+reads in some cell; "lost" = no cell allowed to assemble has >= 2 alt reads for it. Offline only: haplotype sets
+after gating are not simulated, and alleles assembled from weaker cells could still be found.
+```
+== 5 cells: 2523 regions; supported alleles 1751 (cell-allele pairs 4848)
+  definition cells/region  assembly reads vs current  supported alleles with no allowed supporter  supporting cells not allowed
+  current           1.82                     100.0%                               2 ( 0.1%)                220 ( 4.5%)
+  ev2               1.40                      86.3%                              12 ( 0.7%)                432 ( 8.9%)
+  match1            1.61                      93.9%                               5 ( 0.3%)                289 ( 6.0%)
+  match2            1.37                      84.3%                              14 ( 0.8%)                459 ( 9.5%)
+  gvcf              1.28                      76.2%                              14 ( 0.8%)                596 (12.3%)
+== 11 cells: 2715 regions; supported alleles 2503 (cell-allele pairs 11790)
+  definition cells/region  assembly reads vs current  supported alleles with no allowed supporter  supporting cells not allowed
+  current           4.18                     100.0%                              15 ( 0.6%)                911 ( 7.7%)
+  ev2               2.90                      78.1%                              46 ( 1.8%)               1627 (13.8%)
+  match1            3.62                      90.0%                              21 ( 0.8%)               1111 ( 9.4%)
+  match2            2.80                      74.5%                              50 ( 2.0%)               1697 (14.4%)
+  gvcf              2.52                      62.9%                              53 ( 2.1%)               2242 (19.0%)
+== 21 cells: 2940 regions; supported alleles 3404 (cell-allele pairs 23164)
+  definition cells/region  assembly reads vs current  supported alleles with no allowed supporter  supporting cells not allowed
+  current           7.73                     100.0%                              19 ( 0.6%)               2391 (10.3%)
+  ev2               4.93                      72.9%                              92 ( 2.7%)               4168 (18.0%)
+  match1            6.61                      87.6%                              49 ( 1.4%)               2887 (12.5%)
+  match2            4.75                      69.0%                             106 ( 3.1%)               4299 (18.6%)
+  gvcf              4.12                      52.8%                             120 ( 3.5%)               5797 (25.0%)
+```
+Time by haplotype count per region (from --diagnostics): at 21 cells, regions with 17+ haplotypes are 45% of
+regions and 87% of reassembly time, and cost ~2x per read (318 vs 143-175 us/read); 5 cells: 60%. So the lever is
+how many haplotypes reach scoring (every cell with reads is scored against all of them), more than how many reads
+are assembled. "haps" in the diagnostics can exceed the cap 32 (392 regions at 21 cells): to check.
+
+## Activity regions without recomputing activity (ANO), 2026-12-18
+
+`combine --indel-regions activity|sidecar|intervals` (`ActivitySidecar.java`). sidecar: per-cell approximate
+activity files (`--activity`, one per cell), made here from E1 dumps (`hc --activity-dump`) by
+`docs/notes/tools/activity_sparsify.py`: only positions where the reference is not the most likely genotype
+(PL0 > 0), min(PL1, PL2) < T, or with soft clips; PLs capped at 255; cells without a record count as absent.
+intervals: every indel-interval position active (no activity at all). Regions use GATK's BandPassActivityProfile
+and region rules; reads from the same filtered, downsampled stream. 2.5 Mb (22:21.0-23.5 Mb), `p2/x25/act/`.
+
+Sidecar size (T = 0): 0.4% (bulk) to 2.9% (PTA) of covered positions, 25-60 KB per Mb per cell (about
+75-180 MB per whole genome); T = 10 is 4-8x larger. The exact E1 dump is 1.4 MB per Mb.
+
+| cells | mode | CPU s | indel stage s | peak RSS GB |
+|---|---|---|---|---|
+| 5 | activity | 307 | 107 | 1.76 |
+| 5 | sidecar T0 / T10 | 294 / 296 | 93 / 105 | 1.79 |
+| 5 | intervals | 295 | 96 | 1.88 |
+| 11 | activity | 630 | 316 | 2.24 |
+| 11 | sidecar T0 / T10 | 588 / 594 | 290 / 302 | 2.45 / 2.27 |
+| 11 | intervals | 580 | 297 | 2.28 |
+| 21 | activity | 1302 | 824 | 3.05 |
+| 21 | sidecar T0 / T10 | 1230 / 1200 | 715 / 712 | 2.91 / 3.20 |
+| 21 | intervals | 1224 | 670 | 3.16 |
+
+Accuracy against exact is unchanged in every mode (21 cells: SNV GT 2.11%, indel 0.65-0.66%). Against the
+activity mode: no SNV changes, indel genotypes 0-0.04%, at most 2 records gained or lost. Saving: 6-8% of
+combine CPU at 21 cells (13-19% of the indel stage), less than the 14% the JFR profile gave for activity,
+since the per-region work still runs. Timings were taken under heavy load (load average 20-30), one run each.
+Decision proposed: intervals mode (no sidecar, no storage) as the default.

@@ -41,6 +41,7 @@ scan2_param_defaults = {
     'crev': False,          # make CREV files; depth, binned counts and CIGAR counts read them
     'hc_input': 'bam',      # what scantk hc reads: bam or crev
     'crev_scheme': 'K',     # CREV base qualities: K (exact), W0 or W (weak/strong)
+    'crev_ghosts': False,   # --crev-ghosts: keep unused reads as ghost records (exact multi-sample read order)
     # AB model: --abmodel-mode sets the next four (see ABMODEL_MODES); the
     # config always holds the resolved values.
     'abmodel_mode': 'modern',
@@ -733,6 +734,10 @@ def check_crev_options(cfg):
         if cfg.get('crev_scheme', 'K') != 'K':
             error("--hc-input crev needs --crev-scheme K: HaplotypeCaller's "
                   "output depends on base qualities, which W0 and W change")
+        if not cfg.get('crev_ghosts', False):
+            warning("--hc-input crev without --crev-ghosts: scantk hc reads the cells in "
+                    "a slightly different order than from the BAMs, so where it downsamples "
+                    "(over 50 reads at one start) its output differs slightly from the BAMs'")
 
 
 def check_user_supplied_phasing(user_supplied_phasing):
@@ -1224,6 +1229,17 @@ if __name__ == "__main__":
              'times smaller. W: W0, keeping inserted bases exact too. Depth, binned '
              'counts and CIGAR counts are identical with every scheme; --hc-input '
              'crev needs K. [K]')
+    config_parser.add_argument('--crev-ghosts', dest='crev_ghosts', action='store_true',
+        default=None,
+        help='Keep the reads SCAN2 never uses (duplicates, MAPQ 0, secondary, QC-fail, '
+             'placed unmapped) in CREV files as ghost records, without bases or qualities. '
+             'Larger files, but with --hc-input crev scantk hc then gives exactly the output '
+             'it gives from the BAMs: it reads the cells in the BAMs\' order, which decides '
+             'which reads it keeps where it downsamples. For work that must reproduce a '
+             'baseline exactly. Depth, binned counts and CIGAR counts are the same either way.')
+    config_parser.add_argument('--crev-no-ghosts', dest='crev_ghosts', action='store_false',
+        default=None,
+        help='Leave out the ghost records (the default).')
 
     config_parser.add_argument('--gatk-vcf', type=str, metavar='VCF',
         help='SCAN2 runs GATK twice internally: once with a high read mapping quality '
