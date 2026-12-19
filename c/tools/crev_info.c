@@ -1,5 +1,6 @@
 /* scantk crev info FILE.crev: print the CREV's manifest.json (its scheme,
  * format version, source, read counts, ...), as stored, for people or jq. */
+#define _POSIX_C_SOURCE 200809L  /* pread() under -std=c11 on glibc */
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
