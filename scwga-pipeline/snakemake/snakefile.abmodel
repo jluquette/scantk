@@ -62,9 +62,11 @@ rule abmodel_scatter:
         "ab_model/{sample}/abmodel_scatter_{chr}.log"
     benchmark:
         "ab_model/{sample}/benchmark_abmodel_scatter_{chr}.tsv"
-    # grid search: 10 threads (scan2 call_mutations --abmodel-n-cores);
-    # gradient descent: 1 thread per chromosome, set by scan2 call_mutations
-    threads: 10
+    # Grid search: 10 threads (scan2 run --abmodel-n-cores changes it); gradient descent fits
+    # each chromosome on one thread. scan2 run also sets this with --set-threads, but the
+    # default must match too: Snakemake run directly, or a --set-threads in --snakemake-args
+    # (which replaces scan2's), would otherwise reserve 10 cores per chromosome.
+    threads: 10 if ABMODEL_FIT_PARAMS['method'] == 'grid_search' else 1
     resources:
         mem_mb=lambda wildcards, input, threads: 1000*threads  # 1 GB per core
     script:
