@@ -333,6 +333,30 @@ public final class ScantkCombine extends GATKTool {
         same.add(d);
     }
 
+    /** Every BAM must have a contig matching each traversed contig (else its reads would silently be missing). */
+    private void checkReadContigs(final ReadsPathDataSource ds, final List<SimpleInterval> intervals) {
+        final Map<htsjdk.samtools.SamReader, ?> readers;
+        try {
+            final java.lang.reflect.Field f = ReadsPathDataSource.class.getDeclaredField("readers");
+            f.setAccessible(true);
+            @SuppressWarnings("unchecked")
+            final Map<htsjdk.samtools.SamReader, ?> r = (Map<htsjdk.samtools.SamReader, ?>) f.get(ds);
+            readers = r;
+        } catch (final ReflectiveOperationException | RuntimeException ex) {
+            return;
+        }
+        for (final htsjdk.samtools.SamReader r : readers.keySet()) {
+            final SAMSequenceDictionary d = r.getFileHeader().getSequenceDictionary();
+            for (final SimpleInterval iv : intervals) {
+                if (d != null && !d.isEmpty() && d.getSequence(iv.getContig()) == null) {
+                    throw new UserException.BadInput(String.format("%s: no contig matches the reference's %s "
+                            + "(contigs are matched by md5, then name, then name without \"chr\")",
+                            r.getResourceDescription(), iv.getContig()));
+                }
+            }
+        }
+    }
+
     private void closeReads(final ReadsPathDataSource ds) {
         lowCursors.remove(ds);
         final ReadsPathDataSource low = lowSources.remove(ds);
@@ -407,6 +431,7 @@ public final class ScantkCombine extends GATKTool {
 
     /** One cell: its GVCF, read forward, and what the joint step learns about it. */
     private static final class Cell {
+        private static final org.apache.logging.log4j.Logger clog = org.apache.logging.log4j.LogManager.getLogger(ScantkCombine.class);
         final VCFFileReader reader;
         final String sample;
         final String path;
@@ -421,8 +446,14 @@ public final class ScantkCombine extends GATKTool {
         final TreeSet<Integer> lack = new TreeSet<>();
         final Map<Integer, VariantContext> override = new HashMap<>();
         final List<int[]> windows = new ArrayList<>();
+        /**
+         * This GVCF's contigs against the reference's (null: no contig lines to match). A GVCF made with
+         * another build of the genome may name contigs differently (22 vs chr22): queries go out under
+         * the GVCF's names, records and indel events come back under the reference's.
+         */
+        final ContigTranslatingReader.Match contigs;
 
-        Cell(final String path, final String reads, final String events) {
+        Cell(final String path, final String reads, final String events, final SAMSequenceDictionary reference) {
             this.path = path;
             reader = new VCFFileReader(new File(path), true);
             final List<String> s = reader.getFileHeader().getGenotypeSamples();
@@ -432,10 +463,77 @@ public final class ScantkCombine extends GATKTool {
             sample = s.get(0);
             this.reads = reads;
             this.events = events;
+            final ContigTranslatingReader.Match m = ContigTranslatingReader.Match.of(gvcfDict(reader.getFileHeader()), reference, path);
+            contigs = m == null || m.fileToCanon.isEmpty() ? null : m;
+            if (m != null && !m.m5Differ.isEmpty()) {
+                clog.warn(String.format("%s: %d contigs have the reference's name and length but another MD5, e.g. %s",
+                        new File(path).getName(), m.m5Differ.size(), m.m5Differ.get(0)));
+            }
+            if (contigs != null) {
+                clog.info(String.format("%s: %d contigs read under the reference's names (e.g. %s)",
+                        new File(path).getName(), contigs.renamed.size(), contigs.renamed.get(0)));
+            }
+        }
+
+        String toFile(final String contig) {
+            return contigs == null ? contig : contigs.toFile(contig);
+        }
+
+        /** Whether this GVCF has a contig matching the reference's (true when it lists no contigs). */
+        boolean hasContig(final String contig) {
+            final SAMSequenceDictionary d = reader.getFileHeader().getSequenceDictionary();
+            return d == null || d.isEmpty() || d.getSequence(toFile(contig)) != null;
+        }
+
+        /** The contig lines as a dictionary, with md5= kept as M5 (htsjdk's getSequenceDictionary drops it). */
+        static SAMSequenceDictionary gvcfDict(final VCFHeader h) {
+            final List<htsjdk.variant.vcf.VCFContigHeaderLine> lines = h.getContigLines();
+            if (lines.isEmpty()) {
+                return null;
+            }
+            final List<htsjdk.samtools.SAMSequenceRecord> recs = new ArrayList<>(lines.size());
+            for (final htsjdk.variant.vcf.VCFContigHeaderLine l : lines) {
+                final htsjdk.samtools.SAMSequenceRecord r = l.getSAMSequenceRecord();
+                final String md5 = l.getGenericFields().get("md5");
+                if (md5 != null) {
+                    r.setMd5(md5);
+                }
+                recs.add(r);
+            }
+            return new SAMSequenceDictionary(recs);
+        }
+
+        String toCanon(final String contig) {
+            return contigs == null ? contig : contigs.toCanon(contig);
+        }
+
+        /** This GVCF's records over iv (reference names), under the reference's contig names. */
+        htsjdk.samtools.util.CloseableIterator<VariantContext> open(final SimpleInterval iv) {
+            final htsjdk.samtools.util.CloseableIterator<VariantContext> raw = reader.query(toFile(iv.getContig()), iv.getStart(), iv.getEnd());
+            if (contigs == null) {
+                return raw;
+            }
+            final String canon = iv.getContig();
+            return new htsjdk.samtools.util.CloseableIterator<VariantContext>() {
+                @Override
+                public boolean hasNext() {
+                    return raw.hasNext();
+                }
+
+                @Override
+                public VariantContext next() {
+                    return new VariantContextBuilder(raw.next()).chr(canon).make();
+                }
+
+                @Override
+                public void close() {
+                    raw.close();
+                }
+            };
         }
 
         void query(final SimpleInterval iv) {
-            it = reader.query(iv.getContig(), iv.getStart(), iv.getEnd());
+            it = open(iv);
             next = it.hasNext() ? it.next() : null;
             active.clear();
         }
@@ -482,10 +580,33 @@ public final class ScantkCombine extends GATKTool {
         private final java.util.ArrayDeque<VariantContext> buf = new java.util.ArrayDeque<>();
         private VariantContext next;
 
-        GvcfCursor(final String path, final SimpleInterval iv) {
-            reader = new VCFFileReader(new File(path), true);
-            it = reader.query(iv.getContig(), iv.getStart(), iv.getEnd());
+        GvcfCursor(final Cell c, final SimpleInterval iv) {
+            reader = new VCFFileReader(new File(c.path), true);
+            it = c.contigs == null ? reader.query(iv.getContig(), iv.getStart(), iv.getEnd()) : renamed(reader, c, iv);
             next = it.hasNext() ? it.next() : null;
+        }
+
+        /** As Cell.open, over this cursor's own reader (the cell's may be mid-query). */
+        private static htsjdk.samtools.util.CloseableIterator<VariantContext> renamed(final VCFFileReader r, final Cell c,
+                                                                                      final SimpleInterval iv) {
+            final htsjdk.samtools.util.CloseableIterator<VariantContext> raw = r.query(c.toFile(iv.getContig()), iv.getStart(), iv.getEnd());
+            final String canon = iv.getContig();
+            return new htsjdk.samtools.util.CloseableIterator<VariantContext>() {
+                @Override
+                public boolean hasNext() {
+                    return raw.hasNext();
+                }
+
+                @Override
+                public VariantContext next() {
+                    return new VariantContextBuilder(raw.next()).chr(canon).make();
+                }
+
+                @Override
+                public void close() {
+                    raw.close();
+                }
+            };
         }
 
         /** The records overlapping [s, e]; s never decreases between calls. */
@@ -954,7 +1075,7 @@ public final class ScantkCombine extends GATKTool {
             try {
                 for (final String line : Files.readAllLines(Paths.get(c.events))) {
                     final String[] t = line.split("\t");
-                    if (t.length > col && t[0].equals(contig) && Integer.parseInt(t[col].trim()) > 0) {
+                    if (t.length > col && c.toCanon(t[0]).equals(contig) && Integer.parseInt(t[col].trim()) > 0) {
                         c.windows.add(new int[] {Integer.parseInt(t[1]) + 1 - windowPadding,
                                 Integer.parseInt(t[2]) + windowPadding});
                     }
@@ -1098,7 +1219,7 @@ public final class ScantkCombine extends GATKTool {
         final Map<String, GvcfCursor> cursors = new HashMap<>();
         if (screenRefGq > 0 && !patchMode()) {
             for (final Cell c : cells) {
-                cursors.put(c.sample, new GvcfCursor(c.path, w.iv));
+                cursors.put(c.sample, new GvcfCursor(c, w.iv));
             }
         }
         try {
@@ -1397,7 +1518,7 @@ public final class ScantkCombine extends GATKTool {
         final List<Cell> cells = new ArrayList<>();
         for (int i = 0; i < gvcfs.size(); i++) {
             cells.add(new Cell(gvcfs.get(i), full ? cellReads.get(i) : null,
-                    indelEvents.isEmpty() ? null : indelEvents.get(i)));
+                    indelEvents.isEmpty() ? null : indelEvents.get(i), getReferenceDictionary()));
         }
         if (lowMmq != null) {
             if (lowMmq >= mmq) {
@@ -1416,18 +1537,36 @@ public final class ScantkCombine extends GATKTool {
         final VCFHeader first = cells.get(0).reader.getFileHeader();
         final VCFHeader combined = new VCFHeader(first.getMetaDataInInputOrder(),
                 cells.stream().map(c -> c.sample).collect(Collectors.toList()));
+        // The output's contig lines come from the first GVCF; when its contigs differ in names or order
+        // from the reference's (another build of the genome), write the reference's instead.
+        final ContigTranslatingReader.Match firstContigs =
+                ContigTranslatingReader.Match.of(first.getSequenceDictionary(), getReferenceDictionary(), cells.get(0).path);
+        if (firstContigs != null && (!firstContigs.identity
+                || first.getSequenceDictionary().size() != getReferenceDictionary().size())) {
+            combined.setSequenceDictionary(getReferenceDictionary());
+        }
         final SAMSequenceDictionary dict = getBestAvailableSequenceDictionary();
         final List<SimpleInterval> intervals = hasUserSuppliedIntervals() ? getTraversalIntervals()
                 : dict.getSequences().stream()
                         .map(s -> new SimpleInterval(s.getSequenceName(), 1, s.getSequenceLength()))
                         .collect(Collectors.toList());
         final List<Work> works = intervals.stream().map(Work::new).collect(Collectors.toList());
+        // a cell whose contigs could not be matched to the reference's would silently add nothing
+        for (final String contig : intervals.stream().map(SimpleInterval::getContig).distinct().collect(Collectors.toList())) {
+            for (final Cell c : cells) {
+                if (!c.hasContig(contig)) {
+                    throw new UserException.BadInput(String.format("%s: no contig matches the reference's %s "
+                            + "(contigs are matched by md5, then name, then name without \"chr\")", c.path, contig));
+                }
+            }
+        }
 
         ReadsPathDataSource all = null;
         HaplotypeCallerEngine indelEngine = null;
         if (full) {
             final List<Path> paths = cells.stream().map(c -> new GATKPath(c.reads).toPath()).collect(Collectors.toList());
             all = openReads(paths);
+            checkReadContigs(all, intervals);
             long lack = 0, kept = 0;
             int before = 0, after = 0, nIndel = 0;
             for (final Work w : works) {

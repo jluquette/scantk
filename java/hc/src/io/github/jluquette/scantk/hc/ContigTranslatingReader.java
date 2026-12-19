@@ -81,106 +81,146 @@ final class ContigTranslatingReader implements SamReader {
         return new Factory(inner, reference);
     }
 
+    /**
+     * How a file's contigs (a BAM's dictionary, or a VCF's contig header lines) map onto the reference's,
+     * by the rules in the class comment: canon is the file's contigs in canonical order under canonical
+     * names; fileToCanon holds only the renamed ones.
+     */
+    static final class Match {
+        final List<SAMSequenceRecord> canon;
+        final Map<String, String> fileToCanon;
+        final Map<String, String> canonToFile = new HashMap<>();
+        final List<String> renamed, m5Differ;
+        /** same names in the same order: nothing to translate */
+        final boolean identity;
+
+        private Match(final List<SAMSequenceRecord> canon, final Map<String, String> fileToCanon, final List<String> renamed,
+                      final List<String> m5Differ, final SAMSequenceDictionary file) {
+            this.canon = canon;
+            this.fileToCanon = fileToCanon;
+            this.renamed = renamed;
+            this.m5Differ = m5Differ;
+            fileToCanon.forEach((x, y) -> canonToFile.put(y, x));
+            boolean same = true;
+            for (int i = 0; i < canon.size() && same; i++) {
+                same = canon.get(i).getSequenceName().equals(file.getSequence(i).getSequenceName());
+            }
+            identity = same;
+        }
+
+        String toCanon(final String fileName) {
+            return fileToCanon.getOrDefault(fileName, fileName);
+        }
+
+        String toFile(final String canonName) {
+            return canonToFile.getOrDefault(canonName, canonName);
+        }
+
+        /** null when either dictionary is missing or empty (nothing to match against) */
+        static Match of(final SAMSequenceDictionary file, final SAMSequenceDictionary reference, final String desc) {
+            if (reference == null || reference.isEmpty() || file == null || file.isEmpty()) {
+                return null;
+            }
+            final Map<String, SAMSequenceRecord> refByM5 = new HashMap<>(), refByName = new HashMap<>();
+            final Map<String, List<SAMSequenceRecord>> refByNorm = new HashMap<>();
+            for (final SAMSequenceRecord s : reference.getSequences()) {
+                final String m5 = m5(s);
+                if (m5 != null) {
+                    refByM5.putIfAbsent(m5, s);
+                }
+                refByName.put(s.getSequenceName(), s);
+                refByNorm.computeIfAbsent(norm(s.getSequenceName()), k -> new ArrayList<>()).add(s);
+            }
+            final SAMSequenceRecord[] matchedBy = new SAMSequenceRecord[reference.size()];  // ref index -> BAM record
+            final List<SAMSequenceRecord> extras = new ArrayList<>();
+            final List<String> renamed = new ArrayList<>(), m5Differ = new ArrayList<>();
+            for (final SAMSequenceRecord b : file.getSequences()) {
+                SAMSequenceRecord ref = null;
+                final String m5 = m5(b);
+                if (m5 != null) {
+                    ref = refByM5.get(m5);
+                }
+                if (ref == null) {
+                    ref = refByName.get(b.getSequenceName());
+                    if (ref != null) {
+                        if (!sameLength(ref, b)) {
+                            throw new UserException.BadInput(String.format(
+                                    "%s: contig %s has length %d, the reference's %s has length %d (another genome version?)",
+                                    desc, b.getSequenceName(), b.getSequenceLength(),
+                                    ref.getSequenceName(), ref.getSequenceLength()));
+                        }
+                        if (m5 != null && m5(ref) != null) {
+                            m5Differ.add(b.getSequenceName());
+                        }
+                    }
+                }
+                if (ref == null) {
+                    final List<SAMSequenceRecord> c = refByNorm.get(norm(b.getSequenceName()));
+                    if (c != null && c.size() == 1 && sameLength(c.get(0), b)) {
+                        ref = c.get(0);
+                    }
+                }
+                if (ref == null) {
+                    extras.add(b);
+                    continue;
+                }
+                final int i = ref.getSequenceIndex();
+                if (matchedBy[i] != null) {
+                    throw new UserException.BadInput(String.format("%s: contigs %s and %s both match the reference's %s",
+                            desc, matchedBy[i].getSequenceName(), b.getSequenceName(), ref.getSequenceName()));
+                }
+                matchedBy[i] = b;
+                if (!ref.getSequenceName().equals(b.getSequenceName())) {
+                    renamed.add(b.getSequenceName() + "->" + ref.getSequenceName());
+                }
+            }
+            extras.sort((x, y) -> x.getSequenceName().compareTo(y.getSequenceName()));
+
+            final List<SAMSequenceRecord> canon = new ArrayList<>(file.size());
+            final Map<String, String> fileToCanon = new HashMap<>();
+            for (int i = 0; i < matchedBy.length; i++) {
+                if (matchedBy[i] != null) {
+                    final String name = reference.getSequence(i).getSequenceName();
+                    canon.add(copy(matchedBy[i], name));
+                    if (!name.equals(matchedBy[i].getSequenceName())) {
+                        fileToCanon.put(matchedBy[i].getSequenceName(), name);
+                    }
+                }
+            }
+            for (final SAMSequenceRecord b : extras) {
+                if (refByName.containsKey(b.getSequenceName())) {
+                    throw new UserException.BadInput(String.format(
+                            "%s: contig %s is not the reference's %s, but another contig of this file matched it",
+                            desc, b.getSequenceName(), b.getSequenceName()));
+                }
+                canon.add(copy(b, b.getSequenceName()));
+            }
+            return new Match(canon, fileToCanon, renamed, m5Differ, file);
+        }
+    }
+
     /** The reader itself if it needs no translation, else a translating wrapper. */
     static SamReader wrap(final SamReader r, final SAMSequenceDictionary reference) {
-        final SAMSequenceDictionary file = r.getFileHeader().getSequenceDictionary();
-        if (reference == null || reference.isEmpty() || file == null || file.isEmpty()) {
+        final Match m = Match.of(r.getFileHeader().getSequenceDictionary(), reference, r.getResourceDescription());
+        if (m == null) {
             return r;
         }
-        final Map<String, SAMSequenceRecord> refByM5 = new HashMap<>(), refByName = new HashMap<>();
-        final Map<String, List<SAMSequenceRecord>> refByNorm = new HashMap<>();
-        for (final SAMSequenceRecord s : reference.getSequences()) {
-            final String m5 = m5(s);
-            if (m5 != null) {
-                refByM5.putIfAbsent(m5, s);
-            }
-            refByName.put(s.getSequenceName(), s);
-            refByNorm.computeIfAbsent(norm(s.getSequenceName()), k -> new ArrayList<>()).add(s);
-        }
-        final SAMSequenceRecord[] matchedBy = new SAMSequenceRecord[reference.size()];  // ref index -> BAM record
-        final List<SAMSequenceRecord> extras = new ArrayList<>();
-        final List<String> renamed = new ArrayList<>(), m5Differ = new ArrayList<>();
-        for (final SAMSequenceRecord b : file.getSequences()) {
-            SAMSequenceRecord ref = null;
-            final String m5 = m5(b);
-            if (m5 != null) {
-                ref = refByM5.get(m5);
-            }
-            if (ref == null) {
-                ref = refByName.get(b.getSequenceName());
-                if (ref != null) {
-                    if (!sameLength(ref, b)) {
-                        throw new UserException.BadInput(String.format(
-                                "%s: contig %s has length %d, the reference's %s has length %d (another genome version?)",
-                                r.getResourceDescription(), b.getSequenceName(), b.getSequenceLength(),
-                                ref.getSequenceName(), ref.getSequenceLength()));
-                    }
-                    if (m5 != null && m5(ref) != null) {
-                        m5Differ.add(b.getSequenceName());
-                    }
-                }
-            }
-            if (ref == null) {
-                final List<SAMSequenceRecord> c = refByNorm.get(norm(b.getSequenceName()));
-                if (c != null && c.size() == 1 && sameLength(c.get(0), b)) {
-                    ref = c.get(0);
-                }
-            }
-            if (ref == null) {
-                extras.add(b);
-                continue;
-            }
-            final int i = ref.getSequenceIndex();
-            if (matchedBy[i] != null) {
-                throw new UserException.BadInput(String.format("%s: contigs %s and %s both match the reference's %s",
-                        r.getResourceDescription(), matchedBy[i].getSequenceName(), b.getSequenceName(), ref.getSequenceName()));
-            }
-            matchedBy[i] = b;
-            if (!ref.getSequenceName().equals(b.getSequenceName())) {
-                renamed.add(b.getSequenceName() + "->" + ref.getSequenceName());
-            }
-        }
-        extras.sort((x, y) -> x.getSequenceName().compareTo(y.getSequenceName()));
-
-        final List<SAMSequenceRecord> canon = new ArrayList<>(file.size());
-        final Map<String, String> fileToCanon = new HashMap<>();
-        for (int i = 0; i < matchedBy.length; i++) {
-            if (matchedBy[i] != null) {
-                final String name = reference.getSequence(i).getSequenceName();
-                canon.add(copy(matchedBy[i], name));
-                if (!name.equals(matchedBy[i].getSequenceName())) {
-                    fileToCanon.put(matchedBy[i].getSequenceName(), name);
-                }
-            }
-        }
-        for (final SAMSequenceRecord b : extras) {
-            if (refByName.containsKey(b.getSequenceName())) {
-                throw new UserException.BadInput(String.format(
-                        "%s: contig %s is not the reference's %s, but another contig of this file matched it",
-                        r.getResourceDescription(), b.getSequenceName(), b.getSequenceName()));
-            }
-            canon.add(copy(b, b.getSequenceName()));
-        }
+        final List<SAMSequenceRecord> canon = m.canon;
+        final List<String> renamed = m.renamed, m5Differ = m.m5Differ;
+        final Map<String, String> fileToCanon = m.fileToCanon;
         final boolean log = logged.add(r.getResourceDescription());
         if (log && !m5Differ.isEmpty()) {
             logger.warn(String.format("%s: %d contigs have the reference's name and length but another MD5 (masked build?), e.g. %s",
                     shortName(r), m5Differ.size(), m5Differ.get(0)));
         }
-        boolean same = true;
-        for (int i = 0; i < canon.size() && same; i++) {
-            same = canon.get(i).getSequenceName().equals(file.getSequence(i).getSequenceName());
-        }
-        if (same) {
+        if (m.identity) {
             return r;
         }
         final SAMFileHeader h = r.getFileHeader().clone();
         h.setSequenceDictionary(new SAMSequenceDictionary(canon));
         final String[] canonToFile = new String[canon.size()];
-        final Map<String, String> canonToFileName = new HashMap<>();
-        fileToCanon.forEach((f, c) -> canonToFileName.put(c, f));
         for (int i = 0; i < canon.size(); i++) {
-            final String n = canon.get(i).getSequenceName();
-            canonToFile[i] = canonToFileName.getOrDefault(n, n);
+            canonToFile[i] = m.toFile(canon.get(i).getSequenceName());
         }
         if (log) logger.info(String.format("%s: contigs put in the reference's order%s",
                 shortName(r), renamed.isEmpty() ? "" : String.format(" and %d renamed (e.g. %s)",
