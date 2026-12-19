@@ -60,15 +60,15 @@ suppressMessages(library(future.apply))
 
 cat(future::availableCores(), "cores detected by library(future),", n.cores, "requested by user", "\n")
 plan(multicore, workers=n.cores)
-
-region <- as(genome.string.to.seqinfo.object(genome)[chrom,], 'GRanges')
-hsnps <- read.training.hsnps(path=int.tab.bgz, sample.id=sc.sample, region=region)
+options(scan2.threads=n.cores)  # threaded r-scan2 code
+region <- as(genome_string_to_seqinfo_object(genome)[chrom,], 'GRanges')
+hsnps <- read_training_hsnps(path=int.tab.bgz, sample.id=sc.sample, region=region)
 # We don't expose hsnp.tilesize to the user.
-hsnps <- abmodel.downsample.hsnps(hsnps, hsnp.tilesize=100, n.tiles=n.tiles, verbose=TRUE)
+hsnps <- abmodel_downsample_hsnps(hsnps, hsnp.tilesize=100, n.tiles=n.tiles, verbose=TRUE)
 
 # Context for the C laplace approximation interface
 # hsnp.chunksize is the same as hsnp.tilesize (just a poorly chosen name)
-ctx <- abmodel.approx.ctx(x=hsnps$pos, y=hsnps$phased.hap1,
+ctx <- abmodel_approx_ctx(x=hsnps$pos, y=hsnps$phased.hap1,
                 d=hsnps$phased.hap1 + hsnps$phased.hap2,
                 hsnp.chunksize=100)
 
@@ -129,7 +129,7 @@ fits <- future.apply::future_lapply(1:n.inits, function(i) {
         starting.params[c(2,4)] <- starting.params[c(4,2)]  # b < d
 
     runtime <- system.time(optimized.params <- optim(par=starting.params,
-        fn=function(ps) abmodel.approx.logp(a=ps[1], b=ps[2], c=ps[3], d=ps[4], ctx=ctx, verbose=F),
+        fn=function(ps) abmodel_approx_logp(a=ps[1], b=ps[2], c=ps[3], d=ps[4], ctx=ctx, verbose=F),
         method='L-BFGS-B',
         lower=lower.bounds,
         upper=upper.bounds,

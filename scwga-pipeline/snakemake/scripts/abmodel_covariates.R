@@ -48,7 +48,7 @@ suppressMessages(library(Rsamtools))
 suppressMessages(library(future))
 suppressMessages(library(progressr))
 plan(multicore, workers=n.cores)
-
+options(scan2.threads=n.cores)  # threaded r-scan2 code
 ab.fits <- get(load(abfits.path))
 
 sens.regions <- data.table::fread(bed.path)
@@ -57,22 +57,21 @@ sens.regions$end <- sens.regions$end - 1
 
 gr.sens.regions <- GenomicRanges::GRanges(seqnames=sens.regions$chr,
     ranges=IRanges::IRanges(start=sens.regions$start, end=sens.regions$end),
-    seqinfo=genome.string.to.seqinfo.object(genome.string))
+    seqinfo=genome_string_to_seqinfo_object(genome.string))
 
 # Don't want that many tiles here; each one causes two extra tabix reads.
-grs.for.para <- analysis.set.tiling.for.parallelization.helper(
+grs.for.para <- analysis_set_tiling_for_parallelization_helper(
     regions=GenomicRanges::reduce(gr.sens.regions),
     total.tiles=10)
 
 with_progress({
     handlers(handler_newline())
-    abmodel <- compute.spatial.sensitivity.abmodel(
+    abmodel <- compute_spatial_sensitivity_abmodel(
         single.cell.id=sc.sample,
         ab.fits=ab.fits,
         integrated.table.path=integrated.table.path,
         grs.for.sens=gr.sens.regions,
-        grs.for.parallelization=grs.for.para,
-        genome.string=genome.string)
+        grs.for.parallelization=grs.for.para)
 }, enable=TRUE)
 
 cat("Writing results to", out.tab, "\n")

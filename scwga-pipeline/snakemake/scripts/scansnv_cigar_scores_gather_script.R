@@ -7,6 +7,6 @@ gt <- do.call(concat, lapply(snakemake@input[['rdas']], function(f) {
 
 gt <- add.static.filters(gt)
 gt <- compute.fdr.priors(gt)
-gt <- compute.fdr(gt)
+gt <- compute_fdr(gt)
 
 save(gt, file=snakemake@output[[1]])

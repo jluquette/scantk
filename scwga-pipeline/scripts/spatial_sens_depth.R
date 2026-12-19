@@ -39,8 +39,7 @@ suppressMessages(library(scan2))
 suppressMessages(library(future))
 suppressMessages(library(progressr))
 plan(multicore, workers=n.cores)
-
-
+options(scan2.threads=n.cores)  # threaded r-scan2 code
 # MUST delete this object before running the pipeline to prevent copying the
 # memory to child processes.
 object <- get(load(scan2.path)) # loads "results"

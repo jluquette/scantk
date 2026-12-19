@@ -446,6 +446,8 @@ class Analysis:
             check_dbsnp(self.cfg['dbsnp'])
             print("Checking scantk and CREV options..")
             check_crev_options(self.cfg)
+            print("Checking the bcftools +mutsigs plugin..")
+            check_mutsigs_plugin()
     
 
             if self.cfg['analysis'] == 'call_mutations':
@@ -587,6 +589,17 @@ def check_scantk():
     if shutil.which('scantk') is None:
         error("--gatk scantk_joint and --crev need scantk on PATH "
               "(scantk's bin/ directory, after running make in scantk)")
+
+
+def check_mutsigs_plugin():
+    """The site tables carry mutation signature channels from bcftools +mutsigs."""
+    try:
+        r = subprocess.run(['bcftools', 'plugin', '-l'], capture_output=True, text=True)
+    except OSError:
+        error("bcftools is not on PATH")
+    if 'mutsigs' not in r.stdout.split():
+        error("bcftools cannot find the +mutsigs plugin (https://github.com/jluquette/bcftools-mutsigs); "
+              "build it against this bcftools and put its directory in BCFTOOLS_PLUGINS")
 
 
 def check_crev_options(cfg):
@@ -867,6 +880,10 @@ def do_rescue(args):
 
 
 def do_permtool(args):
+    # r-scan2 2.0 no longer generates permutations (they are being rewritten
+    # outside SCAN2); its make_permuted_mutations() and combine_permutations() stop.
+    error("scan2 permtool is not available with r-scan2 2.0 or later: mutation "
+          "permutations are being rewritten outside SCAN2")
     a = Analysis(args.analysis_dir)
 
     set_threads = [

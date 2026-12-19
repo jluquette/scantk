@@ -53,11 +53,12 @@ suppressMessages(library(progressr))
 
 if (n.cores > 1) {
     plan(multicore, workers=n.cores)
+    options(scan2.threads=n.cores)  # threaded r-scan2 code
 } else {
     plan(sequential)
 }
 
-object <- make.scan(config.path=config.yaml, single.cell=single.cell)
+object <- make_scan(config.path=config.yaml, single.cell=single.cell)
 
 # Restrict the analysis set to a set of chromosomes, if specified
 if (length(chroms) > 0)
@@ -75,8 +76,8 @@ cat('target.tile.number', target.tile.number, '\n')
 
 with_progress({
     handlers(handler_newline())
-    object <- run.chunked.pipeline(object=object, int.tab=int.tab, abfits=abfits,
-        grs.for.parallelization=analysis.set.tiling.for.parallelization(object, total.tiles=target.tile.number),
+    object <- run_chunked_pipeline(object=object, int.tab=int.tab, abfits=abfits,
+        grs.for.parallelization=analysis_set_tiling_for_parallelization(object, total.tiles=target.tile.number),
         what.to.compute='ab.ests.and.models',
         verbose=FALSE, report.mem=TRUE)
 }, enable=TRUE)

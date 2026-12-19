@@ -47,11 +47,11 @@ suppressMessages(library(scan2))
 suppressMessages(library(future))
 suppressMessages(library(Rsamtools))
 plan(multicore, workers=n.cores)
-
-dummy.object <- make.scan(config.path=config.path)
+options(scan2.threads=n.cores)  # threaded r-scan2 code
+dummy.object <- make_scan(config.path=config.path)
 
 # Currently the chunking used here isn't configurable by user.
-results <- join.phased.hsnps(dummy.object=dummy.object, bulk.called.vcf=bulk.called.vcf, hsnps.vcf=hsnps.vcf)
+results <- join_phased_hsnps(dummy.object=dummy.object, bulk.called.vcf=bulk.called.vcf, hsnps.vcf=hsnps.vcf)
 
 header <- system(paste0("tabix -H ", bulk.called.vcf), intern=TRUE)
 # The final line of the header is the #CHROM...

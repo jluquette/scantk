@@ -12,12 +12,12 @@ if (snakemake@params[['step']] > 1) {
 }
 load(snakemake@input[['training']])
 data <- data[data$chr == snakemake@params[['chr']],]
-ctx <- abmodel.approx.ctx(x=data$pos,
+ctx <- abmodel_approx_ctx(x=data$pos,
     y=data$hap1, d=data$hap1+data$hap2,
     hsnp.chunksize=snakemake@config[['abmodel_hsnp_tile_size']]
 )
 
-logp.samples <- abmodel.sample(
+logp.samples <- abmodel_sample(
     n=snakemake@config[['abmodel_samples_per_chunk']],
     alim=alim, blim=blim, clim=clim, dlim=dlim,
     ctx=ctx,

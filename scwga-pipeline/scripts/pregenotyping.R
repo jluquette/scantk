@@ -23,25 +23,25 @@ suppressMessages(library(Rsamtools))
 
 print(sc.id)
 
-s <- make.scan(config.path=config.yaml, single.cell=sc.id)
-s <- read.integrated.table(s, int.tab, quiet=TRUE)
-s <- add.cigar.data(s, sccigars, bulkcigars, quiet=TRUE)
-null.sites <- cigar.get.null.sites(s, legacy=TRUE, quiet=TRUE)
+s <- make_scan(config.path=config.yaml, single.cell=sc.id)
+s <- read_integrated_table(s, int.tab, quiet=TRUE)
+s <- add_cigar_data(s, sccigars, bulkcigars, quiet=TRUE)
+null.sites <- cigar_get_null_sites(s, legacy=TRUE)
 null.sites <- null.sites[, .(chr, pos, refnt, altnt, muttype, M.cigars, ID.cigars, HS.cigars, other.cigars, dp.cigars, M.cigars.bulk, ID.cigars.bulk, HS.cigars.bulk, other.cigars.bulk, dp.cigars.bulk)]
 
 # score the training sites. this is useful for two reasons:
 #   1. leave-one-out germline calling for sensitivity calibration.
 #   2. using a quantiles of the scores on training sites as the test cutoff.
 cat("Scoring null sites for CIGAR OPs..\n")
-compute.cigar.scores(null.sites)
+compute_cigar_scores(null.sites)
 for (mt in c('snv', 'indel')) {
     cat("muttype =", mt, '\n')
     null.sites.mt <- null.sites[muttype == mt]
 
     cat('I/D CIGAR ops\n')
-    id <- cigar.emp.score(training=null.sites.mt, test=null.sites.mt, which='id', quiet=FALSE, legacy=TRUE)
+    id <- cigar_emp_score(training=null.sites.mt, test=null.sites.mt, which='id', quiet=FALSE, legacy=TRUE)
     cat('H/S CIGAR ops\n')
-    hs <- cigar.emp.score(training=null.sites.mt, test=null.sites.mt, which='hs', quiet=FALSE, legacy=TRUE)
+    hs <- cigar_emp_score(training=null.sites.mt, test=null.sites.mt, which='hs', quiet=FALSE, legacy=TRUE)
 
     null.sites[muttype == mt, c('id.score', 'hs.score') := list(id, hs)]
 }

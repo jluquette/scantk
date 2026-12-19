@@ -54,10 +54,10 @@ suppressMessages(library(future))
 
 cat(future::availableCores(), "cores detected by library(future),", n.cores, "requested by user", "\n")
 plan(multicore, workers=n.cores)
+options(scan2.threads=n.cores)  # threaded r-scan2 code
+s <- make_scan(config.path=config.yaml, single.cell=sc.sample)
 
-s <- make.scan(config.path=config.yaml, single.cell=sc.sample)
-
-f <- compute.ab.fits(s, path=int.tab.bgz, chroms=chrom, n.tiles=n.tiles)
+f <- compute_ab_fits(s, path=int.tab.bgz, chroms=chrom, n.tiles=n.tiles)
 
 save(f, file=out.rda)
 
