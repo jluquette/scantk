@@ -116,6 +116,17 @@ public final class ScantkCombine extends GATKTool {
     @Argument(fullName = "indel-events", doc = "A cell's indel events (TSV), in --gvcf order", optional = true)
     public List<String> indelEvents = new ArrayList<>();
 
+    @Argument(fullName = "activity", doc = "A cell's approximate activity sidecar (scantk hc --activity-sidecar); "
+            + "give one per cell, in any order, with --indel-regions sidecar", optional = true)
+    public List<String> activity = new ArrayList<>();
+
+    @Argument(fullName = "indel-regions", doc = "How joint reassembly regions are made: activity (from every cell's "
+            + "pileups, as HaplotypeCaller), sidecar (from the cells' --activity files), or intervals (each indel "
+            + "interval made active, cut at the maximum region size)", optional = true)
+    public String indelRegions = "activity";
+
+    private Map<String, ActivitySidecar.Reader> sidecars = null;
+
     @Argument(fullName = "mmq", doc = "Minimum mapping quality of the reads (as for the GVCFs)", optional = true)
     public int mmq = 20;
 
@@ -650,6 +661,19 @@ public final class ScantkCombine extends GATKTool {
                 h, ScantkEngineAccess.reference(this), features, e, a.region, false);
     }
 
+    /** The read stream regions() gives AssemblyRegionIterator: padded intervals, HC's transformer, filters, downsampler. */
+    private Iterator<GATKRead> regionReads(final HcArgs a, final ReadsPathDataSource ds, final List<SimpleInterval> intervals) {
+        final SAMFileHeader h = ds.getHeader();
+        final MultiIntervalLocalReadShard shard = new MultiIntervalLocalReadShard(intervals, a.region.assemblyRegionPadding, ds);
+        Iterator<GATKRead> reads = shard.iterator();
+        reads = new ReadTransformingIterator(reads, HaplotypeCallerEngine.makeStandardHCReadTransformer());
+        reads = new ReadFilteringIterator(reads, hcReadFilter(h));
+        if (a.region.maxReadsPerAlignmentStart > 0) {
+            reads = new ReadsDownsamplingIterator(reads, new PositionalDownsampler(a.region.maxReadsPerAlignmentStart, h));
+        }
+        return reads;
+    }
+
     private static boolean realAlt(final Allele a) {
         return !a.isSymbolic() && !a.equals(Allele.SPAN_DEL);
     }
@@ -990,7 +1014,27 @@ public final class ScantkCombine extends GATKTool {
             return;
         }
         final SAMFileHeader h = all.getHeader();
-        final AssemblyRegionIterator it = regions(a, e, all, w.indelIntervals);
+        final Iterator<AssemblyRegion> it;
+        if ("activity".equals(indelRegions)) {
+            it = regions(a, e, all, w.indelIntervals);
+        } else {
+            if ("sidecar".equals(indelRegions) && sidecars == null) {
+                sidecars = new HashMap<>();
+                for (final String f : activity) {
+                    final ActivitySidecar.Reader r = new ActivitySidecar.Reader(f);
+                    sidecars.put(r.sample, r);
+                }
+                for (final Cell c : cells) {
+                    if (!sidecars.containsKey(c.sample)) {
+                        throw new UserException.BadInput("--indel-regions sidecar: no --activity file for " + c.sample);
+                    }
+                }
+            } else if (!"intervals".equals(indelRegions) && !"sidecar".equals(indelRegions)) {
+                throw new UserException.BadInput("--indel-regions: activity, sidecar or intervals");
+            }
+            it = new ActivitySidecar.RegionIterator(regionReads(a, all, w.indelIntervals), w.indelIntervals, h,
+                    a.region, e, "sidecar".equals(indelRegions) ? sidecars : null);
+        }
         final ReferenceDataSource reference = ScantkEngineAccess.reference(this);
         final Map<String, GvcfCursor> cursors = new HashMap<>();
         if (screenRefGq > 0 && !patchMode()) {

@@ -1168,3 +1168,33 @@ Time by haplotype count per region (from --diagnostics): at 21 cells, regions wi
 regions and 87% of reassembly time, and cost ~2x per read (318 vs 143-175 us/read); 5 cells: 60%. So the lever is
 how many haplotypes reach scoring (every cell with reads is scored against all of them), more than how many reads
 are assembled. "haps" in the diagnostics can exceed the cap 32 (392 regions at 21 cells): to check.
+
+## Activity regions without recomputing activity (ANO), 2026-12-18
+
+`combine --indel-regions activity|sidecar|intervals` (`ActivitySidecar.java`). sidecar: per-cell approximate
+activity files (`--activity`, one per cell), made here from E1 dumps (`hc --activity-dump`) by
+`docs/notes/tools/activity_sparsify.py`: only positions where the reference is not the most likely genotype
+(PL0 > 0), min(PL1, PL2) < T, or with soft clips; PLs capped at 255; cells without a record count as absent.
+intervals: every indel-interval position active (no activity at all). Regions use GATK's BandPassActivityProfile
+and region rules; reads from the same filtered, downsampled stream. 2.5 Mb (22:21.0-23.5 Mb), `p2/x25/act/`.
+
+Sidecar size (T = 0): 0.4% (bulk) to 2.9% (PTA) of covered positions, 25-60 KB per Mb per cell (about
+75-180 MB per whole genome); T = 10 is 4-8x larger. The exact E1 dump is 1.4 MB per Mb.
+
+| cells | mode | CPU s | indel stage s | peak RSS GB |
+|---|---|---|---|---|
+| 5 | activity | 307 | 107 | 1.76 |
+| 5 | sidecar T0 / T10 | 294 / 296 | 93 / 105 | 1.79 |
+| 5 | intervals | 295 | 96 | 1.88 |
+| 11 | activity | 630 | 316 | 2.24 |
+| 11 | sidecar T0 / T10 | 588 / 594 | 290 / 302 | 2.45 / 2.27 |
+| 11 | intervals | 580 | 297 | 2.28 |
+| 21 | activity | 1302 | 824 | 3.05 |
+| 21 | sidecar T0 / T10 | 1230 / 1200 | 715 / 712 | 2.91 / 3.20 |
+| 21 | intervals | 1224 | 670 | 3.16 |
+
+Accuracy against exact is unchanged in every mode (21 cells: SNV GT 2.11%, indel 0.65-0.66%). Against the
+activity mode: no SNV changes, indel genotypes 0-0.04%, at most 2 records gained or lost. Saving: 6-8% of
+combine CPU at 21 cells (13-19% of the indel stage), less than the 14% the JFR profile gave for activity,
+since the per-region work still runs. Timings were taken under heavy load (load average 20-30), one run each.
+Decision proposed: intervals mode (no sidecar, no storage) as the default.
