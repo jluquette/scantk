@@ -25,7 +25,8 @@ ABMODEL_FIT_PARAMS = dict(
     tile_size=abmodel_setting('abmodel_hsnp_tile_size', 100),
     samples_per_step=abmodel_setting('abmodel_samples_per_step', 20000),
     refine_steps=abmodel_setting('abmodel_refine_steps', 4),
-    gradient_runs=abmodel_setting('abmodel_gradient_runs', 3))
+    gradient_search=abmodel_setting('abmodel_gradient_search', 'thorough'),
+    gradient_runs=abmodel_setting('abmodel_gradient_runs', 0))   # 0: from the search size
 
 
 rule abmodel_gather:

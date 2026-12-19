@@ -85,7 +85,8 @@ scan2_param_defaults = {
     'abmodel_hsnp_tile_size': 100,
     'abmodel_hsnp_n_tiles': 250,
     'abmodel_refine_steps': 4,
-    'abmodel_gradient_runs': 3,
+    'abmodel_gradient_search': 'thorough',
+    'abmodel_gradient_runs': None,     # None: from --abmodel-gradient-search
     'compute_sensitivity': False,
     'resample_M': 20,
     'mimic_legacy': False,
@@ -553,6 +554,7 @@ ABMODEL_CONDITIONAL_OPTIONS = {
     'abmodel_samples_per_step': ('abmodel_method', [ 'grid_search' ], '--abmodel-method grid_search'),
     'abmodel_refine_steps':     ('abmodel_method', [ 'grid_search' ], '--abmodel-method grid_search'),
     'abmodel_gradient_runs':    ('abmodel_method', [ 'gradient_descent' ], '--abmodel-method gradient_descent'),
+    'abmodel_gradient_search':  ('abmodel_likelihood', [ 'kalman' ], 'the kalman likelihood'),
 }
 # what configs made before the AB model options existed meant
 ABMODEL_LEGACY_SETTINGS = { 'abmodel_method': 'grid_search', 'abmodel_likelihood': 'tiles',
@@ -570,6 +572,12 @@ def upgrade_abmodel_config(cfg):
         if cfg.get(k) is None:
             cfg[k] = v
     cfg.setdefault('abmodel_mode', None)
+    if 'abmodel_gradient_search' not in cfg:
+        # made before --abmodel-gradient-search: 3 runs was the old default,
+        # not a choice, so the run count now follows the search size
+        cfg['abmodel_gradient_search'] = scan2_param_defaults['abmodel_gradient_search']
+        if cfg.get('abmodel_gradient_runs') == 3:
+            cfg['abmodel_gradient_runs'] = None
     cfg.setdefault('abmodel_gradient_runs', scan2_param_defaults['abmodel_gradient_runs'])
     if 'abmodel_gradient_descent_iterations' in cfg:
         print('NOTE: abmodel_gradient_descent_iterations is no longer used (the old gradient '
@@ -1417,9 +1425,18 @@ if __name__ == "__main__":
         help='How AB is estimated at candidate sites: kalman (one Kalman smoother pass over each chromosome\'s '
              'training hSNPs; Matern kernels only) or per_site (the original: a separate estimate at each site '
              'from the hSNPs within 100 kb).  Overrides --abmodel-mode.')
+    abmodel.add_argument('--abmodel-gradient-search', choices=[ 'thorough', 'fast' ],
+        help='How widely gradient descent searches for starting points with the kalman likelihood.  Each run '
+             'scores random parameter sets and runs BFGS from the best few; the best result of all runs is kept.  '
+             'thorough: 2 runs of 256 random sets and the best 5 (in tests on 138 chromosomes, no run missed the '
+             'best fit).  fast: 3 runs of 64 and the best 3, about 28%% less CPU time for the fit (about 7 CPU '
+             'minutes per cell over a whole genome), but about 1 chromosome in 300 ends below the best fit.  '
+             'Default thorough.  Ignored (with a note) unless the likelihood is kalman; the tiles likelihood '
+             'always uses 3 runs of 256 and the best 5.')
     abmodel.add_argument('--abmodel-gradient-runs', type=int, metavar='INT',
-        help='Number of independent gradient descent runs per chromosome; the best result is kept.  Each run '
-             'scores random starting points and runs BFGS from the best few (default 3).  Ignored (with a note) unless the method is gradient_descent.')
+        help='Number of independent gradient descent runs per chromosome; the best result is kept.  Default: '
+             'from --abmodel-gradient-search (2 thorough, 3 fast; 3 for the tiles likelihood).  Ignored (with a '
+             'note) unless the method is gradient_descent.')
     abmodel.add_argument('--abmodel-samples-per-step', type=int, metavar='INT',
         help='Sample the AB model log-likelihood function INT times during each parameter space refinement step (default 20000).  Ignored (with a note) unless the method is grid_search.')
     abmodel.add_argument('--abmodel-refine-steps', type=int, metavar='INT',

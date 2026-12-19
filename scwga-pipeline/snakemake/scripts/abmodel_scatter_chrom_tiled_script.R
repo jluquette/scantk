@@ -22,6 +22,7 @@ if ('snakemake' %in% ls()) {
             snakemake@params['tile_size'],
             snakemake@params['samples_per_step'],
             snakemake@params['refine_steps'],
+            snakemake@params['gradient_search'],
             snakemake@params['gradient_runs'],
             n_cores=snakemake@threads
         ))
@@ -32,10 +33,10 @@ if ('snakemake' %in% ls()) {
 }
 
 args <- commandArgs(trailingOnly=TRUE)
-if (length(args) != 14) {
+if (length(args) != 15) {
     stop(paste("usage: abmodel_scatter_chrom_tiled_script.R integrated_table.tab.bgz config.yaml sc_sample_id",
         "chromosome out.rda method likelihood kernel n.tiles tile.size samples.per.step refine.steps",
-        "gradient.runs n.cores"))
+        "gradient.search gradient.runs n.cores"))
 }
 
 int.tab.bgz <- args[1]
@@ -50,8 +51,10 @@ n.tiles <- as.integer(args[9])
 tile.size <- as.integer(args[10])
 samples.per.step <- as.integer(args[11])
 refine.steps <- as.integer(args[12])
-gradient.runs <- as.integer(args[13])
-n.cores <- as.integer(args[14])
+gradient.search <- args[13]
+gradient.runs <- as.integer(args[14])   # 0: from gradient.search
+if (gradient.runs == 0) gradient.runs <- NULL
+n.cores <- as.integer(args[15])
 
 if (file.exists(out.rda))
     stop(paste('output file', out.rda, 'already exists, please delete it first'))
@@ -69,7 +72,7 @@ f <- compute_ab_fits(s, path=int.tab.bgz, chroms=chrom, n.cores=n.cores,
     method=method, likelihood=likelihood, kernel=kernel,
     n.tiles=n.tiles, hsnp.tilesize=tile.size,
     logp.samples.per.step=samples.per.step, refine.n.steps=refine.steps,
-    gradient.runs=gradient.runs)
+    gradient.search=gradient.search, gradient.runs=gradient.runs)
 
 save(f, file=out.rda)
 
