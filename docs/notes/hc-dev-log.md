@@ -1132,3 +1132,39 @@ indel stage runs HaplotypeCaller's activity detection over all cells' pileups to
       after: alt reads in 2+ cells (>=2 reads: 2+)           555 (89.2%)
       after: no indel-stage call                              47 ( 7.6%)
 ```
+
+## Gating replay: stricter cell evidence for joint reassembly (2026-12-18)
+
+`p2/x25/g1/gate.py N` replays definitions of which cells may assemble on the G1 runs (2.5 Mb, defaults). current =
+combine's screen (indel event >= 1 MAPQ 60 read, or own GVCF indel, within 25 bp); ev2 = events need >= 2 reads;
+match1/match2 = event of the same type and length as a union indel allele within 10 bp (>= 1 / >= 2 reads), or own
+GVCF indel; gvcf = own GVCF indel only. Risk is measured on the current output: a "supported allele" has >= 2 alt
+reads in some cell; "lost" = no cell allowed to assemble has >= 2 alt reads for it. Offline only: haplotype sets
+after gating are not simulated, and alleles assembled from weaker cells could still be found.
+```
+== 5 cells: 2523 regions; supported alleles 1751 (cell-allele pairs 4848)
+  definition cells/region  assembly reads vs current  supported alleles with no allowed supporter  supporting cells not allowed
+  current           1.82                     100.0%                               2 ( 0.1%)                220 ( 4.5%)
+  ev2               1.40                      86.3%                              12 ( 0.7%)                432 ( 8.9%)
+  match1            1.61                      93.9%                               5 ( 0.3%)                289 ( 6.0%)
+  match2            1.37                      84.3%                              14 ( 0.8%)                459 ( 9.5%)
+  gvcf              1.28                      76.2%                              14 ( 0.8%)                596 (12.3%)
+== 11 cells: 2715 regions; supported alleles 2503 (cell-allele pairs 11790)
+  definition cells/region  assembly reads vs current  supported alleles with no allowed supporter  supporting cells not allowed
+  current           4.18                     100.0%                              15 ( 0.6%)                911 ( 7.7%)
+  ev2               2.90                      78.1%                              46 ( 1.8%)               1627 (13.8%)
+  match1            3.62                      90.0%                              21 ( 0.8%)               1111 ( 9.4%)
+  match2            2.80                      74.5%                              50 ( 2.0%)               1697 (14.4%)
+  gvcf              2.52                      62.9%                              53 ( 2.1%)               2242 (19.0%)
+== 21 cells: 2940 regions; supported alleles 3404 (cell-allele pairs 23164)
+  definition cells/region  assembly reads vs current  supported alleles with no allowed supporter  supporting cells not allowed
+  current           7.73                     100.0%                              19 ( 0.6%)               2391 (10.3%)
+  ev2               4.93                      72.9%                              92 ( 2.7%)               4168 (18.0%)
+  match1            6.61                      87.6%                              49 ( 1.4%)               2887 (12.5%)
+  match2            4.75                      69.0%                             106 ( 3.1%)               4299 (18.6%)
+  gvcf              4.12                      52.8%                             120 ( 3.5%)               5797 (25.0%)
+```
+Time by haplotype count per region (from --diagnostics): at 21 cells, regions with 17+ haplotypes are 45% of
+regions and 87% of reassembly time, and cost ~2x per read (318 vs 143-175 us/read); 5 cells: 60%. So the lever is
+how many haplotypes reach scoring (every cell with reads is scored against all of them), more than how many reads
+are assembled. "haps" in the diagnostics can exceed the cap 32 (392 regions at 21 cells): to check.
