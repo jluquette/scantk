@@ -267,11 +267,70 @@ public final class ScantkCombine extends GATKTool {
     private final Map<ReadsPathDataSource, ReadsPathDataSource> lowSources = new java.util.IdentityHashMap<>();
 
     private ReadsPathDataSource openReads(final List<Path> paths) {
-        final ReadsPathDataSource ds = new ReadsPathDataSource(paths, makeSamReaderFactory());
+        final ReadsPathDataSource ds = shareDictionaries(new ReadsPathDataSource(paths, readerFactory()));
         if (lowMmq != null) {
-            lowSources.put(ds, new ReadsPathDataSource(paths, makeSamReaderFactory()));
+            lowSources.put(ds, shareDictionaries(new ReadsPathDataSource(paths, readerFactory())));
         }
         return ds;
+    }
+
+    /** BAMs whose contigs differ in order or names from the reference's are read through ContigTranslatingReader. */
+    private htsjdk.samtools.SamReaderFactory readerFactory() {
+        return ContigTranslatingReader.factory(makeSamReaderFactory(), getReferenceDictionary());
+    }
+
+    /**
+     * One sequence dictionary object per distinct dictionary among the BAM headers (each cell's, in each
+     * data source, and the merged one): with hg38's 3,366 contigs a dictionary is about 2 MB, and two data
+     * sources hold every cell's header, so without sharing each cell costs about 8 MB of heap for
+     * dictionaries alone.
+     *
+     * Real projects mix BAMs aligned to slightly different builds of one genome (with or without alt,
+     * decoy or HLA contigs, other UR/AS/M5 tags) and with different aligner settings. So a header's
+     * dictionary is replaced only by one that is equal in every field: SAMSequenceDictionary.equals
+     * compares each contig's index, name, length, alternative names and all attributes. (Not
+     * isSameDictionary: when both sides carry M5 it skips the names, and it ignores UR/AS/SP.) A dictionary
+     * that differs in anything keeps its own object and starts a group of its own; the reads' contig
+     * indices and the header merger's index translation (built earlier, keyed by header identity) are
+     * unchanged in every case.
+     */
+    private final Map<Integer, List<SAMSequenceDictionary>> sharedDicts = new HashMap<>();
+    private int dictsShared = 0;
+
+    private ReadsPathDataSource shareDictionaries(final ReadsPathDataSource ds) {
+        try {
+            final java.lang.reflect.Field f = ReadsPathDataSource.class.getDeclaredField("readers");
+            f.setAccessible(true);
+            @SuppressWarnings("unchecked")
+            final Map<htsjdk.samtools.SamReader, ?> readers = (Map<htsjdk.samtools.SamReader, ?>) f.get(ds);
+            for (final htsjdk.samtools.SamReader r : readers.keySet()) {
+                share(r.getFileHeader());
+            }
+        } catch (final ReflectiveOperationException | RuntimeException ex) {
+            logger.warn("scantk combine: could not share BAM sequence dictionaries (" + ex + "); continuing without");
+            return ds;
+        }
+        share(ds.getHeader());
+        return ds;
+    }
+
+    private void share(final SAMFileHeader h) {
+        final SAMSequenceDictionary d = h.getSequenceDictionary();
+        if (d == null || d.isEmpty()) {
+            return;
+        }
+        final List<SAMSequenceDictionary> same = sharedDicts.computeIfAbsent(d.size(), k -> new ArrayList<>());
+        for (final SAMSequenceDictionary c : same) {
+            if (c == d) {
+                return;
+            }
+            if (c.equals(d)) {
+                h.setSequenceDictionary(c);
+                dictsShared++;
+                return;
+            }
+        }
+        same.add(d);
     }
 
     private void closeReads(final ReadsPathDataSource ds) {
@@ -1503,6 +1562,8 @@ public final class ScantkCombine extends GATKTool {
         if (skipIdentical) {
             logger.info("scantk combine: " + NativePairHMM.skipStats());
         }
+        logger.info("scantk combine: BAM sequence dictionaries: " + sharedDicts.values().stream().mapToInt(List::size).sum()
+                + " distinct, " + dictsShared + " header copies shared");
         logger.info("scantk combine: seconds by stage " + clock.secs.entrySet().stream()
                 .map(e -> String.format("%s %.1f", e.getKey(), e.getValue())).collect(Collectors.joining(", ")));
     }
