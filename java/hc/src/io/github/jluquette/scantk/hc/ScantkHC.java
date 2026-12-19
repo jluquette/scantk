@@ -100,6 +100,134 @@ public final class ScantkHC extends AssemblyRegionWalker {
               optional = true)
     public List<String> mmqOutputs = new ArrayList<>();
 
+    @Argument(fullName = "call-mmq",
+              doc = "Call at this minimum mapping quality (activity, assembly, genotypes and every standard field), "
+                    + "and score the reads from --minimum-mapping-quality up to it against the same haplotypes, "
+                    + "recording AD and DP over both read sets as FORMAT AD_MMQn and DP_MMQn "
+                    + "(n = --minimum-mapping-quality). Not with --mmq-output or banded GVCF output.",
+              optional = true)
+    public Integer callMmq = null;
+
+    @Argument(fullName = "low-mmq-scoring-min",
+              doc = "With --call-mmq: lowest mapping quality of the reads scored for AD_MMQn/DP_MMQn. Default: "
+                    + "--mapping-quality-threshold-for-genotyping (20), which is what GATK counts in AD and DP "
+                    + "when it calls at --minimum-mapping-quality n",
+              optional = true)
+    public int lowScoringMin = -1;
+
+    /** --call-mmq: the lower threshold (n), the reads between, and the engine hook. */
+    private int lowMmq = -1;
+    private LowReads low = null;
+    private RandomState lowRandom = null;
+    private org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkLowMq.Config lowConfig = null;
+
+    /** The --call-mmq lower-MAPQ reads of one contig, handed out per region (padded span). */
+    private static final class LowReads {
+        private final Iterator<GATKRead> reads;
+        private final java.util.ArrayDeque<GATKRead> held = new java.util.ArrayDeque<>();
+        private GATKRead peek = null;
+
+        LowReads(final Iterator<GATKRead> reads) {
+            this.reads = reads;
+        }
+
+        /** Reads overlapping span, in order; spans must not move backwards. */
+        List<GATKRead> overlapping(final SimpleInterval span) {
+            while (true) {
+                if (peek == null) {
+                    if (!reads.hasNext()) {
+                        break;
+                    }
+                    peek = reads.next();
+                }
+                if (peek.getStart() > span.getEnd()) {
+                    break;
+                }
+                held.add(peek);
+                peek = null;
+            }
+            held.removeIf(r -> r.getEnd() < span.getStart());
+            final List<GATKRead> out = new ArrayList<>();
+            for (final GATKRead r : held) {
+                if (r.getStart() <= span.getEnd()) {
+                    out.add(r);
+                }
+            }
+            return out;
+        }
+    }
+
+    // Experiment E1 (activity from single-sample runs); see ActivityEvaluator.
+    @Argument(fullName = "activity-dump", doc = "E1: write this single-sample run's activity inputs to "
+              + "PREFIX.mmqN.e1.gz and PREFIX.mmqN.pl.gz", optional = true)
+    public String activityDump = null;
+
+    @Argument(fullName = "activity-replay", doc = "E1: take each sample's activity inputs from its "
+              + "single-sample dump PREFIX (repeat once per sample)", optional = true)
+    public List<String> activityReplay = new ArrayList<>();
+
+    @Argument(fullName = "activity-verify", doc = "E1: also compute activity with the engine and count differences",
+              optional = true)
+    public boolean activityVerify = false;
+
+    @Argument(fullName = "activity-regions", doc = "E2: build assembly regions from the --activity-replay "
+              + "files without pileups (pileups only where downsampling may have changed them)", optional = true)
+    public boolean activityRegions = false;
+
+    @Argument(fullName = "activity-only", doc = "E2: with --activity-dump, write activity only; call no regions",
+              optional = true)
+    public boolean activityOnly = false;
+
+    @Argument(fullName = "region-log", doc = "E1: write each assembly region to PREFIX.mmqN.regions.tsv",
+              optional = true)
+    public String regionLog = null;
+
+    @Argument(fullName = "debug-region", doc = "Debug: at the active region holding CONTIG:POS, write its reads to "
+              + "PREFIX.mmqN.bam and call it N more times with shifted identity hashes, logging any difference "
+              + "(CONTIG:POS:N:PREFIX)", optional = true)
+    public String debugRegion = null;
+
+    @Argument(fullName = "assembly-screen", doc = "E4b: TSV of CONTIG START END SAMPLE[,SAMPLE...] (1-based, "
+              + "inclusive); an assembly region that overlaps these lines keeps only the reads of the samples they "
+              + "name, and a region that overlaps none keeps no reads. For discovery runs: genotypes of screened-out "
+              + "samples are not meaningful", optional = true)
+    public String assemblyScreen = null;
+
+    @Argument(fullName = "screen-assembly-only", doc = "E4b: with --assembly-screen, screened-out samples' reads "
+              + "are left out of local assembly only; every sample is still genotyped against the haplotypes",
+              optional = true)
+    public boolean screenAssemblyOnly = false;
+
+    /** E4b --assembly-screen lines, by contig, in file order. */
+    private java.util.Map<String, java.util.List<Object[]>> screen = null;
+
+    private java.util.Set<String> screenedSamples(final AssemblyRegion region) {
+        final java.util.Set<String> keep = new java.util.HashSet<>();
+        for (final Object[] e : screen.getOrDefault(region.getContig(), java.util.Collections.emptyList())) {
+            if ((int) e[0] <= region.getPaddedSpan().getEnd() && (int) e[1] >= region.getPaddedSpan().getStart()) {
+                keep.addAll((java.util.Set<String>) e[2]);
+            }
+        }
+        return keep;
+    }
+
+    private void loadScreen() {
+        screen = new java.util.HashMap<>();
+        try {
+            for (final String line : java.nio.file.Files.readAllLines(java.nio.file.Paths.get(assemblyScreen))) {
+                if (line.isEmpty() || line.startsWith("#")) {
+                    continue;
+                }
+                final String[] t = line.split("\t");
+                screen.computeIfAbsent(t[0], k -> new java.util.ArrayList<>()).add(new Object[] {
+                        Integer.parseInt(t[1]), Integer.parseInt(t[2]),
+                        new java.util.HashSet<>(java.util.Arrays.asList(t.length > 3 ? t[3].split(",") : new String[0]))});
+            }
+        } catch (final java.io.IOException e) {
+            throw new UserException.CouldNotReadInputFile(assemblyScreen, e);
+        }
+    }
+
     /** One engine: a mapping-quality threshold and everything that calls at it. */
     private static final class Branch {
         final int mmq;
@@ -108,7 +236,11 @@ public final class ScantkHC extends AssemblyRegionWalker {
         VariantContextWriter writer;
         CountingReadFilter readFilter;
         RandomState random;
-        AssemblyRegionIterator regions;
+        Iterator<AssemblyRegion> regions;
+        FileActivityRegionIterator fileRegions;
+        ActivityEvaluator activity;
+        java.io.PrintWriter regionLog;
+        long[] pulled = new long[1];
         int position;
         boolean done;
 
@@ -197,6 +329,24 @@ public final class ScantkHC extends AssemblyRegionWalker {
 
     private void makeBranches() {
         final int base = baseMinimumMappingQuality();
+        if (callMmq != null) {
+            if (!mmqOutputs.isEmpty()) {
+                throw new UserException.BadInput("--call-mmq cannot be combined with --mmq-output");
+            }
+            if (callMmq <= base) {
+                throw new UserException.BadInput("--call-mmq " + callMmq + " must be above --minimum-mapping-quality " + base);
+            }
+            if (hcArgs.emitReferenceConfidence == ReferenceConfidenceMode.GVCF) {
+                throw new UserException.BadInput("--call-mmq needs -ERC BP_RESOLUTION or NONE (banded GVCF blocks would drop "
+                        + "the per-position AD_MMQn/DP_MMQn)");
+            }
+            lowMmq = base;
+            branches.add(new Branch(callMmq, outputVCF));
+            if (assemblyRegionOut != null) {
+                throw new UserException("scantk hc does not support --assembly-region-out");
+            }
+            return;
+        }
         branches.add(new Branch(base, outputVCF));
         final Set<String> paths = new HashSet<>();
         paths.add(outputVCF.toString());
@@ -244,10 +394,41 @@ public final class ScantkHC extends AssemblyRegionWalker {
             NativePairHMM.install(b.engine);
             b.writer = b.engine.makeVCFWriter(b.path, dict, createOutputVariantIndex, createOutputVariantMD5,
                     outputSitesOnlyVCFs);
-            b.engine.writeHeader(b.writer, dict, getDefaultToolVCFHeaderLines());
+            final Set<htsjdk.variant.vcf.VCFHeaderLine> toolLines = new java.util.LinkedHashSet<>(getDefaultToolVCFHeaderLines());
+            if (lowMmq >= 0) {
+                toolLines.addAll(org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkLowMq.headerLines(lowMmq));
+                lowConfig = new org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkLowMq.Config(
+                        b.engine, lowMmq, lowScoringMin);
+            }
+            b.engine.writeHeader(b.writer, dict, toolLines);
             b.readFilter = makeReadFilter();
+            if (activityRegions) {
+                if (activityReplay.isEmpty() || activityDump != null || activityVerify) {
+                    throw new UserException("--activity-regions needs --activity-replay, without dump or verify");
+                }
+            } else if (activityDump != null || !activityReplay.isEmpty() || activityVerify) {
+                final List<String> replayFiles = new ArrayList<>();
+                for (final String prefix : activityReplay) {
+                    replayFiles.add(prefix + ".mmq" + b.mmq + ".e1.gz");
+                }
+                b.activity = new ActivityEvaluator(b.engine, header, "MAPQ " + b.mmq,
+                        activityDump == null ? null : activityDump + ".mmq" + b.mmq, replayFiles, activityVerify);
+            }
+            if (regionLog != null) {
+                try {
+                    b.regionLog = new java.io.PrintWriter(new java.io.BufferedWriter(
+                            new java.io.FileWriter(regionLog + ".mmq" + b.mmq + ".regions.tsv")));
+                } catch (final java.io.IOException ex) {
+                    throw new UserException.CouldNotCreateOutputFile(regionLog, ex);
+                }
+            }
             b.random = RandomState.capture();
             logger.info("scantk hc: calling at minimum mapping quality " + b.mmq + " -> " + b.path);
+        }
+        if (lowMmq >= 0) {
+            lowRandom = RandomState.capture();
+            logger.info("scantk hc: scoring reads with mapping quality " + lowMmq + "-" + (callMmq - 1)
+                    + " for AD_MMQ" + lowMmq + "/DP_MMQ" + lowMmq + " (genotyping threshold " + lowConfig.scoringMinimum() + ")");
         }
     }
 
@@ -264,7 +445,30 @@ public final class ScantkHC extends AssemblyRegionWalker {
             // No transformers, filter or downsampler: raw reads in the shard's padded intervals.
             final MultiIntervalLocalReadShard shard = new MultiIntervalLocalReadShard(
                     contigIntervals, assemblyRegionArgs.assemblyRegionPadding, ScantkEngineAccess.reads(this));
-            final ReadTee tee = new ReadTee(shard.iterator(), branches.size());
+            final ReadTee tee = new ReadTee(shard.iterator(), branches.size() + (lowMmq >= 0 ? 1 : 0));
+            if (lowMmq >= 0) {
+                // GATK's order as for the engines, on the reads between the two thresholds only
+                final int lo = lowMmq;
+                final int hi = callMmq;
+                final int k = branches.size();
+                tee.keepOnly(k, r -> r.getMappingQuality() >= lo && r.getMappingQuality() < hi);
+                final ReadFilter lowFilter = makeReadFilter();
+                Iterator<GATKRead> reads = tee.branch(k);
+                reads = new ReadTransformingIterator(reads, makePreReadFilterTransformer());
+                reads = new ReadFilteringIterator(reads, lowFilter.and(new ReadFilter() {
+                    private static final long serialVersionUID = 1L;
+                    @Override
+                    public boolean test(final GATKRead read) {
+                        return read.getMappingQuality() >= lo && read.getMappingQuality() < hi;
+                    }
+                }));
+                reads = new ReadTransformingIterator(reads, makePostReadFilterTransformer());
+                final ReadsDownsampler downsampler = createDownsampler();
+                if (downsampler != null) {
+                    reads = new ReadsDownsamplingIterator(reads, downsampler);
+                }
+                low = new LowReads(reads);
+            }
 
             for (int k = 0; k < branches.size(); k++) {
                 final Branch b = branches.get(k);
@@ -282,14 +486,42 @@ public final class ScantkHC extends AssemblyRegionWalker {
                             }
                         }));
                 reads = new ReadTransformingIterator(reads, makePostReadFilterTransformer());
+                OverflowTracker overflow = null;
+                if (activityRegions) {
+                    overflow = new OverflowTracker(reads, header, assemblyRegionArgs.maxReadsPerAlignmentStart);
+                    reads = overflow;
+                }
                 final ReadsDownsampler downsampler = createDownsampler();
                 if (downsampler != null) {
                     reads = new ReadsDownsamplingIterator(reads, downsampler);
                 }
+                if (regionLog != null) {
+                    final Iterator<GATKRead> inner = reads;
+                    final long[] count = b.pulled;
+                    reads = new Iterator<GATKRead>() {
+                        @Override public boolean hasNext() { return inner.hasNext(); }
+                        @Override public GATKRead next() { count[0]++; return inner.next(); }
+                    };
+                }
                 b.random.restore();
+                if (activityRegions) {
+                    final java.util.Map<String, ActivityFile.CompactReader> files = new java.util.HashMap<>();
+                    for (final String prefix : activityReplay) {
+                        final ActivityFile.CompactReader f =
+                                new ActivityFile.CompactReader(prefix + ".mmq" + b.mmq + ".pl.gz");
+                        files.put(f.sample, f);
+                    }
+                    if (b.fileRegions != null) {
+                        logger.info("E2 MAPQ " + b.mmq + ": " + b.fileRegions.summary());
+                        b.fileRegions.close();
+                    }
+                    b.fileRegions = new FileActivityRegionIterator(reads, overflow, shard.getIntervals(), header,
+                            reference, assemblyRegionArgs, b.engine, files);
+                    b.regions = b.fileRegions;
+                } else
                 b.regions = new AssemblyRegionIterator(
                         new BranchShard(shard.getIntervals(), shard.getPaddedIntervals(), reads),
-                        header, reference, features, new SampleSplitEvaluator(b.engine), assemblyRegionArgs,
+                        header, reference, features, b.activity != null ? b.activity : new SampleSplitEvaluator(b.engine), assemblyRegionArgs,
                         shouldTrackPileupsForAssemblyRegions());
                 b.random = RandomState.capture();
                 b.position = -1;
@@ -304,6 +536,9 @@ public final class ScantkHC extends AssemblyRegionWalker {
         for (final Branch b : branches) {
             logger.info("MAPQ " + b.mmq + ": " + b.readFilter.getSummaryLine());
         }
+        if (lowMmq >= 0) {
+            logger.info("AD_MMQ" + lowMmq + ": " + org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkLowMq.summary());
+        }
     }
 
     private Branch furthestBehind() {
@@ -314,6 +549,50 @@ public final class ScantkHC extends AssemblyRegionWalker {
             }
         }
         return best;
+    }
+
+    /** --debug-region: dump the region's reads, then call it again under shifted identity hashes. */
+    private void debugRegion(final Branch b, final AssemblyRegion region, final FeatureContext features,
+                             final ReferenceContext reference, final List<VariantContext> calls) {
+        final String[] f = debugRegion.split(":");
+        final int pos = Integer.parseInt(f[1]);
+        if (!region.getContig().equals(f[0]) || pos < region.getStart() || pos > region.getEnd()) {
+            return;
+        }
+        final int n = Integer.parseInt(f[2]);
+        final String prefix = f[3] + ".mmq" + b.mmq;
+        final SAMFileHeader header = getHeaderForReads().clone();
+        header.setSortOrder(SAMFileHeader.SortOrder.coordinate);
+        try (htsjdk.samtools.SAMFileWriter w = new htsjdk.samtools.SAMFileWriterFactory()
+                .makeBAMWriter(header, false, new java.io.File(prefix + ".bam"))) {
+            region.getReads().forEach(r -> w.addAlignment(r.convertToSAMRecord(header)));
+        }
+        final String want = describe(calls);
+        try (java.io.PrintWriter log = new java.io.PrintWriter(new java.io.FileWriter(prefix + ".txt"))) {
+            log.println("region\t" + region.getContig() + ":" + region.getStart() + "-" + region.getEnd()
+                    + "\treads\t" + region.getReads().size());
+            log.println("call0\t" + want);
+            final RandomState saved = RandomState.capture();
+            for (int i = 1; i <= n; i++) {
+                for (int k = 0; k < 7 * i; k++) {
+                    System.identityHashCode(new Object());
+                }
+                saved.restore();
+                final String got = describe(b.engine.callRegion(region, features, reference));
+                log.println("repeat" + i + "\t" + (got.equals(want) ? "same" : "DIFFERENT\t" + got));
+            }
+            saved.restore();
+        } catch (final java.io.IOException ex) {
+            throw new UserException.CouldNotCreateOutputFile(prefix + ".txt", ex);
+        }
+    }
+
+    private static String describe(final List<VariantContext> calls) {
+        final StringBuilder sb = new StringBuilder();
+        for (final VariantContext vc : calls) {
+            sb.append(vc.toStringDecodeGenotypes()).append(" | ");
+        }
+        return sb.toString();
     }
 
     /** Calls one assembly region for one engine, with that engine's random state in place. */
@@ -328,8 +607,57 @@ public final class ScantkHC extends AssemblyRegionWalker {
             }
             final ReferenceContext referenceContext = new ReferenceContext(reference, region.getPaddedSpan());
             final FeatureContext featureContext = new FeatureContext(features, region.getPaddedSpan());
-            final List<VariantContext> calls = b.engine.callRegion(region, featureContext, referenceContext);
+            final long seedBefore = b.regionLog != null ? RandomState.seedFingerprint() : 0;
+            NativePairHMM.resetHaplotypes();
+            if (assemblyScreen != null) {
+                if (screen == null) {
+                    loadScreen();
+                }
+                final java.util.Set<String> keep = screenedSamples(region);
+                final SAMFileHeader h = getHeaderForReads();
+                final List<org.broadinstitute.hellbender.utils.read.GATKRead> drop = new java.util.ArrayList<>();
+                for (final org.broadinstitute.hellbender.utils.read.GATKRead r : region.getReads()) {
+                    if (!keep.contains(org.broadinstitute.hellbender.utils.read.ReadUtils.getSampleName(r, h))) {
+                        drop.add(r);
+                    }
+                }
+                if (screenAssemblyOnly) {
+                    org.broadinstitute.hellbender.tools.walkers.haplotypecaller.readthreading.ScantkAssemblyScreen.set(
+                            r -> keep.contains(org.broadinstitute.hellbender.utils.read.ReadUtils.getSampleName(r, h)));
+                } else {
+                    region.removeAll(drop);
+                }
+            }
+            List<VariantContext> calls;
+            if (low != null && !activityOnly) {
+                // the lower-MAPQ stream has its own random state (its downsampler), like an engine
+                final RandomState mine = RandomState.capture();
+                lowRandom.restore();
+                final List<GATKRead> lowReads = low.overlapping(region.getPaddedSpan());
+                lowRandom = RandomState.capture();
+                mine.restore();
+                org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkLowMq.begin(lowConfig, lowReads, region);
+            }
+            try {
+                calls = activityOnly ? java.util.Collections.emptyList()
+                        : b.engine.callRegion(region, featureContext, referenceContext);
+                if (low != null) {
+                    calls = org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkLowMq.finish(calls);
+                }
+            } finally {
+                org.broadinstitute.hellbender.tools.walkers.haplotypecaller.readthreading.ScantkAssemblyScreen.clear();
+                org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkLowMq.clear();
+            }
+            if (debugRegion != null && region.isActive() && !activityOnly) {
+                debugRegion(b, region, featureContext, referenceContext, calls);
+            }
             calls.forEach(b.writer::add);
+            if (b.regionLog != null) {
+                b.regionLog.println(region.getContig() + "\t" + region.getStart() + "\t" + region.getEnd()
+                        + "\t" + region.isActive() + "\t" + b.pulled[0] + "\t" + region.getReads().size()
+                        + "\t" + seedBefore + "\t" + RandomState.seedFingerprint()
+                        + "\t" + NativePairHMM.haplotypeCount + "\t" + Long.toHexString(NativePairHMM.haplotypeFingerprint));
+            }
             b.position = region.getStart();
             if (b == branches.get(0)) {
                 progressMeter.update(region.getSpan());
@@ -349,6 +677,16 @@ public final class ScantkHC extends AssemblyRegionWalker {
         for (final Branch b : branches) {
             if (b.writer != null) {
                 b.writer.close();
+            }
+            if (b.activity != null) {
+                b.activity.finish();
+            }
+            if (b.fileRegions != null) {
+                logger.info("E2 MAPQ " + b.mmq + ": " + b.fileRegions.summary());
+                b.fileRegions.close();
+            }
+            if (b.regionLog != null) {
+                b.regionLog.close();
             }
             if (b.engine != null) {
                 b.engine.shutdown();

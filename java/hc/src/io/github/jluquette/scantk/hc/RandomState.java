@@ -40,6 +40,12 @@ final class RandomState {
         return s;
     }
 
+    /** E2 diagnostics: java.util.Random's seed, as a fingerprint of GATK's main generator. */
+    static long seedFingerprint() {
+        final Object seed = get(Utils.getRandomGenerator(), "seed");
+        return ((AtomicLong) seed).get();
+    }
+
     /** Put the generators back in this state. */
     void restore() {
         for (final Object[] e : saved) {

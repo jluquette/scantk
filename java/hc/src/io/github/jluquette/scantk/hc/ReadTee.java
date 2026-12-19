@@ -18,21 +18,37 @@ final class ReadTee {
 
     private final Iterator<GATKRead> source;
     private final ArrayDeque<GATKRead>[] buffers;
+    private final java.util.function.Predicate<GATKRead>[] keep;
 
     @SuppressWarnings("unchecked")
     ReadTee(final Iterator<GATKRead> source, final int branches) {
         this.source = source;
         this.buffers = new ArrayDeque[branches];
+        this.keep = new java.util.function.Predicate[branches];
         for (int i = 0; i < branches; i++) {
             buffers[i] = new ArrayDeque<>();
         }
+    }
+
+    /** Branch k (not 0) receives only the reads this keeps, so it copies only those. */
+    void keepOnly(final int k, final java.util.function.Predicate<GATKRead> p) {
+        if (k == 0) {
+            throw new IllegalArgumentException("branch 0 takes every read");
+        }
+        keep[k] = p;
     }
 
     Iterator<GATKRead> branch(final int k) {
         return new Iterator<GATKRead>() {
             @Override
             public boolean hasNext() {
-                return !buffers[k].isEmpty() || pull();
+                // a filtered branch may receive nothing from a pull
+                while (buffers[k].isEmpty()) {
+                    if (!pull()) {
+                        return false;
+                    }
+                }
+                return true;
             }
 
             @Override
@@ -53,7 +69,9 @@ final class ReadTee {
         final GATKRead read = source.next();
         buffers[0].add(read);
         for (int i = 1; i < buffers.length; i++) {
-            buffers[i].add(read.copy());
+            if (keep[i] == null || keep[i].test(read)) {
+                buffers[i].add(read.copy());
+            }
         }
         return true;
     }
