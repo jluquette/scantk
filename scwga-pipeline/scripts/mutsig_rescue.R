@@ -56,11 +56,11 @@ suppressMessages(library(scan2))
 suppressMessages(library(future))
 suppressMessages(library(progressr))
 plan(multicore, workers=n.cores)
-
+options(scan2.threads=n.cores)  # threaded r-scan2 code
 if (!is.null(add.muts))
     add.muts <- data.table::fread(add.muts)
 
-summary <- scan2::mutsig.rescue(setNames(in.rdas, out.rdas), add.muts=add.muts,
+summary <- scan2::mutsig_rescue(setNames(in.rdas, out.rdas), add.muts=add.muts,
     rescue.target.fdr=rescue.target.fdr)
 
 data.table::fwrite(summary$muts, file=out.txt, sep='\t')

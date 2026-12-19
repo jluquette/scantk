@@ -27,6 +27,7 @@ library(progressr)
 
 if (n.cores > 1) {
     plan(multicore, workers=n.cores)
+    options(scan2.threads=n.cores)  # threaded r-scan2 code
 } else {
     plan(sequential)
 }
@@ -43,7 +44,7 @@ read.alts.for.samples <- function(path, region, meta) {
     tf <- Rsamtools::TabixFile(path)
     open(tf)
     # header is not parsed, it's a string of column names separated by tabs
-    header <- read.tabix.header(tf)
+    header <- read_tabix_header(tf)
     close(tf)
 
     cols <- strsplit(header, '\t')[[1]]
@@ -63,7 +64,7 @@ read.alts.for.samples <- function(path, region, meta) {
     }
 
     # Only read the alt counts for samples in the metadata table.
-    read.tabix.data(path=path, region=region, header=header,
+    read_tabix_data(path=path, region=region, header=header,
         colClasses=cols.to.read)
 }
     
@@ -111,11 +112,11 @@ cat("Bulks: ")
 print(meta[amp=='bulk']$sample)
 
 # dummy.object only used to build GRanges intervals for chunked pipeline
-config <- scan2::read.config(configf)
+config <- scan2::read_config(configf)
 config$bulk_sample <- 'PLACEHOLDER'
 config$sex <- 'male'
-dummy.object <- scan2::make.scan(config=config)
-grs <- scan2::analysis.set.tiling.for.parallelization(object=dummy.object)
+dummy.object <- scan2::make_scan(config=config)
+grs <- scan2::analysis_set_tiling_for_parallelization(object=dummy.object)
 
 # map donor <-> sample IDs
 dmap <- meta$donor   

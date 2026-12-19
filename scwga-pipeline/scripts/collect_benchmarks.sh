@@ -166,10 +166,8 @@ elif [ "x$analysis" == "xcall_mutations" ]; then
 
 
     echo "AB model fitting (method=$abmodel_method)"
+    # both fit methods write ab_model/ (before 2026-12, gradient descent wrote ab_model_gradient/)
     ab_suffix=""
-    if [ "x$abmodel_method" == "xgradient_descent" ]; then
-        ab_suffix="_gradient"
-    fi
     for sc in $scs; do
         if [ $(echo "$abmodel_use_fit_samples" | tr ' ' '\n' | grep -c "^$sc\$") == "1" ]; then
             echo "skipping AB model for sample $sc (use_fit)"

@@ -43,6 +43,7 @@ suppressMessages(library(progressr))
 
 if (n.cores > 1) {
     plan(multicore, workers=n.cores)
+    options(scan2.threads=n.cores)  # threaded r-scan2 code
 } else {
     plan(sequential)
 }
@@ -51,7 +52,7 @@ cat("Summarizing SCAN2 object with", nbrOfWorkers(), "cores.\n")
 progressr::handlers(global=TRUE)
 
 load(in.rda, verb=TRUE)
-smry <- make.summary.scan2(results, quiet=FALSE, preserve.object=FALSE)
+smry <- make_summary_scan2(results, quiet=FALSE, preserve.object=FALSE)
 save(smry, file=out.rda, compress=FALSE)
 
 if ('snakemake' %in% ls()) {

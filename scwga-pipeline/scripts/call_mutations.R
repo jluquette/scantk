@@ -48,8 +48,8 @@ library(scan2)
 library(future)
 library(progressr)
 plan(multicore, workers=n.cores)
-
-results <- make.scan(config.path=config.yaml,
+options(scan2.threads=n.cores)  # threaded r-scan2 code
+results <- make_scan(config.path=config.yaml,
         single.cell=sc.sample,
         # Record version info
         pipeline.version=scan2.version,
@@ -59,7 +59,7 @@ results <- make.scan(config.path=config.yaml,
 with_progress({
     # handler_newline causes alot of printing, but it's log-friendly
     handlers(handler_newline())
-    results <- run.pipeline(results,
+    results <- run_pipeline(results,
         int.tab=int.tab, abfits=abmodel.fits,
         sccigars=sccigars, bulkcigars=bulkcigars,
         trainingcigars=cigardata, dptab=dptab,
@@ -71,7 +71,7 @@ with_progress({
         abmodel.covs=abmodel.covs,
         depth.covs=depth.covs,
         # want coarse tiles for this job.
-        grs.for.parallelization=analysis.set.tiling.for.parallelization(results, total.tiles=24),
+        grs.for.parallelization=analysis_set_tiling_for_parallelization(results, total.tiles=24),
         verbose=FALSE, report.mem=TRUE)
 }, enable=TRUE)
 

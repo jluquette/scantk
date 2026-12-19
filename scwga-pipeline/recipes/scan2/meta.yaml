@@ -21,7 +21,8 @@ requirements:
       - bedtools
       - htslib
       - bcftools>=1.19   # 1.19 is necessary for bcftools view -AA to remove <NON_REF>
-      - r-scan2>=1.2.13
+      # also needed, not yet packaged: the bcftools +mutsigs plugin (jluquette/bcftools-mutsigs)
+      - r-scan2>=2.0.0   # the modernized r-scan2 (jluquette/r-scan2); not yet on bioconda: install from source
       - shyaml
       - r-argparse
 
