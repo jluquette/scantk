@@ -17,11 +17,23 @@ int crev_add_main(int argc, char **argv)
 {
     if (argc < 3 || strcmp(argv[1], "-h") == 0 || strcmp(argv[1], "--help") == 0) {
         fprintf(stderr,
-                "Usage: scantk crev add FILE.crev NAME=PATH [NAME=PATH ...]\n\n"
+                "Usage: scantk crev add [--wait SECONDS] FILE.crev NAME=PATH [NAME=PATH ...]\n\n"
                 "Adds each file PATH to FILE.crev as member NAME (stored, uncompressed), replacing a\n"
                 "member of the same name. One writer at a time: FILE.crev.lock marks an add in\n"
-                "progress. If an add is killed, `scantk crev recover FILE.crev` puts the file back.\n");
+                "progress; --wait waits up to SECONDS for it to go (default: fail at once). If an add\n"
+                "is killed, `scantk crev recover FILE.crev` puts the file back.\n");
         return 2;
+    }
+    long wait = 0;
+    if (strcmp(argv[1], "--wait") == 0) {
+        char *end = NULL;
+        if (argc >= 5) wait = strtol(argv[2], &end, 10);
+        if (argc < 5 || end == argv[2] || *end != '\0' || wait < 0) {
+            tool_err("crev add", "--wait needs a number of seconds, then FILE.crev NAME=PATH ...");
+            return 2;
+        }
+        argc -= 2;
+        argv += 2;
     }
     const char *crev = argv[1];
     for (int i = 2; i < argc; i++) {
@@ -32,6 +44,10 @@ int crev_add_main(int argc, char **argv)
         }
     }
     crev_zip *z = crev_zip_append(crev);
+    for (long waited = 0; !z && errno == EBUSY && waited < wait; waited++) {
+        sleep(1);
+        z = crev_zip_append(crev);
+    }
     if (!z) {
         if (errno == EBUSY)
             tool_err("crev add", "%s.lock exists: another process is adding to %s, or one was killed "

@@ -1284,3 +1284,19 @@ Decisions (Joe):
   truncates back; `scantk crev recover` undoes a killed add when the PID is gone.
 - tests/crev/run.sh checks: add + replace on normal and forced-ZIP64 CREVs (Python zipfile:
   members, contents, CRCs, all stored), reads unchanged through samtools, lock refusal, recovery.
+
+### P2: `scantk bulk` (2026-12-19)
+`libexec/scantk-bulk` (run as `scantk bulk`), per whole chromosome: scantk hc on the bulk (per-base
+GVCF, MAPQ 60 calls with MAPQ 1 counts; the gvcf1.sh flags), a rough GenotypeGVCFs, the
+pipeline's bulk filters for phasing (select_analyzable_sites, phasing_prepare_bulk,
+phasing_prepare_filter_by_qual: biallelic, called, DP >= 11, GQ >= 30, QUAL >= the chromosome's
+5% quantile computed and printed as R's cat(quantile()) does; checked against R), Eagle as in
+snakefile.phasing_eagle, then `crev add --wait` of hc/CHROM.g.vcf.gz, bulk/CHROM.genotyped.vcf.gz
+and bulk/CHROM.phased.tsv.gz (+ indexes; the phased table has phase_info.tab.gz's columns).
+Sub-chromosome -L warns. Each chromosome is its own set of members, so per-chromosome jobs only
+queue on the CREV lock (`crev add --wait SECONDS`).
+
+Test: Gonzalez-Pena bulk, 22:20-30 Mb, from the existing bulk GVCF: 34 s (GenotypeGVCFs, filters,
+Eagle, CREV add), 10,699 phased hSNPs; QUAL cutoffs SNV 122.64, indel 69.25. Comparison with the
+pipeline's phasing (joint QUAL, so the set will differ) waits for the P8 full SCAN2 run on these
+samples. The bulk CREV for chr22 (K scheme) took 9 s to make, 112 MB.
