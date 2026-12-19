@@ -479,6 +479,24 @@ public final class ScantkCombine extends GATKTool {
             return contigs == null ? contig : contigs.toFile(contig);
         }
 
+        /**
+         * Keep only the contig lines of the contigs this run reads: with hg38's 3,366 contigs a GVCF header
+         * holds about 3 MB of contig lines, kept for every cell for the whole run (1,000 cells: 3 GB).
+         * Records decode without them; the output header is built before this.
+         */
+        void trimContigs(final java.util.Set<String> needed) {
+            final VCFHeader h = reader.getFileHeader();
+            final List<htsjdk.samtools.SAMSequenceRecord> keep = new ArrayList<>();
+            for (final htsjdk.variant.vcf.VCFContigHeaderLine l : h.getContigLines()) {
+                if (needed.contains(toCanon(l.getID()))) {
+                    keep.add(l.getSAMSequenceRecord());
+                }
+            }
+            if (keep.size() < h.getContigLines().size()) {
+                h.setSequenceDictionary(new SAMSequenceDictionary(keep));
+            }
+        }
+
         /** Whether this GVCF has a contig matching the reference's (true when it lists no contigs). */
         boolean hasContig(final String contig) {
             final SAMSequenceDictionary d = reader.getFileHeader().getSequenceDictionary();
@@ -712,6 +730,19 @@ public final class ScantkCombine extends GATKTool {
             lowConfigs.put(e, new org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkLowMq.Config(e, lowMmq, lowScoringMin));
         }
         return e;
+    }
+
+    /**
+     * Shuts an engine down and forgets it. lowConfigs holds each engine (and through it its reference
+     * reader, .fai index, dictionary and sequence cache); without the remove every cell's rescoring
+     * engine stayed reachable for the whole run, about 41 copies at 41 cells.
+     */
+    private void shutdown(final HaplotypeCallerEngine e) {
+        try {
+            e.shutdown();
+        } finally {
+            lowConfigs.remove(e);
+        }
     }
 
     /**
@@ -1097,9 +1128,12 @@ public final class ScantkCombine extends GATKTool {
         final ReadsPathDataSource ds = openReads(Collections.singletonList(new GATKPath(c.reads).toPath()));
         try {
             final HaplotypeCallerEngine e = engine(a, ds.getHeader());
-            replayPooled(works, c, a, e, ds);
-            rescoreAlone(works, c, a, e, ds);
-            e.shutdown();
+            try {
+                replayPooled(works, c, a, e, ds);
+                rescoreAlone(works, c, a, e, ds);
+            } finally {
+                shutdown(e);
+            }
         } finally {
             closeReads(ds);
         }
@@ -1552,7 +1586,9 @@ public final class ScantkCombine extends GATKTool {
                         .collect(Collectors.toList());
         final List<Work> works = intervals.stream().map(Work::new).collect(Collectors.toList());
         // a cell whose contigs could not be matched to the reference's would silently add nothing
-        for (final String contig : intervals.stream().map(SimpleInterval::getContig).distinct().collect(Collectors.toList())) {
+        final java.util.Set<String> traversed = intervals.stream().map(SimpleInterval::getContig)
+                .collect(Collectors.toCollection(java.util.LinkedHashSet::new));
+        for (final String contig : traversed) {
             for (final Cell c : cells) {
                 if (!c.hasContig(contig)) {
                     throw new UserException.BadInput(String.format("%s: no contig matches the reference's %s "
@@ -1560,6 +1596,7 @@ public final class ScantkCombine extends GATKTool {
                 }
             }
         }
+        cells.forEach(c -> c.trimContigs(traversed));
 
         ReadsPathDataSource all = null;
         HaplotypeCallerEngine indelEngine = null;
@@ -1683,7 +1720,7 @@ public final class ScantkCombine extends GATKTool {
             diag.close();
         }
         if (indelEngine != null) {
-            indelEngine.shutdown();
+            shutdown(indelEngine);
         }
         if (all != null) {
             closeReads(all);
