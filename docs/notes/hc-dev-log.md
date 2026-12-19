@@ -1227,7 +1227,7 @@ profiles show the graph itself is small (~0.1 MB at 83 cells); the cost is the r
   Avoid concurrent CREV writers (single writer per CREV by design).
 - Phasing: from the bulk's own scantk hc GVCF through a rough GenotypeGVCFs, then the phaser.
   Not bcftools (wasted work, indel calls and indel nomenclature differ from GATK).
-- C code: shared between r-scan2 and scantk in a new library `lib-scantk` (scantk replaces SCAN2
+- C code: shared between r-scan2 and scantk in a new library `libscantk` (scantk replaces SCAN2
   long-term). hc runs two programs: Java pass 1 over the reads, C pass 2 over pass 1's tables.
 - Combine memory: drop read tags HaplotypeCaller never reads (verified in the GATK 4.7.0.0 source).
   No "slim stand-in" reads; revisit combine memory after IAP is understood.
