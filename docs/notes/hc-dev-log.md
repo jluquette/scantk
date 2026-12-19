@@ -1274,3 +1274,13 @@ Decisions (Joe):
 - `scantk-tools libscantk-check` (first step of `make test`): 25 of 25 mutation-model values
   identical to r-scan2's; AB log q as expected with Accelerate.
 - CI: submodules checked out, R source downloaded once and cached, liblapack/libblas on Linux.
+
+### P6 (first part): adding members to a CREV, one writer at a time (2026-12-19)
+- `scantk crev add FILE.crev NAME=PATH ...` (zipwrite.c `crev_zip_append`): reads the central
+  directory, writes new members after the old end of the file, then a new central directory, so
+  readers see the old archive until the add finishes. A same-named member is replaced (old bytes
+  stay, unreferenced; a later compaction can reclaim them).
+- `FILE.crev.lock` (created O_EXCL, holds "PID ORIGINAL_SIZE") enforces one writer; a failed add
+  truncates back; `scantk crev recover` undoes a killed add when the PID is gone.
+- tests/crev/run.sh checks: add + replace on normal and forced-ZIP64 CREVs (Python zipfile:
+  members, contents, CRCs, all stored), reads unchanged through samtools, lock refusal, recovery.

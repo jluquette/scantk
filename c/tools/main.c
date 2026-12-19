@@ -21,8 +21,10 @@ int main(int argc, char **argv)
     crev_register();   /* crev: URLs work without the htslib plugin */
     if (argc >= 2 && strcmp(argv[1], "crev-make") == 0) return crev_make_main(argc - 1, argv + 1);
     if (argc >= 2 && strcmp(argv[1], "crev-info") == 0) return crev_info_main(argc - 1, argv + 1);
+    if (argc >= 2 && strcmp(argv[1], "crev-add") == 0) return crev_add_main(argc - 1, argv + 1);
+    if (argc >= 2 && strcmp(argv[1], "crev-recover") == 0) return crev_recover_main(argc - 1, argv + 1);
     if (argc >= 2 && strcmp(argv[1], "count-cigars") == 0) return count_cigars_main(argc - 1, argv + 1);
     if (argc >= 2 && strcmp(argv[1], "libscantk-check") == 0) return libscantk_check_main(argc - 1, argv + 1);
-    fprintf(stderr, "Usage: scantk-tools crev-make|crev-info|count-cigars|libscantk-check ...\n");
+    fprintf(stderr, "Usage: scantk-tools crev-make|crev-info|crev-add|crev-recover|count-cigars|libscantk-check ...\n");
     return 2;
 }

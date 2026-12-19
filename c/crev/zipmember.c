@@ -124,6 +124,60 @@ int crev_find_member(int fd, const char *name, crev_member *m)
     return 0;
 }
 
+void crev_free_entries(crev_entry *entries, uint64_t n)
+{
+    if (!entries) return;
+    for (uint64_t i = 0; i < n; i++) free(entries[i].name);
+    free(entries);
+}
+
+int crev_list_members(int fd, crev_entry **entries, uint64_t *n_out, uint64_t *cd_off_out)
+{
+    uint64_t cd_off, cd_size, n;
+    *entries = NULL; *n_out = 0;
+    if (find_central(fd, &cd_off, &cd_size, &n) < 0) return -1;
+    if (cd_size > (1u << 30) || n > cd_size / 46 + 1) { errno = EINVAL; return -1; }
+    unsigned char *cd = malloc(cd_size ? cd_size : 1);
+    crev_entry *e = calloc(n ? n : 1, sizeof(*e));
+    if (!cd || !e) { free(cd); free(e); errno = ENOMEM; return -1; }
+    if (read_at(fd, cd, cd_size, cd_off) < 0) { int s = errno; free(cd); free(e); errno = s; return -1; }
+    size_t p = 0;
+    uint64_t i;
+    for (i = 0; i < n; i++) {
+        if (p + 46 > cd_size || le32(cd + p) != SIG_CENTRAL) break;
+        const unsigned char *c = cd + p;
+        uint16_t nlen = le16(c + 28), xlen = le16(c + 30), clen = le16(c + 32);
+        if (p + 46 + nlen + xlen + clen > cd_size) break;
+        crev_entry *t = &e[i];
+        if (!(t->name = strndup((const char *) c + 46, nlen))) break;
+        t->method = le16(c + 10);
+        t->dos_time = le16(c + 12);
+        t->dos_date = le16(c + 14);
+        t->crc = le32(c + 16);
+        uint64_t csize = le32(c + 20);
+        t->size = le32(c + 24);
+        t->local = le32(c + 42);
+        const unsigned char *x = c + 46 + nlen, *xend = x + xlen;
+        while (x + 4 <= xend) {
+            uint16_t id = le16(x), len = le16(x + 2);
+            const unsigned char *v = x + 4, *vend = v + len;
+            if (vend > xend) break;
+            if (id == 0x0001) {
+                if (t->size == 0xffffffffu && v + 8 <= vend) { t->size = le64(v); v += 8; }
+                if (csize == 0xffffffffu && v + 8 <= vend) { csize = le64(v); v += 8; }
+                if (t->local == 0xffffffffu && v + 8 <= vend) { t->local = le64(v); v += 8; }
+            }
+            x = vend;
+        }
+        if (csize != t->size) t->method = 0xffff;
+        p += 46 + nlen + xlen + clen;
+    }
+    free(cd);
+    if (i < n) { crev_free_entries(e, n); errno = EINVAL; return -1; }
+    *entries = e; *n_out = n; *cd_off_out = cd_off;
+    return 0;
+}
+
 int crev_parse_url(const char *url, char **path, char **member)
 {
     if (strncmp(url, "crev:", 5) != 0) { errno = EINVAL; return -1; }

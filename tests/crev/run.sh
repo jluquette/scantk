@@ -101,6 +101,42 @@ print('  %d files: members stored, CRCs good, ZIP64 records where forced, scheme
 sys.exit(0 if ok else 1)
 EOF
 
+echo "crev add and crev recover"
+s=${samples[0]}
+head -c 300000 /dev/urandom > add_a.bin; printf 'second\n' > add_b.txt; printf 'replaced\n' > add_c.txt
+for v in "" z64; do
+    src=$s.crev; [ -n "$v" ] && src=$s.z64.crev
+    cp $src add$v.crev
+    ( [ -n "$v" ] && export SCANTK_CREV_FORCE_ZIP64=1
+      "$SCANTK" crev add add$v.crev extra/a.bin=add_a.bin extra/b.txt=add_b.txt &&
+      "$SCANTK" crev add add$v.crev extra/b.txt=add_c.txt ) || { echo "  crev add failed"; status=1; }
+    python3 - $src add$v.crev <<'EOF' || status=1
+import sys, zipfile
+old, new = sys.argv[1:]
+with zipfile.ZipFile(old) as a, zipfile.ZipFile(new) as b:
+    want = a.namelist() + ['extra/a.bin', 'extra/b.txt']
+    ok = b.namelist() == want and b.testzip() is None
+    ok &= all(a.read(n) == b.read(n) for n in a.namelist())
+    ok &= b.read('extra/a.bin') == open('add_a.bin', 'rb').read() and b.read('extra/b.txt') == b'replaced\n'
+    ok &= all(i.compress_type == zipfile.ZIP_STORED for i in b.infolist())
+print('  %s: members added and replaced, old members unchanged, CRCs good: %s' % (new, 'ok' if ok else 'WRONG'))
+sys.exit(0 if ok else 1)
+EOF
+done
+"$SCANTK" crev info add.crev > /dev/null || { echo "  crev info fails after add"; status=1; }
+samtools view -c "$("$SCANTK" crev url add.crev)" > add.count 2>/dev/null && \
+    samtools view -c "$("$SCANTK" crev url $s.crev)" > orig.count 2>/dev/null && \
+    { cmp -s add.count orig.count && echo "  reads after add: same count through samtools" || { echo "  reads after add: count differs"; status=1; }; }
+cp add.crev locked.crev; touch locked.crev.lock
+if "$SCANTK" crev add locked.crev extra/x=add_b.txt 2> locked.log; then echo "  add ignored the lock"; status=1
+elif cmp -s add.crev locked.crev; then echo "  lock held: add refused, file unchanged"; else echo "  lock held: file changed"; status=1; fi
+rm -f locked.crev.lock
+cp add.crev killed.crev; head -c 12345 /dev/urandom >> killed.crev
+echo "999999 $(wc -c < add.crev | tr -d ' ')" > killed.crev.lock
+if "$SCANTK" crev recover killed.crev 2> killed.log && cmp -s add.crev killed.crev && [ ! -e killed.crev.lock ]; then
+    echo "  recover after a killed add: file restored, lock removed"
+else echo "  recover failed: $(cat killed.log)"; status=1; fi
+
 # The BAM's records as a K CREV holds them: reads SCAN2 never uses (unmapped,
 # secondary, QC fail, duplicate, MAPQ 0) become ghosts, or go if unplaced.
 ghosts() {

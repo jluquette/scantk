@@ -1,9 +1,11 @@
 /* Writing a CREV file (an uncompressed ZIP); see zipwrite.h. */
 #define _POSIX_C_SOURCE 200809L
 #include "zipwrite.h"
+#include "zipmember.h"
 
 #include <errno.h>
 #include <fcntl.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -17,6 +19,8 @@ typedef struct {
     char *name;
     uint64_t size, offset;
     uint32_t crc;
+    uint16_t dos_time, dos_date;
+    int dead;      /* replaced by a later member of the same name */
 } entry;
 
 struct crev_zip {
@@ -26,6 +30,8 @@ struct crev_zip {
     size_t n, cap;
     uint16_t dos_time, dos_date;
     int force64;   /* ZIP64 records even when not needed (tests) */
+    char *lock;    /* appending: the lock file, removed when done */
+    uint64_t orig_size;
 };
 
 static unsigned char *put16(unsigned char *p, uint16_t v) { p[0] = v & 0xff; p[1] = v >> 8; return p + 2; }
@@ -50,12 +56,8 @@ static int write_all(crev_zip *z, const void *buf, size_t n)
     return 0;
 }
 
-crev_zip *crev_zip_create(const char *path)
+static void set_time(crev_zip *z)
 {
-    crev_zip *z = calloc(1, sizeof(*z));
-    if (!z) return NULL;
-    z->fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    if (z->fd < 0) { int s = errno; free(z); errno = s; return NULL; }
     time_t now = time(NULL);
     struct tm tm;
     localtime_r(&now, &tm);
@@ -64,7 +66,79 @@ crev_zip *crev_zip_create(const char *path)
     /* Test hook: real CREVs pass 4 GB, so ZIP64 must be exercised on small files. */
     const char *f = getenv("SCANTK_CREV_FORCE_ZIP64");
     z->force64 = f && *f && strcmp(f, "0") != 0;
+}
+
+crev_zip *crev_zip_create(const char *path)
+{
+    crev_zip *z = calloc(1, sizeof(*z));
+    if (!z) return NULL;
+    z->fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (z->fd < 0) { int s = errno; free(z); errno = s; return NULL; }
+    set_time(z);
     return z;
+}
+
+char *crev_lock_path(const char *path)
+{
+    size_t n = strlen(path);
+    char *l = malloc(n + 6);
+    if (l) { memcpy(l, path, n); memcpy(l + n, ".lock", 6); }
+    return l;
+}
+
+crev_zip *crev_zip_append(const char *path)
+{
+    crev_zip *z = calloc(1, sizeof(*z));
+    if (!z) return NULL;
+    z->fd = -1;
+    int s, lfd = -1;
+    if (!(z->lock = crev_lock_path(path))) goto fail;
+    lfd = open(z->lock, O_WRONLY | O_CREAT | O_EXCL, 0644);
+    if (lfd < 0) {
+        s = errno; free(z->lock); free(z);
+        errno = s == EEXIST ? EBUSY : s;
+        return NULL;
+    }
+    z->fd = open(path, O_RDWR);
+    if (z->fd < 0) goto fail;
+    struct stat st;
+    if (fstat(z->fd, &st) < 0) goto fail;
+    z->orig_size = (uint64_t) st.st_size;
+    char buf[64];
+    int len = snprintf(buf, sizeof buf, "%ld %llu\n", (long) getpid(), (unsigned long long) z->orig_size);
+    if (write(lfd, buf, (size_t) len) != len) goto fail;
+    close(lfd);
+    lfd = -1;
+    crev_entry *ce;
+    uint64_t n, cd_off;
+    if (crev_list_members(z->fd, &ce, &n, &cd_off) < 0) goto fail;
+    z->e = calloc(n ? n : 1, sizeof(entry));
+    if (!z->e) { crev_free_entries(ce, n); goto fail; }
+    z->cap = n ? n : 1;
+    for (uint64_t i = 0; i < n; i++) {
+        if (ce[i].method != 0) { crev_free_entries(ce, n); errno = EINVAL; goto fail; }   /* must be stored */
+        entry *e = &z->e[z->n++];
+        e->name = ce[i].name; ce[i].name = NULL;
+        e->size = ce[i].size; e->offset = ce[i].local; e->crc = ce[i].crc;
+        e->dos_time = ce[i].dos_time; e->dos_date = ce[i].dos_date;
+    }
+    crev_free_entries(ce, n);
+    /* New members go after the old end, so the old central directory stays whole until the new one
+       is written; crev_zip_abort() truncates back. */
+    z->pos = z->orig_size;
+    if (lseek(z->fd, (off_t) z->pos, SEEK_SET) < 0) goto fail;
+    set_time(z);
+    return z;
+ fail:
+    s = errno;
+    if (lfd >= 0) close(lfd);
+    if (z->fd >= 0) close(z->fd);
+    if (z->lock) { unlink(z->lock); free(z->lock); }
+    for (size_t i = 0; i < z->n; i++) free(z->e[i].name);
+    free(z->e);
+    free(z);
+    errno = s;
+    return NULL;
 }
 
 /* Writes a local header; the CRC is patched in by finish_entry(). */
@@ -76,11 +150,16 @@ static int start_entry(crev_zip *z, const char *name, uint64_t size)
         if (!e) return -1;
         z->e = e; z->cap = cap;
     }
+    for (size_t i = 0; i < z->n; i++)
+        if (!z->e[i].dead && strcmp(z->e[i].name, name) == 0) z->e[i].dead = 1;
     entry *e = &z->e[z->n];
     if (!(e->name = strdup(name))) return -1;
     e->size = size;
     e->offset = z->pos;
     e->crc = 0;
+    e->dos_time = z->dos_time;
+    e->dos_date = z->dos_date;
+    e->dead = 0;
     z->n++;
     size_t nlen = strlen(name);
     int z64 = z->force64 || size >= Z32;
@@ -158,15 +237,18 @@ static void free_zip(crev_zip *z)
 {
     for (size_t i = 0; i < z->n; i++) free(z->e[i].name);
     free(z->e);
+    free(z->lock);
     free(z);
 }
 
 int crev_zip_close(crev_zip *z)
 {
-    uint64_t cd_start = z->pos;
+    uint64_t cd_start = z->pos, nlive = 0;
     int ret = 0;
+    for (size_t i = 0; i < z->n; i++) nlive += !z->e[i].dead;
     for (size_t i = 0; i < z->n && ret == 0; i++) {
         entry *e = &z->e[i];
+        if (e->dead) continue;
         size_t nlen = strlen(e->name);
         int zsize = z->force64 || e->size >= Z32, zoff = z->force64 || e->offset >= Z32;
         uint16_t xlen = (zsize || zoff) ? (uint16_t)(4 + 16 * zsize + 8 * zoff) : 0;
@@ -176,8 +258,8 @@ int crev_zip_close(crev_zip *z)
         p = put16(p, xlen ? 45 : 20);
         p = put16(p, 0);
         p = put16(p, 0);
-        p = put16(p, z->dos_time);
-        p = put16(p, z->dos_date);
+        p = put16(p, e->dos_time);
+        p = put16(p, e->dos_date);
         p = put32(p, e->crc);
         p = put32(p, zsize ? Z32 : (uint32_t)e->size);
         p = put32(p, zsize ? Z32 : (uint32_t)e->size);
@@ -198,7 +280,7 @@ int crev_zip_close(crev_zip *z)
         }
     }
     uint64_t cd_size = z->pos - cd_start;
-    int z64 = z->force64 || cd_start >= Z32 || cd_size >= Z32 || z->n >= 0xffff;
+    int z64 = z->force64 || cd_start >= Z32 || cd_size >= Z32 || nlive >= 0xffff;
     if (ret == 0 && z64) {
         uint64_t z64_pos = z->pos;
         unsigned char h[56 + 20], *p = h;
@@ -207,7 +289,7 @@ int crev_zip_close(crev_zip *z)
         p = put16(p, 3 << 8 | 45);
         p = put16(p, 45);
         p = put32(p, 0); p = put32(p, 0);        /* disks */
-        p = put64(p, z->n); p = put64(p, z->n);
+        p = put64(p, nlive); p = put64(p, nlive);
         p = put64(p, cd_size);
         p = put64(p, cd_start);
         p = put32(p, 0x07064b50u);               /* locator */
@@ -220,15 +302,20 @@ int crev_zip_close(crev_zip *z)
         unsigned char h[22], *p = h;
         p = put32(p, 0x06054b50u);
         p = put16(p, 0); p = put16(p, 0);
-        p = put16(p, z64 ? 0xffff : (uint16_t)z->n);
-        p = put16(p, z64 ? 0xffff : (uint16_t)z->n);
+        p = put16(p, z64 ? 0xffff : (uint16_t)nlive);
+        p = put16(p, z64 ? 0xffff : (uint16_t)nlive);
         p = put32(p, z64 ? Z32 : (uint32_t)cd_size);
         p = put32(p, z64 ? Z32 : (uint32_t)cd_start);
         p = put16(p, 0);
         if (write_all(z, h, 22) < 0) ret = -1;
     }
+    if (ret == 0 && z->lock && fsync(z->fd) < 0) ret = -1;
     int save = errno;
+    if (ret < 0 && z->lock) {   /* appending: put the file back as it was */
+        if (ftruncate(z->fd, (off_t) z->orig_size) == 0) unlink(z->lock);
+    }
     if (close(z->fd) < 0 && ret == 0) { ret = -1; save = errno; }
+    if (ret == 0 && z->lock) unlink(z->lock);
     free_zip(z);
     errno = save;
     return ret;
@@ -236,6 +323,7 @@ int crev_zip_close(crev_zip *z)
 
 void crev_zip_abort(crev_zip *z)
 {
+    if (z->lock && ftruncate(z->fd, (off_t) z->orig_size) == 0) unlink(z->lock);
     close(z->fd);
     free_zip(z);
 }

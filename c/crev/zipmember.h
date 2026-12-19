@@ -20,6 +20,23 @@ typedef struct {
  * of a failed read. */
 int crev_find_member(int fd, const char *name, crev_member *m);
 
+/* One entry of the central directory, as crev_list_members() returns it. */
+typedef struct {
+    char *name;        /* NUL-terminated, newly allocated */
+    uint64_t size;     /* uncompressed length */
+    uint64_t local;    /* offset of the member's local header */
+    uint32_t crc;
+    uint16_t method;   /* 0: stored; 0xffff if compressed and uncompressed sizes differ */
+    uint16_t dos_time, dos_date;
+} crev_entry;
+
+/* Reads the whole central directory of the ZIP file open on `fd`: *entries
+ * (newly allocated; free with crev_free_entries()) and *n. Also gives the
+ * offset of the central directory (*cd_off), where member data ends. Returns
+ * 0, or -1 with errno set (EINVAL if the file is not a readable ZIP). */
+int crev_list_members(int fd, crev_entry **entries, uint64_t *n, uint64_t *cd_off);
+void crev_free_entries(crev_entry *entries, uint64_t n);
+
 /* Splits a CREV URL "crev:PATH!/MEMBER" into newly allocated PATH and MEMBER
  * strings. Returns 0 on success, -1 (errno EINVAL or ENOMEM) otherwise. */
 int crev_parse_url(const char *url, char **path, char **member);

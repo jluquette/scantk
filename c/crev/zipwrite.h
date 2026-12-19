@@ -12,6 +12,19 @@ typedef struct crev_zip crev_zip;
 /* Creates `path` for writing. Returns NULL with errno set on failure. */
 crev_zip *crev_zip_create(const char *path);
 
+/* Opens the existing CREV (stored ZIP) `path` to add members. Takes the lock
+ * file PATH.lock (one writer per CREV): returns NULL with errno EBUSY if it
+ * exists. New members are written after the file's old end, so the old
+ * central directory stays valid until crev_zip_close() writes the new one;
+ * crev_zip_abort(), or a failed close, truncates the file back and removes the
+ * lock. A member added under an existing name replaces it (the old bytes stay,
+ * unreferenced). The lock holds "PID ORIGINAL_SIZE" for recovery after a
+ * crash. Returns NULL with errno set on failure. */
+crev_zip *crev_zip_append(const char *path);
+
+/* PATH.lock, newly allocated. */
+char *crev_lock_path(const char *path);
+
 /* Adds a member from memory, or from the file `src`. Return 0, or -1 with
  * errno set. */
 int crev_zip_add_bytes(crev_zip *z, const char *name, const void *data, size_t len);

@@ -114,6 +114,13 @@ CREVs is close to, not identical to, its output on the BAM, so discovery
 reads BAMs (or K CREVs). The depth profile, binned counts and CIGAR counts do
 not look at base qualities and are identical from every scheme.
 
+`scantk crev add FILE.crev NAME=PATH ...` adds members to a CREV (or
+replaces one of the same name), for the results scantk stores alongside the
+reads. One writer at a time: `FILE.crev.lock` marks an add in progress, and
+new members go after the file's old end, so the file stays readable until the
+add finishes. If an add is killed, `scantk crev recover FILE.crev` truncates
+the file back and removes the lock.
+
 ```bash
 bin/scantk crev make -@ 4 -T ref.fa -o cell.crev cell.bam
 bin/scantk crev make -@ 4 --scheme W0 -T ref.fa -o cell.w0.crev cell.bam
