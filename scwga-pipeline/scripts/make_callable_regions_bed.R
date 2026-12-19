@@ -45,13 +45,13 @@ suppressMessages(library(scan2))
 suppressMessages(library(future))
 suppressMessages(library(progressr))
 plan(multicore, workers=n.cores)
-
-object <- make.scan(single.cell=sc.sample, config.path=config.path)
+options(scan2.threads=n.cores)  # threaded r-scan2 code
+object <- make_scan(single.cell=sc.sample, config.path=config.path)
 
 progressr::with_progress({
     # handler_newline causes alot of printing, but it's log-friendly
     progressr::handlers(progressr::handler_newline())
-    results <- make.callable.regions(object=object, matrix.path=matrix.path, muttype=muttype)
+    results <- make_callable_regions(object=object, matrix.path=matrix.path, muttype=muttype)
 }, enable=TRUE)
 
 

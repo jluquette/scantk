@@ -1,10 +1,33 @@
 # vim: syntax=python
 #
-# AB model parameter fitting jobs.  It is the responsibility of the genotype
-# job to ask for a the file path that determines the method used for fitting:
-#   - ab_model/{sample}/fits.rda             grid search
-#   - ab_model_gradient/{sample}/fits.rda    gradient descent
+# AB model parameter fitting jobs.  The genotype job asks for one of:
+#   - ab_model/{sample}/fits.rda             fit here (grid search or gradient descent)
 #   - ab_model_use_fit/{sample}/fits.rda     previously computed fits - just copy in
+#
+# How the fit is made is set by --abmodel-mode (or its four parts):
+# abmodel_method, abmodel_likelihood, abmodel_kernel (see bin/scan2).
+# Configs made before these options existed mean SCAN2's original model.
+
+def abmodel_setting(key, legacy):
+    v = config.get(key)
+    return legacy if v is None else v
+
+
+# Every setting that changes the fit. Both rules carry them as params, so a new
+# --abmodel-mode (or any of these) reruns the fits through Snakemake's params
+# trigger, even when the per-chromosome fits of an earlier failed run are gone
+# and only the gathered fits.rda remains.
+ABMODEL_FIT_PARAMS = dict(
+    method=abmodel_setting('abmodel_method', 'grid_search'),
+    likelihood=abmodel_setting('abmodel_likelihood', 'tiles'),
+    kernel=abmodel_setting('abmodel_kernel', 'gaussian'),
+    n_tiles=abmodel_setting('abmodel_hsnp_n_tiles', 250),
+    tile_size=abmodel_setting('abmodel_hsnp_tile_size', 100),
+    samples_per_step=abmodel_setting('abmodel_samples_per_step', 20000),
+    refine_steps=abmodel_setting('abmodel_refine_steps', 4),
+    gradient_search=abmodel_setting('abmodel_gradient_search', 'thorough'),
+    gradient_runs=abmodel_setting('abmodel_gradient_runs', 0))   # 0: from the search size
+
 
 rule abmodel_gather:
     input:
@@ -16,6 +39,8 @@ rule abmodel_gather:
         "ab_model/{sample}/abmodel_gather.log"
     benchmark:
         "ab_model/{sample}/benchmark_abmodel_gather.txt"
+    params:
+        **ABMODEL_FIT_PARAMS
     resources:
         mem_mb=1000
     script:
@@ -32,74 +57,20 @@ rule abmodel_scatter:
     params:
         sc_sample="{sample}",
         chrom="{chr}",
-        n_tiles=config['abmodel_hsnp_n_tiles']
+        **ABMODEL_FIT_PARAMS
     log:
         "ab_model/{sample}/abmodel_scatter_{chr}.log"
     benchmark:
         "ab_model/{sample}/benchmark_abmodel_scatter_{chr}.tsv"
-    threads: 10
+    # Grid search: 10 threads (scan2 run --abmodel-n-cores changes it); gradient descent fits
+    # each chromosome on one thread. scan2 run also sets this with --set-threads, but the
+    # default must match too: Snakemake run directly, or a --set-threads in --snakemake-args
+    # (which replaces scan2's), would otherwise reserve 10 cores per chromosome.
+    threads: 10 if ABMODEL_FIT_PARAMS['method'] == 'grid_search' else 1
     resources:
         mem_mb=lambda wildcards, input, threads: 1000*threads  # 1 GB per core
     script:
         "scripts/abmodel_scatter_chrom_tiled_script.R"
-
-
-###########################################################################
-# An alternate method for fitting AB model params: gradient descent.
-# 
-# Gradient descent is much faster than grid fitting, but there have been
-# issues in reliably converging to parameters as good as (as measured by
-# the log likelihood value) the grid fit results. This seems to be solved
-# by running several gradient descent optim()s using random starting
-# params.
-#
-# This could still be greatly improved. The analytical derivative is
-# available (given in Rasmussen and Williams), which would avoid costly
-# approximations with numerical derivs. The parameters could be scaled
-# so that unit change in param = ~unit change in log likelihood, as
-# expected by L-BFGS.
-###########################################################################
-
-rule abmodel_gradient_gather:
-    input:
-        expand("ab_model_gradient/{{sample}}/fit_{chr}.rda", chr=config['chrs'])
-    output:
-        fits="ab_model_gradient/{sample}/fits.rda",
-        fit_details="ab_model_gradient/{sample}/fit_details.rda"
-    log:
-        "ab_model_gradient/{sample}/abmodel_gather.log"
-    benchmark:
-        "ab_model_gradient/{sample}/benchmark_abmodel_gather.txt"
-    resources:
-        mem_mb=2000
-    script:
-        "scripts/abmodel_gradient_gather.R"
-
-
-rule abmodel_gradient_scatter:
-    input:
-        inttab="call_mutations/integrated_table.tab.gz",
-        inttabidx="call_mutations/integrated_table.tab.gz.tbi"
-    output:
-        rda="ab_model_gradient/{sample}/fit_{chr}.rda"
-    log:
-        "ab_model_gradient/{sample}/abmodel_scatter_{chr}.log"
-    benchmark:
-        "ab_model_gradient/{sample}/benchmark_abmodel_scatter_{chr}.tsv"
-    params:
-        bulk_sample=config['bulk_sample'],
-        sc_sample="{sample}",
-        genome=config['genome'],
-        chrom="{chr}",
-        n_tiles=config['abmodel_hsnp_n_tiles'],
-        # Number of times to run the gradient descent; each run gets a different
-        # random starting parameter set. 
-        n_inits=config['abmodel_gradient_descent_iterations']
-    threads: 10
-    resources:
-        mem_mb=lambda wildcards, input, threads: 1000*threads  # 1 GB per core
-    script:
-        "scripts/abmodel_gradient_scatter.R"
 
 
 # If a previous fit is supplied, just copy it into the local working directory.

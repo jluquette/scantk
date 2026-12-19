@@ -21,6 +21,6 @@ library(scan2)
 message('loading SCAN2 object..')
 object <- get(load(in.rda))
 message("writing to ", out.file)
-write.vcf(object=object, file=out.file, simple.filters=simple.filters)
+write_vcf(object=object, file=out.file, simple.filters=simple.filters)
     # hack for older objects without @config
     #config=list(ref='/n/data1/hms/dbmi/park/jluquette/glia/analysis/resources/human_g1k_v37_decoy.fasta'))

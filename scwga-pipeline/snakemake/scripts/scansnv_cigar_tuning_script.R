@@ -12,10 +12,10 @@ cigar.emp.score <- function(training, test, which=c('id', 'hs')) {
 
 cd$id.score.y <- cd$ID.cigars / cd$dp.cigars
 cd$id.score.x <- cd$ID.cigars.bulk / cd$dp.cigars.bulk
-cd$id.score <- cigar.emp.score(training=cd, test=cd, which='id')
+cd$id.score <- cigar_emp_score(training=cd, test=cd, which='id')
 cd$hs.score.y <- cd$HS.cigars / cd$dp.cigars
 cd$hs.score.x <- cd$HS.cigars.bulk / cd$dp.cigars.bulk
-cd$hs.score <- cigar.emp.score(training=cd, test=cd, which='hs')
+cd$hs.score <- cigar_emp_score(training=cd, test=cd, which='hs')
 
 cigar.training <- cd
 save(cigar.emp.score, cigar.training, file=snakemake@output[[1]])

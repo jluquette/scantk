@@ -44,13 +44,13 @@ suppressMessages(library(scan2))
 suppressMessages(library(future))
 suppressMessages(library(progressr))
 plan(multicore, workers=n.cores)
-
-object <- make.scan(config.path=config.yaml, single.cell=sc.sample)
+options(scan2.threads=n.cores)  # threaded r-scan2 code
+object <- make_scan(config.path=config.yaml, single.cell=sc.sample)
 
 progressr::with_progress({
     # handler_newline causes alot of printing, but it's log-friendly
     progressr::handlers(progressr::handler_newline())
-    results <- digest.depth.profile(object=object, matrix.path=matrix.path)
+    results <- digest_depth_profile(object=object, matrix.path=matrix.path)
 }, enable=TRUE)
 
 dptab <- results$dptab

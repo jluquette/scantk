@@ -49,6 +49,7 @@ if (n.cores == 1) {
     plan(sequential)
 } else {
     plan(multicore, workers=n.cores)
+    options(scan2.threads=n.cores)  # threaded r-scan2 code
 }
 
 cat("Setting future.globals.maxSize to", Inf, "\n")
@@ -57,8 +58,8 @@ options(future.globals.maxSize=Inf)
 progressr::with_progress({
     # handler_newline causes alot of printing, but it's log-friendly
     progressr::handlers(progressr::handler_newline())
-    permdata <- combine.permutations(perm.files=in.rdas,
-        genome=genome.string, report.mem=TRUE)
+    permdata <- combine_permutations(perm.files=in.rdas,
+        genome.string=genome.string, report.mem=TRUE)
 }, enable=TRUE)
 
 zperml <- permdata$zperml
