@@ -21,8 +21,11 @@ jobs:
     timeout-minutes: 15
     env:
       GATK_VERSION: 4.7.0.0
+      R_VERSION: 4.5.3
     steps:
       - uses: actions/checkout@v4
+        with:
+          submodules: true
 
       - uses: actions/setup-java@v4
         with:
@@ -47,13 +50,29 @@ jobs:
       - name: Put GATK on PATH
         run: echo "$HOME/gatk-$GATK_VERSION" >> "$GITHUB_PATH"
 
+      # R's source, for R's standalone math library (scripts/build-rmath.sh): scantk takes dbinom()
+      # from it so its mutation-model p-values equal r-scan2's.
+      - name: Cache R source
+        id: r-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/R-${{ env.R_VERSION }}.tar.gz
+          key: r-source-${{ env.R_VERSION }}
+
+      - name: Download R source
+        if: steps.r-cache.outputs.cache-hit != 'true'
+        run: curl -fsSL -o ~/R-$R_VERSION.tar.gz https://cran.r-project.org/src/base/R-4/R-$R_VERSION.tar.gz
+
+      - name: Point the build at R's source
+        run: echo "R_SOURCE=$HOME/R-$R_VERSION.tar.gz" >> "$GITHUB_ENV"
+
       # htslib for the C tools and the crev: plugin; samtools and pysam for
       # the CREV checks (tests/crev/run.sh).
       - name: Install htslib and samtools (Linux)
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y -q libhts-dev samtools tabix python3-pysam
+          sudo apt-get install -y -q libhts-dev samtools tabix python3-pysam liblapack-dev libblas-dev
           echo "HTSLIB_PREFIX=/usr" >> "$GITHUB_ENV"
 
       - name: Install htslib and samtools (macOS)

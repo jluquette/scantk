@@ -1,0 +1,3 @@
+[submodule "c/libscantk"]
+	path = c/libscantk
+	url = https://github.com/jluquette/libscantk.git

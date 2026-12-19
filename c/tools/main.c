@@ -22,6 +22,7 @@ int main(int argc, char **argv)
     if (argc >= 2 && strcmp(argv[1], "crev-make") == 0) return crev_make_main(argc - 1, argv + 1);
     if (argc >= 2 && strcmp(argv[1], "crev-info") == 0) return crev_info_main(argc - 1, argv + 1);
     if (argc >= 2 && strcmp(argv[1], "count-cigars") == 0) return count_cigars_main(argc - 1, argv + 1);
-    fprintf(stderr, "Usage: scantk-tools crev-make|crev-info|count-cigars ...\n");
+    if (argc >= 2 && strcmp(argv[1], "libscantk-check") == 0) return libscantk_check_main(argc - 1, argv + 1);
+    fprintf(stderr, "Usage: scantk-tools crev-make|crev-info|count-cigars|libscantk-check ...\n");
     return 2;
 }

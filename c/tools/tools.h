@@ -10,5 +10,6 @@ void tool_err(const char *tool, const char *fmt, ...);
 int crev_make_main(int argc, char **argv);
 int crev_info_main(int argc, char **argv);
 int count_cigars_main(int argc, char **argv);
+int libscantk_check_main(int argc, char **argv);
 
 #endif

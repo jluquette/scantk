@@ -28,6 +28,18 @@ parklab/SCAN2 with its history).
   launcher on `PATH`, or set `SCANTK_GATK_JAR` to its `gatk-package-*-local.jar`.
 - htslib (1.19 or later) for the C tools, found through `htsfile` on `PATH`
   or `HTSLIB_PREFIX`; samtools for `make test`.
+- BLAS and LAPACK (Accelerate on macOS; `-llapack -lblas` elsewhere, or set
+  `BLAS_LIBS`), for [libscantk](https://github.com/jluquette/libscantk), the
+  numerical core scantk shares with r-scan2 (a git submodule: clone with
+  `--recurse-submodules`, or run `git submodule update --init`).
+- R's source, version **4.5.3**
+  ([R-4.5.3.tar.gz](https://cran.r-project.org/src/base/R-4/R-4.5.3.tar.gz)):
+  `make R_SOURCE=path/to/R-4.5.3.tar.gz` builds R's standalone math library
+  from it (`scripts/build-rmath.sh`, C compiler only; or set `RMATH_PREFIX` to
+  an existing build). scantk takes `dbinom()` from it so that its
+  mutation-model p-values equal r-scan2's bit for bit. That library is
+  GPL-2 or later: scantk's own code is BSD-3, but scantk binaries built with
+  it fall under the GPL when distributed.
 
 ## Build
 

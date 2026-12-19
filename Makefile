@@ -41,15 +41,43 @@ else
   PLUGIN_LDFLAGS := -shared
 endif
 CREV_SRC := c/crev/zipmember.c c/crev/hfile_crev.c
-TOOLS_SRC := c/tools/main.c c/tools/crev_make.c c/tools/crev_info.c c/tools/count_cigars.c c/crev/zipwrite.c $(CREV_SRC)
-C_HDR := $(wildcard c/crev/*.h c/tools/*.h)
+TOOLS_SRC := c/tools/main.c c/tools/crev_make.c c/tools/crev_info.c c/tools/count_cigars.c \
+	c/tools/libscantk_check.c c/crev/zipwrite.c $(CREV_SRC)
+C_HDR := $(wildcard c/crev/*.h c/tools/*.h c/rough/*.h)
+
+# libscantk (c/libscantk, a git submodule shared with r-scan2): the AB model, mutation models and
+# CIGAR scores. Built for the same architecture as the C tools.
+LIBSCANTK := c/libscantk/libscantk.a
+LIBSCANTK_SRC := $(wildcard c/libscantk/src/*.c c/libscantk/src/*.h c/libscantk/include/scantk/*.h)
+# BLAS and LAPACK for libscantk: Accelerate on macOS; elsewhere set BLAS_LIBS if not -llapack -lblas.
+ifeq ($(shell uname -s),Darwin)
+  BLAS_LIBS ?= -framework Accelerate
+else
+  BLAS_LIBS ?= -llapack -lblas
+endif
+# R's dbinom(), from R's standalone math library (GPL-2+), so that the mutation-model p-values equal
+# r-scan2's. Built by scripts/build-rmath.sh from R's source: set R_SOURCE to R-$(R_VERSION).tar.gz
+# (https://cran.r-project.org/src/base/R-4/R-$(R_VERSION).tar.gz), or RMATH_PREFIX to a build of it.
+R_VERSION := 4.5.3
+RMATH_PREFIX ?= build/rmath
+RMATH_LIB := $(RMATH_PREFIX)/lib/libRmath.a
 
 all: build/scantk-hc.jar $(NATIVE_LIB) build/scantk-tools $(PLUGIN)
 
-build/scantk-tools: $(TOOLS_SRC) $(C_HDR)
+build/scantk-tools: $(TOOLS_SRC) $(C_HDR) $(LIBSCANTK) $(RMATH_LIB)
 	@test -f "$(HTSLIB_PREFIX)/include/htslib/sam.h" || { echo "htslib not found: set HTSLIB_PREFIX or put htsfile on PATH" >&2; exit 2; }
 	mkdir -p build
-	$(CC) $(C_ARCH) $(C_CFLAGS) -o $@ $(TOOLS_SRC) -L"$(HTSLIB_PREFIX)/lib" -Wl,-rpath,"$(HTSLIB_PREFIX)/lib" -lhts -lz
+	$(CC) $(C_ARCH) $(C_CFLAGS) -Ic/libscantk/include -I"$(RMATH_PREFIX)/include" -o $@ $(TOOLS_SRC) \
+		$(LIBSCANTK) $(RMATH_LIB) $(BLAS_LIBS) -L"$(HTSLIB_PREFIX)/lib" -Wl,-rpath,"$(HTSLIB_PREFIX)/lib" -lhts -lz -lm -pthread
+
+$(LIBSCANTK): $(LIBSCANTK_SRC)
+	@test -f c/libscantk/Makefile || { echo "c/libscantk is empty: run git submodule update --init" >&2; exit 2; }
+	$(MAKE) -C c/libscantk clean
+	$(MAKE) -C c/libscantk libscantk.a CC="$(CC) $(C_ARCH)" CFLAGS="-O2 -fPIC"
+
+$(RMATH_LIB):
+	@test -n "$(R_SOURCE)" || { echo "libRmath not found in $(RMATH_PREFIX): set R_SOURCE=path/to/R-$(R_VERSION).tar.gz (https://cran.r-project.org/src/base/R-4/R-$(R_VERSION).tar.gz) or RMATH_PREFIX" >&2; exit 2; }
+	CC="$(CC) $(C_ARCH)" CFLAGS="-O2 -fPIC" scripts/build-rmath.sh "$(R_SOURCE)" "$(RMATH_PREFIX)"
 
 # The crev: URL scheme as an htslib plugin, for samtools (HTS_PATH=build:).
 $(PLUGIN): $(CREV_SRC) $(C_HDR)
@@ -78,6 +106,7 @@ $(NATIVE_LIB): java/hc/native/pairhmm.c
 .PHONY: all test e2e clean
 # Unit tests, then the CREV checks (tests/crev/run.sh; needs samtools).
 test: build/test-classes/.built $(NATIVE_LIB) build/scantk-tools $(PLUGIN)
+	build/scantk-tools libscantk-check
 	bin/scantk _test
 	tests/crev/run.sh
 

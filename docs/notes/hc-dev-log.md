@@ -1231,3 +1231,46 @@ profiles show the graph itself is small (~0.1 MB at 83 cells); the cost is the r
   long-term). hc runs two programs: Java pass 1 over the reads, C pass 2 over pass 1's tables.
 - Combine memory: drop read tags HaplotypeCaller never reads (verified in the GATK 4.7.0.0 source).
   No "slim stand-in" reads; revisit combine memory after IAP is understood.
+
+## 2026-12-19: phase 2 plan, approved by Joe
+
+`scantk hc -R ref.fa -I cell.bam --bulk bulk.crev -O cell.crev [-@ N | -L <whole chromosome>]`:
+pass 1 (Java, over the reads) writes the GVCF, the activity file and tables (candidate sites with
+cell and bulk evidence, cell AD at every bulk hSNP, CIGAR counts); pass 2 (C, libscantk) fits the
+AB model per chromosome, estimates AB at the candidates, computes abc.pv, lysis.pv and mda.pv,
+excess CIGAR scores against all training hSNPs, static filters and a high-sensitivity
+`candidate` flag. Everything is stored in the cell's CREV. No FDR, no "rough call".
+
+Steps: P1 libscantk + libRmath in scantk's build; P2 bulk step (bulk hc GVCF with MAPQ 1, rough
+GenotypeGVCFs, het hSNPs, phasing, into the bulk CREV); P3 pass 1 tables; P4 threads; P5 pass 2;
+P6 CREV append + lock + `hc gather`; P7 one command; P8 validation against full SCAN2 on
+Gonzalez-Pena chr22 PTA C2 and MDA.
+
+Decisions (Joe):
+- Threads follow HaplotypeCallerSpark's `--strict` mode (FindAssemblyRegionsSpark.getAssemblyRegionsStrict):
+  activity per position in parallel chunks, region boundaries in one serial pass per chromosome,
+  regions processed in parallel; Java threads, not Spark. GATK's read downsampling draws from one
+  shared random generator (order-dependent; GATK issue 5437; state also carries across contigs), so
+  every draw is seeded from its genome position instead. Then threads, per-chromosome jobs and a
+  whole-genome run give the same output. `--native-pair-hmm-threads` only threads GKL's AVX PairHMM.
+- Bulk evidence at the cell's candidates comes from the bulk GVCF, not the bulk's reads (reads cost
+  ~+35% CPU per cell; reading a 10 Mb bulk GVCF with all genotypes decoded took 9 s vs 533 s for
+  the PTA cell's hc). Indel alleles are normalized before matching; a bulk indel near a cell indel
+  marks the site as possibly germline; combine refines.
+- The cell's AD is reported at every bulk hSNP, with or without alt reads.
+- CIGAR background: all training hSNPs (scoring is fast now).
+- dbinom: R's, from a standalone libRmath built from R 4.5.3's source (GPL-2+; scantk's source stays
+  BSD, distributed binaries linking it are GPL). libscantk keeps taking dbinom from the caller.
+
+### P1 done: libscantk and R's dbinom in scantk's build (2026-12-19)
+- `c/libscantk` is a git submodule (https://github.com/jluquette/libscantk), built for the C tools'
+  architecture; BLAS/LAPACK from Accelerate (macOS) or `-llapack -lblas`.
+- `scripts/build-rmath.sh` builds R's standalone math library (libRmath.a) from R's source with a C
+  compiler only, replacing R's full configure (which needs Fortran, lzma headers and more). Its
+  dbinom equals the conda R 4.5.3's bit for bit on a 40,122-point grid (log and linear, n up to
+  5000, p down to 1e-300), both with the conda R's compiler/flags and with plain `cc -O2`.
+- The Gauss-Hermite rule r-scan2 uses (fastGHQuad::gaussHermiteData(128)) is stored exactly in
+  `c/rough/gh128.h`.
+- `scantk-tools libscantk-check` (first step of `make test`): 25 of 25 mutation-model values
+  identical to r-scan2's; AB log q as expected with Accelerate.
+- CI: submodules checked out, R source downloaded once and cached, liblapack/libblas on Linux.
