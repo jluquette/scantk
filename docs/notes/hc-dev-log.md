@@ -1464,3 +1464,24 @@ Joe approved Rust for combine's non-GATK parts. Downloads (approved): rustup-ini
 (866,801 bytes, sha256 8cccbe50...ba924308). No other crates: htslib (env-r45, 1.25) and scantk's C
 through hand-written FFI. Check: a Rust program read a 10 Mb per-base GVCF (10M records) via hts_getline
 in 0.46 s.
+
+### combine C1: region job skeleton and viewer (2026-12-20)
+Joe approved the C0 formats (binary sample blocks with a Rust viewer; zip container; noise and germline
+background tables as specified; the gather table complements the site block; no waiting for the bulk in
+scantk, the pipeline orders jobs). Built rust/combine (no crates; FFI to htslib and the CREV code through
+c/combine/shim.c; `make` builds it when cargo is on PATH).
+- `scantk combine region -r REGION -o OUT.cmx [-b BULK.crev ...] [-@ N] CELL.crev ...`: catalog = union
+  of the non-reference alleles any sample's GVCF calls (normalized; a site belongs to the region holding
+  its position); per-sample blocks dp, dp1, ref, alt, ref1, alt1, src (GVCF, else pack's evidence, else
+  NA for C3); site block with cells_cov/cells_alt/alt_total; empty near-miss table; manifest with each
+  CREV's size and manifest checksum. Written to OUT.part and renamed.
+- Alignment: every sample block's header carries n_sites and the SHA-256 of the site keys (chr, pos,
+  refnt, altnt); the manifest too. Readers check both and refuse a mismatch.
+- `scantk combine view [--manifest|--sites|--check|--sample NAME...]`.
+- Name clash: `scantk combine` was already the exact pipeline's Java GVCF merge. Decision: only
+  `combine region` and `combine view` go to the Rust tool, so nothing existing breaks.
+Checks. 10 Mb (22:20-30 Mb), bulk + PTA C2 + MDA C1: 25,933 sites, 4.6 s wall (13 s CPU, -@ 3), 60 MB.
+One job == ten 1 Mb jobs, byte for byte (sites and every block). Independent check (bcftools + awk,
+tests/combine/check_region.sh): catalog == union of the three GVCFs' alleles; all 47,615 GVCF-named counts
+equal. A block from another region file, a site block from another file, a block under another sample's
+name and two samples with one name are all refused. Mini end-to-end test: combine PASS.

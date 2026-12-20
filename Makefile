@@ -45,6 +45,12 @@ TOOLS_SRC := c/tools/main.c c/tools/crev_make.c c/tools/crev_info.c c/tools/crev
 	c/tools/libscantk_check.c c/crev/zipwrite.c $(CREV_SRC)
 C_HDR := $(wildcard c/crev/*.h c/tools/*.h c/rough/*.h)
 
+# scantk combine (rust/combine): Rust, calling htslib and the CREV code through c/combine/shim.c.
+# Built when cargo is on PATH (or CARGO is set); it uses no crates, so it builds offline.
+CARGO ?= cargo
+COMBINE := $(if $(shell command -v $(CARGO) 2>/dev/null),build/scantk-combine)
+COMBINE_C_SRC := c/combine/shim.c c/crev/zipwrite.c $(CREV_SRC)
+
 # libscantk (c/libscantk, a git submodule shared with r-scan2): the AB model, mutation models and
 # CIGAR scores. Built for the same architecture as the C tools.
 LIBSCANTK := c/libscantk/libscantk.a
@@ -62,7 +68,18 @@ R_VERSION := 4.5.3
 RMATH_PREFIX ?= build/rmath
 RMATH_LIB := $(RMATH_PREFIX)/lib/libRmath.a
 
-all: build/scantk-hc.jar $(NATIVE_LIB) build/scantk-tools $(PLUGIN)
+all: build/scantk-hc.jar $(NATIVE_LIB) build/scantk-tools $(PLUGIN) $(COMBINE)
+
+build/libscantkcombine.a: $(COMBINE_C_SRC) $(C_HDR)
+	@test -f "$(HTSLIB_PREFIX)/include/htslib/tbx.h" || { echo "htslib not found: set HTSLIB_PREFIX or put htsfile on PATH" >&2; exit 2; }
+	mkdir -p build/combine-obj
+	for f in $(COMBINE_C_SRC); do $(CC) $(C_ARCH) $(C_CFLAGS) -c $$f -o build/combine-obj/$$(basename $$f .c).o || exit 1; done
+	ar rcs $@.new build/combine-obj/shim.o build/combine-obj/zipwrite.o build/combine-obj/zipmember.o build/combine-obj/hfile_crev.o && mv $@.new $@
+
+build/scantk-combine: build/libscantkcombine.a $(wildcard rust/combine/src/*.rs) rust/combine/Cargo.toml rust/combine/build.rs
+	SCANTK_C_LIB_DIR="$(abspath build)" HTSLIB_PREFIX="$(HTSLIB_PREFIX)" CARGO_TARGET_DIR="$(abspath build/rust)" \
+		$(CARGO) build --release --offline --manifest-path rust/combine/Cargo.toml
+	cp build/rust/release/scantk-combine $@
 
 build/scantk-tools: $(TOOLS_SRC) $(C_HDR) $(LIBSCANTK) $(RMATH_LIB)
 	@test -f "$(HTSLIB_PREFIX)/include/htslib/sam.h" || { echo "htslib not found: set HTSLIB_PREFIX or put htsfile on PATH" >&2; exit 2; }

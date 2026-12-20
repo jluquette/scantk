@@ -144,6 +144,13 @@ hc_main() {
 cmd=${1:-help}; [ $# -gt 0 ] && shift
 case $cmd in
     combine)
+        # combine region|view: the three-step model's region jobs (Rust). Anything else: the exact
+        # pipeline's GVCF merge (Java), whose arguments never start with those words.
+        case ${1:-} in
+            region|view)
+                [ -x "$ROOT/build/scantk-combine" ] || die "$ROOT/build/scantk-combine not built: run 'make' in $ROOT with cargo on PATH"
+                exec "$ROOT/build/scantk-combine" "$@" ;;
+        esac
         run_java io.github.jluquette.scantk.hc.ScantkMain ScantkCombine "$@" ;;
     bulk)  # the bulk's part of rough calling: GVCF, rough genotyping, phasing, into its CREV
         exec "$ROOT/libexec/scantk-bulk" "$@" ;;
