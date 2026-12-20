@@ -1420,3 +1420,10 @@ At the bulk's 39,860 phased SNV hSNPs:
 Away from the forced positions: 62k (PTA) / 36k (MDA) of 51.2M records differ; called-allele records
 22,712 -> 25,077 (PTA), 11,685 -> 12,154 (MDA): forced active regions assemble their neighbourhoods.
 Cost: CPU 1,082 -> 1,096 s (+1.4%) PTA, 507 -> 540 s (+6.6%) MDA; peak RSS 1.28 -> 1.52 GB, 1.02 -> 1.45 GB.
+Indel hSNPs (5,123 phased; 3,266 shared with SCAN2 training), plain / forced:
+| | own allele | alt reads but only <NON_REF> | AD = SCAN2 | alt = SCAN2 |
+|---|---|---|---|---|
+| PTA C2 | 4,049 / 4,624 | 57 / 1 | 2,243 / 2,568 | 2,498 / 2,758 |
+| MDA C1 | 2,825 / 4,353 | 70 / 5 | 2,284 / 2,941 | 2,563 / 3,071 |
+Indels gain more than SNVs: forced assembly fixes allele representation, so counts move toward
+SCAN2's joint calls (MDA C1 alt agreement 78% -> 94%). Joe: no population-panel forcing; bulk only.
