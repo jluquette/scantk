@@ -12,7 +12,8 @@
 #   calls                   call_mutations()'s pass and training.pass rules
 #   burdens                 scan2:::compute_mutburden_helper() on the depth profile
 # Not done here (logged in docs/notes/hc-dev-log.md): sensitivity models, mutation signature
-# rescue (it needs all cells), the cross-sample panel (csf.test is TRUE), sex chromosome burdens.
+# rescue (it needs all cells), the cross-sample panel (csf.test is TRUE; unique.cells and unique.donors are
+# 0 as in SCAN2 without a panel, so indels are not passed), sex chromosome burdens.
 #
 # Usage: Rscript scantk-refine-genome.R --cell NAME --genome hs37d5|hg38 --out PREFIX
 #            [--target-fdr 0.01] [--snv-min-sc-alt 2 ...] CHROM:SCORES:ANNOT:DEPTH ...
@@ -58,13 +59,16 @@ parts <- lapply(strsplit(inputs, ':', fixed=TRUE), function(f) {
     setnames(a, '#chr', 'chr')
     if (nrow(a) != nrow(s) || any(a$pos != s$pos) || any(a$refnt != s$refnt) || any(a$altnt != s$altnt))
         stop(f[3], ': not row-aligned with ', f[2])
-    s[, c('talt', 'unique.cells') := a[, .(talt, unique.cells)]]
+    s[, c('talt', 'run.unique.cells') := a[, .(talt, unique.cells)]]
     if (any(s$chr != f[1])) stop(f[2], ': not all rows are on ', f[1])
     d <- fread(cmd=paste('gzip -dc', shQuote(f[4])), sep='\t', skip='#cell_dp')
     list(s=s, d=d)
 })
 gatk <- rbindlist(lapply(parts, `[[`, 's'))
-gatk[, unique.donors := 1L]   # one individual: the panel step that counts donors is not built yet
+# No cross-sample panel yet: as SCAN2 without one (annotate_gatk_panel), unique.cells and unique.donors
+# are 0, so call_mutations' rule suppresses all indels. The run's own count (cells + bulk with alt reads,
+# from collate) is kept as run.unique.cells; it is not a panel (Joe, 2026-12-20: match SCAN2).
+gatk[, c('unique.cells', 'unique.donors') := list(0L, 0L)]
 
 # depth profile: autosomes summed, as digest_depth_profile()'s dptab (rows cell DP, columns bulk DP)
 chroms <- sapply(strsplit(inputs, ':', fixed=TRUE), `[`, 1)

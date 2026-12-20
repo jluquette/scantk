@@ -1717,3 +1717,11 @@ Causes: all 10 indels pass only in ours because SCAN2 sets unique.cells 0 withou
 indels, while our refine-genome counts the run's cells + bulk (decision for Joe); 7 SNVs are the FDR prior (same
 lysis pv/beta, na differs up to 7x, all near the 1% cut); 1 SNV + 5 indels need bulk reassembly (C4); 2 SNVs are the
 CIGAR HS cut; 1 C1 SNV has 5 cell alt reads in our GVCF vs 2 in SCAN2's joint calling.
+
+## Indels without a panel: match SCAN2 (2026-12-20, Joe: "Yes, match SCAN2")
+
+refine-genome now sets unique.cells and unique.donors to 0, as SCAN2's annotate_gatk_panel does without a
+panel, so call_mutations' rule (max unique.cells <= 2) suppresses all indels. collate's count of the run's cells
++ bulk with alt reads is kept as run.unique.cells (not a panel; for later). Whole chr22 (p8test/w22d/v2): SNV calls
+unchanged (C2 29, C1 2); indels 10 -> 0 for C2, 0 for C1, as fixed SCAN2; indel burden rows ncalls 0, burden NA/0/0
+(SCAN2: NaN/0/0).
