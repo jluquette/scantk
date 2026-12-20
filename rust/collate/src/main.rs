@@ -4,23 +4,32 @@ mod block;
 mod ffi;
 mod gvcf;
 mod json;
+mod noise;
 mod region;
 mod sha256;
 mod view;
 
-const USAGE: &str = "Usage: scantk collate region -r REGION -o OUT.collate [-b BULK.crev ...] [-@ THREADS] [--cells-file LIST] CELL.crev ...\n\
+const USAGE: &str = "Usage: scantk collate region -T REF.fa -r REGION -o OUT.collate [-b BULK.crev ...] [options] CELL.crev ...\n\
        scantk collate view [--manifest | --sites | --check | --sample NAME ...] REGION.collate\n\
 \n\
 region: one region job of collate. Reads REGION (CHROM or CHROM:START-END; sites are assigned by\n\
 their position, so disjoint regions never share a site) from each sample's CREV and writes the\n\
-region file OUT.collate: the site catalog, one row-aligned count block per sample, the near-miss record.\n\
-  -b, --bulk FILE      a bulk's CREV (from scantk bulk); repeatable\n\
-  --cells-file FILE    cell CREVs, one path per line (with or instead of CELL.crev arguments)\n\
-  -@, --threads N      samples read in parallel (default 1)\n\
+region file OUT.collate: the site catalog, one row-aligned count block per sample, the near-miss\n\
+record. The catalog holds the alleles any GVCF calls and the sites the sharing test gains: where\n\
+more cells show non-reference reads than their noise tables (scantk pack) allow.\n\
+  -T, --reference FILE   reference FASTA (with .fai)\n\
+  -b, --bulk FILE        a bulk's CREV (from scantk bulk); repeatable\n\
+  --cells-file FILE      cell CREVs, one path per line (with or instead of CELL.crev arguments)\n\
+  -@, --threads N        samples read in parallel (default 1)\n\
+  --alpha-gain P         sharing p-value at or below which a position's alleles join the catalog [1e-6]\n\
+  --alpha-near P         ... at or below which a position not gained is kept as a near miss [1e-4]\n\
+  --alpha-screen P       the conservative Poisson screen before the exact test [1e-3]\n\
+  --calibrate N:FILE     also test every Nth position (away from bulk sites) and write the p-values\n\
 view: prints a region file as text, or checks it (see scantk collate view --help).";
 
 fn region_main(args: &[String]) -> ffi::R<()> {
-    let mut o = region::Opts { region: String::new(), out: String::new(), bulks: vec![], cells: vec![], threads: 1,
+    let mut o = region::Opts { region: String::new(), out: String::new(), reference: String::new(), bulks: vec![], cells: vec![], threads: 1,
+                               alpha_screen: 1e-3, alpha_gain: 1e-6, alpha_near: 1e-4, calibrate: None,
                                command: std::iter::once("scantk collate region".to_string()).chain(args.iter().cloned()).collect::<Vec<_>>().join(" ") };
     let mut i = 0;
     let val = |i: &mut usize| -> ffi::R<String> { *i += 1; args.get(*i).cloned().ok_or_else(|| format!("{} needs a value", args[*i - 1])) };
@@ -29,6 +38,15 @@ fn region_main(args: &[String]) -> ffi::R<()> {
             "-r" | "--region" => o.region = val(&mut i)?,
             "-o" | "--output" => o.out = val(&mut i)?,
             "-b" | "--bulk" => o.bulks.push(val(&mut i)?),
+            "-T" | "--reference" => o.reference = val(&mut i)?,
+            "--alpha-gain" => o.alpha_gain = val(&mut i)?.parse().map_err(|_| "--alpha-gain: not a number")?,
+            "--alpha-near" => o.alpha_near = val(&mut i)?.parse().map_err(|_| "--alpha-near: not a number")?,
+            "--alpha-screen" => o.alpha_screen = val(&mut i)?.parse().map_err(|_| "--alpha-screen: not a number")?,
+            "--calibrate" => {
+                let v = val(&mut i)?;
+                let (a, b) = v.split_once(':').ok_or("--calibrate: expected N:FILE")?;
+                o.calibrate = Some((a.parse().map_err(|_| "--calibrate: N is not a number")?, b.to_string()));
+            }
             "-@" | "--threads" => o.threads = val(&mut i)?.parse().map_err(|_| "--threads: not a number")?,
             "--cells-file" => {
                 let f = val(&mut i)?;
@@ -41,7 +59,8 @@ fn region_main(args: &[String]) -> ffi::R<()> {
         }
         i += 1;
     }
-    if o.region.is_empty() || o.out.is_empty() { return Err(format!("-r and -o are required\n{}", USAGE)); }
+    if o.region.is_empty() || o.out.is_empty() || o.reference.is_empty() { return Err(format!("-T, -r and -o are required\n{}", USAGE)); }
+    if !(o.alpha_gain <= o.alpha_near && o.alpha_near <= o.alpha_screen) { return Err("need --alpha-gain <= --alpha-near <= --alpha-screen".into()); }
     region::run(&o)
 }
 

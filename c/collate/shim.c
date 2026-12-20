@@ -130,3 +130,18 @@ int sk_zip_close(void *z) { return crev_zip_close((crev_zip *)z); }
 void sk_zip_abort(void *z) { crev_zip_abort((crev_zip *)z); }
 
 void sk_free(void *p) { free(p); }
+
+/* Reference sequence (faidx). */
+#include <htslib/faidx.h>
+void *sk_fai_load(const char *path) { return fai_load(path); }
+void sk_fai_destroy(void *fai) { fai_destroy((faidx_t *)fai); }
+/* Length of a sequence, or -1. */
+long sk_fai_len(void *fai, const char *chrom) { return (long)faidx_seq_len((faidx_t *)fai, chrom); }
+/* Bases [beg0, end0] (0-based, inclusive), newly allocated; *len set. NULL on error. */
+char *sk_fai_fetch(void *fai, const char *chrom, long beg0, long end0, long *len)
+{
+    hts_pos_t l = 0;
+    char *s = faidx_fetch_seq64((faidx_t *)fai, chrom, beg0, end0, &l);
+    *len = (long)l;
+    return s;
+}

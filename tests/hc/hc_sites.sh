@@ -83,7 +83,8 @@ bgzip -c bulk_cigars.tsv > bulk_cigars.tsv.gz && tabix -s 1 -b 2 -e 2 -S 1 bulk_
 "$ROOT/bin/scantk" gatk GenotypeGVCFs --java-options "-Xmx1g" -R ref.fa -V bulk.g.vcf.gz -O bulk.geno.vcf.gz > geno.log 2>&1 \
     || { tail -20 geno.log >&2; fail "GenotypeGVCFs on the bulk"; }
 bcftools view --include 'GT="alt"' bulk.geno.vcf.gz | bcftools view --drop-genotypes -Oz -o forced.vcf.gz && tabix -p vcf forced.vcf.gz
-"$ROOT/bin/scantk" crev add bulk.crev bulk/mini.forced.vcf.gz=forced.vcf.gz bulk/mini.forced.vcf.gz.tbi=forced.vcf.gz.tbi
+"$ROOT/bin/scantk" crev add bulk.crev bulk/mini.forced.vcf.gz=forced.vcf.gz bulk/mini.forced.vcf.gz.tbi=forced.vcf.gz.tbi \
+    bulk/mini.genotyped.vcf.gz=bulk.geno.vcf.gz bulk/mini.genotyped.vcf.gz.tbi=bulk.geno.vcf.gz.tbi
 hc forced_bulk cell.bam -L mini --bulk bulk.crev &
 hc forced_two cell.bam -L mini --bulk bulk.crev --bulk bulk.crev &
 hc forced_manual cell.bam -L mini --alleles forced.vcf.gz &
@@ -148,14 +149,29 @@ if pack -g cellpart.g.vcf.gz -o pack3.crev cell.bam > pack3.log 2>&1; then fail 
 grep -q "no record at mini:40001" pack3.log || { cat pack3.log; fail "pack's refusal does not name mini:40001"; }
 [ ! -e pack3.crev ] || fail "pack left a CREV behind after refusing"
 pack --partial -g cellpart.g.vcf.gz -o pack4.crev cell.bam > pack4.log 2>&1 || { cat pack4.log; fail "pack --partial"; }
-echo "pack: PASS ($ne evidence rows; reads as crev make; two parts == whole; truncated GVCF refused; --partial ok)"
+# background tables: noise always, germline with --bulk; both equal an independent recount
+unzip -l pack.crev | awk '{print $4}' | grep -qx stats/noise.tsv.gz || fail "pack.crev has no stats/noise.tsv.gz"
+! unzip -l pack.crev | awk '{print $4}' | grep -qx stats/germline.tsv.gz || fail "pack without --bulk wrote a germline table"
+pack -b bulk.crev -g forced_bulk.g.vcf.gz -o packbg.crev cell.bam > packbg.log 2>&1 || { cat packbg.log; fail "scantk pack --bulk"; }
+"$ROOT/tests/hc/pack_bg_check.sh" packbg.crev forced_bulk.g.vcf.gz ref.fa bulk.geno.vcf.gz > bgcheck.log || { cat bgcheck.log; fail "pack's background tables"; }
+bgm=$(unzip -p packbg.crev manifest.json)
+num() { echo "$bgm" | grep -o "\"$1\": [0-9]*" | awk '{print $2}'; }
+[ "$(num germline_sites)" -gt 0 ] && [ $(( $(num germline_sites) + $(num germline_unresolved) )) -eq "$(num bulk_sites)" ] \
+    || fail "pack: germline sites + unresolved != bulk sites"
+nb60=$(unzip -p packbg.crev stats/noise.tsv.gz | gzip -dc | awk -F'\t' '$2 == 60 {s += $5} END {print s + 0}')
+[ "$nb60" -eq $(( $(num reference_block_positions) - $(num excluded_near_bulk_sites) - $(num no_context) )) ] \
+    || fail "pack: noise positions != reference blocks - excluded - no context"
+if pack -b cell.crev -g cell.g.vcf.gz -o packbad.crev cell.bam > packbad.log 2>&1; then fail "pack accepted a --bulk CREV without genotyped sites"; fi
+grep -q "has no bulk/mini.genotyped.vcf.gz" packbad.log || { cat packbad.log; fail "pack's --bulk refusal does not say why"; }
+echo "pack: PASS ($ne evidence rows; reads as crev make; two parts == whole; truncated GVCF refused; --partial ok;"
+echo "      background tables: $(cut -d'(' -f2 bgcheck.log | tr -d ')'); totals consistent; bulk without genotyped sites refused)"
 
 # scantk collate region / view (built when cargo was on PATH at make time)
 if [ -x "$ROOT/build/scantk-collate" ]; then
     clt() { "$ROOT/bin/scantk" collate "$@"; }
-    clt region -r mini -o whole.collate -b bulk.crev -@ 2 pack.crev 2> clt.log || { cat clt.log; fail "collate region"; }
-    clt region -r mini:1-30000 -o p1.collate -b bulk.crev pack.crev 2>> clt.log || { cat clt.log; fail "collate region (part 1)"; }
-    clt region -r mini:30001-$LEN -o p2.collate -b bulk.crev pack.crev 2>> clt.log || { cat clt.log; fail "collate region (part 2)"; }
+    clt region -T ref.fa -r mini -o whole.collate -b bulk.crev -@ 2 pack.crev 2> clt.log || { cat clt.log; fail "collate region"; }
+    clt region -T ref.fa -r mini:1-30000 -o p1.collate -b bulk.crev pack.crev 2>> clt.log || { cat clt.log; fail "collate region (part 1)"; }
+    clt region -T ref.fa -r mini:30001-$LEN -o p2.collate -b bulk.crev pack.crev 2>> clt.log || { cat clt.log; fail "collate region (part 2)"; }
     clt view --check whole.collate > /dev/null || fail "collate view --check on a fresh region file"
     ns=$(($(clt view whole.collate | wc -l) - 1))
     [ "$ns" -gt 0 ] || fail "collate: empty site catalog"
@@ -173,7 +189,8 @@ if [ -x "$ROOT/build/scantk-collate" ]; then
     "$ROOT/bin/scantk" crev add bad.collate "samples/$cname.bin=other.bin"
     if clt view --check bad.collate > bad.log 2>&1; then fail "collate view accepted another region's sample block"; fi
     grep -q "written for another site block" bad.log || { cat bad.log; fail "collate's refusal does not say why"; }
-    if clt region -r mini -o dup.collate pack.crev pack2.crev > dup.log 2>&1; then fail "collate accepted two samples with one name"; fi
+    if clt region -T ref.fa -r mini -o dup.collate pack.crev pack2.crev > dup.log 2>&1; then fail "collate accepted two samples with one name"; fi
+    grep -q "two samples are named" dup.log || { cat dup.log; fail "collate's duplicate-name refusal does not say why"; }
     [ ! -e dup.collate ] || fail "collate left a region file behind after refusing"
     echo "collate: PASS ($ns sites; two regions == whole; $(cut -d'(' -f2 cltcheck.log | tr -d ')'); swapped block and duplicate names refused)"
 else

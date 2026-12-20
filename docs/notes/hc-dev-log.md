@@ -1491,3 +1491,35 @@ Joe chose `collate` for step 2 (joint clashes with the scantk_joint rule; multi,
 were also considered). `scantk collate region|view` (gather later), region files `.collate`, code in
 rust/collate, c/collate, tests/collate. Plain `scantk combine` is again only the exact pipeline's Java
 GVCF merge. Mini test and the 10 Mb checks pass unchanged under the new name.
+
+### pack: background tables (2026-12-20)
+`scantk pack` now writes `stats/noise.tsv.gz` always and `stats/germline.tsv.gz` with `-b BULK.crev`
+(repeatable; reads each bulk's `bulk/CHROM.genotyped.vcf.gz`, refuses a bulk without it). Tallied by the
+GVCF reader threads, from the GVCF only. Noise: reference-block positions away (+-10 bp) from the bulks'
+variant sites, by trinucleotide context (32, C/T middle), MAPQ class (60: DP/AD, 1: DP_MMQ1/AD_MMQ1),
+depth bin (349) and non-reference reads (0-19, 20+). Germline: at each bulk het/hom-alt allele, the cell's
+depth and alt reads (the GVCF's AD for that allele; 0 if the position shows no non-reference read; else
+counted as unresolved in the manifest). Manifest `pack.background` has the counts and bin definitions.
+Checks: tests/hc/pack_bg_check.sh recounts both tables independently (awk from the GVCF, reference and
+bulk VCF): equal on the mini test and on whole chr22 (PTA C2 with hc --bulk: 84,160 noise rows, 5,024
+germline rows). Cost: not measurable (chr22 PTA C2, 38.7 vs 36.2 CPU-s at load ~6). Unresolved bulk sites:
+C2 1.2%, MDA C1 3.4% with hc --bulk (6.2% / 10.3% without).
+
+### C2: sharing test, first cut (2026-12-20)
+`scantk collate region` now needs `-T REF`. Statistic per position: cells with >= 1 non-reference read
+(MAPQ 60). Null: each cell's rate for the position's context and depth from its noise table (shrunk to
+the depth's all-context rate, 1000 pseudo-positions; sparse depth bins pooled to 10,000 positions);
+cells independent; exact Poisson-binomial upper tail (unit-tested against brute force), after a
+conservative Poisson screen. Positions a GVCF call covers are skipped; gains take the cells' evidence
+alleles there (indels also from the position after the anchor); near misses (p <= 1e-4) and gains without
+an evidence allele go to nearmiss.tsv.gz. `--calibrate N:FILE` tests every Nth position away from bulk sites.
+Region boundaries: the job also screens the position after its end, so an indel anchored at the last
+position gets the same test as in one job.
+Data: 10 Gonzalez-Pena PTA cells + bulk, 22:20-30 Mb (hc --bulk ~275 s, pack ~26 s per cell).
+Results: 34 s wall (95 CPU-s, -@ 4), 0.7 GB. Ten 1 Mb parts == whole (sites, near misses, every block).
+GVCF-named rows still pass check_region (65,489 sites; 227,820 counts).
+FINDING, unsolved: the test is badly miscalibrated with 10 cells. At random positions, p <= 1e-6 for
+0.16% (1,600x nominal; 1.4e-3 away from homopolymers, 6.3e-3 near runs >= 5). 11,184 sites gained, mostly
+noise. With 2 cells it looked fine (discreteness hid it). The outliers have 8-10 cells with 1-3 reads
+and a clean bulk (248 of 286): position-specific error (homopolymer indel slippage; depth-1 positions;
+others), shared across cells, so cells are not independent. Needs a model change (proposed to Joe).

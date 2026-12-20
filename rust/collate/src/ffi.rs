@@ -21,6 +21,10 @@ extern "C" {
     fn sk_zip_close(z: *mut c_void) -> c_int;
     fn sk_zip_abort(z: *mut c_void);
     fn sk_free(p: *mut c_void);
+    fn sk_fai_load(path: *const c_char) -> *mut c_void;
+    fn sk_fai_destroy(fai: *mut c_void);
+    fn sk_fai_len(fai: *mut c_void, chrom: *const c_char) -> c_long;
+    fn sk_fai_fetch(fai: *mut c_void, chrom: *const c_char, beg0: c_long, end0: c_long, len: *mut c_long) -> *mut c_char;
 }
 
 pub type R<T> = Result<T, String>;
@@ -161,3 +165,27 @@ impl ZipWriter {
     }
 }
 impl Drop for ZipWriter { fn drop(&mut self) { if !self.z.is_null() { unsafe { sk_zip_abort(self.z) } } } }
+
+/// A reference FASTA with its .fai index.
+pub struct Fasta(*mut c_void);
+
+impl Fasta {
+    pub fn open(path: &str) -> R<Fasta> {
+        let p = unsafe { sk_fai_load(cs(path)?.as_ptr()) };
+        if p.is_null() { Err(format!("{}: cannot load it with its .fai index", path)) } else { Ok(Fasta(p)) }
+    }
+    pub fn len(&self, chrom: &str) -> R<u64> {
+        let l = unsafe { sk_fai_len(self.0, cs(chrom)?.as_ptr()) };
+        if l < 0 { Err(format!("the reference has no sequence {}", chrom)) } else { Ok(l as u64) }
+    }
+    /// Bases [beg, end], 1-based inclusive, upper case.
+    pub fn fetch(&self, chrom: &str, beg: u64, end: u64) -> R<Vec<u8>> {
+        let mut len: c_long = 0;
+        let p = unsafe { sk_fai_fetch(self.0, cs(chrom)?.as_ptr(), beg as c_long - 1, end as c_long - 1, &mut len) };
+        if p.is_null() || len < 0 { return Err(format!("cannot read {}:{}-{} from the reference", chrom, beg, end)); }
+        let v = unsafe { std::slice::from_raw_parts(p as *const u8, len as usize) }.to_ascii_uppercase();
+        unsafe { sk_free(p as *mut c_void) };
+        Ok(v)
+    }
+}
+impl Drop for Fasta { fn drop(&mut self) { unsafe { sk_fai_destroy(self.0) } } }

@@ -1,19 +1,28 @@
-//! `collate region`: one region job. Reads the region from every sample's CREV (its GVCFs and, for
-//! cells, pack's evidence table), builds the region's site catalog and writes the region file.
+//! `collate region`: one region job. Reads the region from every sample's CREV (its GVCFs, and
+//! for cells pack's evidence and noise tables), builds the region's site catalog and writes the
+//! region file.
 //!
-//! C1 (this version): the catalog is the union of the non-reference alleles any sample's GVCF
-//! calls; each sample's counts come from its GVCF, else pack's evidence table, else stay NA
-//! (src 0) for the targeted counts of C3. The sharing test (C2), CIGAR counts (C3), indel
-//! reassembly (C4) and near-miss rows come later.
+//! Catalog: the non-reference alleles any sample's GVCF calls (C1), and the sharing test's gains
+//! (C2): positions where more cells show non-reference reads than their noise allows, with the
+//! alleles the cells' evidence tables name there. Each sample's counts come from its GVCF, else
+//! pack's evidence table, else stay NA (src 0) for the targeted counts of C3. CIGAR counts (C3),
+//! indel reassembly (C4) and the panel (C6) come later.
+//!
+//! The sharing test (noise.rs): at each position, k = cells with at least one non-reference
+//! read (MAPQ 60, any allele); under the null each cell shows one with its own rate for the
+//! position's context and depth. Pass 1 sums, per position, k and the cells' rates (mu); a
+//! Poisson tail, which is conservative, screens; pass 2 gets each cell's rate at the screened
+//! positions for the exact Poisson-binomial tail, share_p.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use crate::block::{Block, NA};
-use crate::ffi::{indexed_url, zip_list, zip_read, Tbx, ZipWriter, R};
+use crate::ffi::{indexed_url, zip_list, zip_read, BgzfWriter, Fasta, Tbx, ZipWriter, R};
 use crate::gvcf::{self, is_real, normalize, Key};
 use crate::json::J;
+use crate::noise::{self, Model};
 use crate::sha256::{self, Sha256};
 
 pub const SITES_HEADER: &str = "#chr\tpos\trefnt\taltnt\tmuttype\tsource\tcells_cov\tcells_alt\talt_total\tshare_p\tpanel\n";
@@ -39,13 +48,16 @@ impl Region {
             _ => Ok(Region { chrom: s, start: 1, end: u32::MAX }),
         }
     }
-    pub fn query(&self) -> String {
-        if self.end == u32::MAX { self.chrom.clone() } else { format!("{}:{}-{}", self.chrom, self.start, self.end) }
-    }
+    pub fn query(&self) -> String { format!("{}:{}-{}", self.chrom, self.start, self.end) }
     fn has(&self, pos: u32) -> bool { pos >= self.start && pos <= self.end }
 }
 
-pub struct Opts { pub region: String, pub out: String, pub bulks: Vec<String>, pub cells: Vec<String>, pub threads: usize, pub command: String }
+pub struct Opts {
+    pub region: String, pub out: String, pub reference: String, pub bulks: Vec<String>, pub cells: Vec<String>,
+    pub threads: usize, pub command: String,
+    pub alpha_screen: f64, pub alpha_gain: f64, pub alpha_near: f64,
+    pub calibrate: Option<(u32, String)>,
+}
 
 struct Sample { path: String, role: &'static str, name: String, gvcfs: Vec<String>, evidence: Option<String>, size: u64, manifest_sha: String }
 
@@ -79,18 +91,91 @@ fn open_sample(path: &str, role: &'static str) -> R<Sample> {
     Ok(Sample { path: path.into(), role, name, gvcfs, evidence, size, manifest_sha })
 }
 
-/// Pass 1: the alleles a sample's GVCF calls in the region, with their counts, and its evidence rows.
-fn pass1(s: &Sample, reg: &Region) -> R<(HashMap<Key, Counts>, HashMap<Key, (u32, u32)>)> {
+/// The reference around the region: base(pos) for pos in [beg, beg + len).
+struct Seq { beg: u32, s: Vec<u8> }
+impl Seq {
+    fn at(&self, pos: u32) -> u8 {
+        if pos < self.beg { return b'N'; }
+        *self.s.get((pos - self.beg) as usize).unwrap_or(&b'N')
+    }
+    fn ctx(&self, pos: u32) -> Option<usize> { noise::ctx(self.at(pos.wrapping_sub(1)), self.at(pos), self.at(pos + 1)) }
+}
+
+/// A GVCF line's position, DP and non-reference read count (AD of every allele but the
+/// reference, <NON_REF> included), read without parsing the rest. None for DP or AD missing.
+struct Quick { pos: u32, dp: u32, nonref: u32 }
+
+fn quick(line: &[u8], fmt_cache: &mut (Vec<u8>, usize, usize)) -> Option<Quick> {
+    let mut cols = line.split(|&c| c == b'\t');
+    let _ = cols.next()?;
+    let pos = std::str::from_utf8(cols.next()?).ok()?.parse::<u32>().ok()?;
+    let _ = cols.next()?; let _ = cols.next()?;
+    let _ = cols.next()?;
+    let _ = cols.next()?; let _ = cols.next()?; let _ = cols.next()?;
+    let fmt = cols.next()?;
+    let smp = cols.next()?;
+    if fmt != fmt_cache.0.as_slice() {
+        let keys: Vec<&[u8]> = fmt.split(|&c| c == b':').collect();
+        let ad = keys.iter().position(|k| *k == b"AD").unwrap_or(usize::MAX);
+        let dp = keys.iter().position(|k| *k == b"DP").unwrap_or(usize::MAX);
+        *fmt_cache = (fmt.to_vec(), ad, dp);
+    }
+    let vals: Vec<&[u8]> = smp.split(|&c| c == b':').collect();
+    let dp = std::str::from_utf8(vals.get(fmt_cache.2)?).ok()?.parse::<u32>().ok()?;
+    let mut nonref = 0u32;
+    for (i, v) in vals.get(fmt_cache.1)?.split(|&c| c == b',').enumerate() {
+        if i > 0 { nonref += std::str::from_utf8(v).ok().and_then(|x| x.parse::<u32>().ok()).unwrap_or(0); }
+    }
+    Some(Quick { pos, dp, nonref })
+}
+
+/// The screen's sums over cells, per position of the region: cells with a non-reference read,
+/// and the sum of the cells' null rates.
+struct Screen { start: u32, k: Vec<u16>, mu: Vec<f64> }
+
+const CHUNK: usize = 1 << 16;
+
+/// Pass 1: the alleles a sample's GVCF calls in the region, with their counts, and its evidence
+/// rows; for a cell, its part of the screen's sums.
+/// `q` is the region plus the position after it: an indel's test takes the larger of the tests at
+/// its anchor and the next position, so a region's last site needs the next region's first position.
+fn pass1(s: &Sample, reg: &Region, q: &Region, seq: &Seq, model: Option<&Model>, screen: &Mutex<Screen>)
+         -> R<(HashMap<Key, Counts>, HashMap<Key, (u32, u32)>, Vec<(u32, u32)>)> {
     let mut named = HashMap::new();
+    let mut spans = Vec::new();   // every called allele's span, also of those outside the region
+    let mut fc = (Vec::new(), 0, 0);
+    let (qs, qe) = (q.start, q.end);
+    let (mut lk, mut lmu) = (vec![0u16; CHUNK], vec![0f64; CHUNK]);
+    let mut lbase: Option<usize> = None;
+    let flush = |b: usize, lk: &mut Vec<u16>, lmu: &mut Vec<f64>| {
+        let mut g = screen.lock().unwrap();
+        let n = g.k.len();
+        for i in 0..CHUNK.min(n - b) { g.k[b + i] += lk[i]; g.mu[b + i] += lmu[i]; lk[i] = 0; lmu[i] = 0.0; }
+    };
     for g in &s.gvcfs {
         let mut t = Tbx::open(&indexed_url(&s.path, g))?;
-        if !t.query(&reg.query())? { continue; }
+        if !t.query(&q.query())? { continue; }
         while let Some(line) = t.next()? {
+            if let Some(m) = model {
+                if let Some(q) = quick(line, &mut fc) {
+                    let (qstart, q_has) = (qs, |p: u32| p >= qs && p <= qe);
+                    if q_has(q.pos) && q.dp > 0 {
+                        if let Some(c) = seq.ctx(q.pos) {
+                            let off = (q.pos - qstart) as usize;
+                            let b = off / CHUNK * CHUNK;
+                            if lbase != Some(b) { if let Some(ob) = lbase { flush(ob, &mut lk, &mut lmu); } lbase = Some(b); }
+                            lmu[off - b] += m.rate(c, q.dp);
+                            if q.nonref > 0 { lk[off - b] += 1; }
+                        }
+                    }
+                }
+            }
             if !has_real_alt(line) { continue; }
             let r = gvcf::parse(line).map_err(|e| format!("{} {}: {}", s.path, g, e))?;
             for (i, a) in r.alts.iter().enumerate() {
                 if !is_real(a) { continue; }
                 let k = normalize(r.pos, r.refa, a);
+                spans.push((k.pos, k.pos + k.refa.len() as u32));
                 if !reg.has(k.pos) { continue; }
                 let at = |v: &Vec<i32>, j: usize| v.get(j).copied().unwrap_or(-1);
                 named.entry(k).or_insert(Counts {
@@ -100,23 +185,27 @@ fn pass1(s: &Sample, reg: &Region) -> R<(HashMap<Key, Counts>, HashMap<Key, (u32
             }
         }
     }
+    if let Some(b) = lbase { flush(b, &mut lk, &mut lmu); }
     let mut evid = HashMap::new();
     if let Some(e) = &s.evidence {
+        // from the position before the region: a gain at the region's first position may be an
+        // indel anchored there (it belongs to the region before, but explains the gain here)
         let mut t = Tbx::open(&indexed_url(&s.path, e))?;
-        if t.query(&reg.query())? {
+        let from = Region { chrom: reg.chrom.clone(), start: reg.start.saturating_sub(1).max(1), end: reg.end };
+        if t.query(&from.query())? {
             while let Some(line) = t.next()? {
                 let line = std::str::from_utf8(line).map_err(|_| format!("{}: evidence is not UTF-8", s.path))?;
                 let f: Vec<&str> = line.split('\t').collect();
                 if f.len() < 7 { return Err(format!("{}: evidence row with {} columns, expected 7", s.path, f.len())); }
                 let pos = f[1].parse::<u32>().map_err(|_| format!("{}: evidence: bad position {}", s.path, f[1]))?;
                 let k = normalize(pos, f[2], f[3]);
-                if !reg.has(k.pos) { continue; }
+                if !from.has(k.pos) { continue; }
                 let (r, a) = (f[5].parse::<u32>().unwrap_or(NA), f[6].parse::<u32>().unwrap_or(NA));
                 evid.entry(k).or_insert((r, a));
             }
         }
     }
-    Ok((named, evid))
+    Ok((named, evid, spans))
 }
 
 /// A record with an allele other than <NON_REF> (a call, not a reference block).
@@ -125,15 +214,15 @@ fn has_real_alt(line: &[u8]) -> bool {
     alt.split(|&c| c == b',').any(|a| a != b"<NON_REF>" && a != b"*")
 }
 
-/// What a sample's GVCF says at a position, for alleles it does not name.
-struct PosInfo { dp: u32, dp1: u32, refc: u32, ref1: u32, nonref: u32, nonref1: u32 }
+/// What a sample's GVCF says at a position: for alleles it does not name, and for the test.
+struct PosInfo { dp: u32, dp1: u32, refc: u32, ref1: u32, nonref: u32, nonref1: u32, anyalt: u32, rate: f64 }
 
-/// Pass 2: the sample's GVCF records at the catalog's positions.
-fn pass2(s: &Sample, reg: &Region, positions: &HashSet<u32>) -> R<HashMap<u32, PosInfo>> {
+/// Pass 2: the sample's GVCF records at the given positions.
+fn pass2(s: &Sample, q: &Region, positions: &HashSet<u32>, seq: &Seq, model: Option<&Model>) -> R<HashMap<u32, PosInfo>> {
     let mut info = HashMap::new();
     for g in &s.gvcfs {
         let mut t = Tbx::open(&indexed_url(&s.path, g))?;
-        if !t.query(&reg.query())? { continue; }
+        if !t.query(&q.query())? { continue; }
         while let Some(line) = t.next()? {
             let p = line.split(|&c| c == b'\t').nth(1).and_then(|x| std::str::from_utf8(x).ok()).and_then(|x| x.parse::<u32>().ok());
             let Some(p) = p else { return Err(format!("{} {}: bad record", s.path, g)) };
@@ -141,9 +230,14 @@ fn pass2(s: &Sample, reg: &Region, positions: &HashSet<u32>) -> R<HashMap<u32, P
             let r = gvcf::parse(line).map_err(|e| format!("{} {}: {}", s.path, g, e))?;
             let nr = r.alts.iter().position(|a| *a == "<NON_REF>").map(|i| i + 1);
             let at = |v: &Vec<i32>, j: Option<usize>| j.and_then(|j| v.get(j).copied()).unwrap_or(-1);
+            let anyalt: u32 = r.ad.iter().skip(1).map(|&x| if x > 0 { x as u32 } else { 0 }).sum();
+            let rate = match (model, seq.ctx(p)) {
+                (Some(m), Some(c)) if r.dp > 0 && !r.ad.is_empty() => m.rate(c, r.dp as u32),
+                _ => f64::NAN,
+            };
             info.insert(p, PosInfo {
                 dp: na(r.dp), dp1: na(r.dp1), refc: na(at(&r.ad, Some(0))), ref1: na(at(&r.ad1, Some(0))),
-                nonref: na(at(&r.ad, nr)), nonref1: na(at(&r.ad1, nr)),
+                nonref: na(at(&r.ad, nr)), nonref1: na(at(&r.ad1, nr)), anyalt, rate,
             });
         }
     }
@@ -174,30 +268,134 @@ pub fn keys_sha<'a>(rows: impl Iterator<Item = (&'a str, u32, &'a str, &'a str)>
     h.hex()
 }
 
+/// The test at one position: (cells tested, cells with a non-reference read, their reads, share_p).
+struct Test { n: u32, k: u32, reads: u64, p: f64 }
+
+fn fmt_p(p: f64) -> String { if p.is_nan() { "NA".into() } else { format!("{:.4e}", p) } }
+
 pub fn run(o: &Opts) -> R<()> {
     let t0 = std::time::Instant::now();
-    let reg = Region::parse(&o.region)?;
+    let mut reg = Region::parse(&o.region)?;
     if o.cells.is_empty() { return Err("no cell CREVs given".into()); }
+    let fa = Fasta::open(&o.reference)?;
+    let clen = fa.len(&reg.chrom)? as u32;
+    if reg.end == u32::MAX { reg.end = clen; }
+    if reg.start > clen { return Err(format!("region {}: starts after the end of {} ({} bp)", o.region, reg.chrom, clen)); }
+    reg.end = reg.end.min(clen);
+    let sb = reg.start.saturating_sub(1).max(1);
+    let seq = Seq { beg: sb, s: fa.fetch(&reg.chrom, sb as u64, (reg.end + 1).min(clen) as u64)? };
+    drop(fa);
+
     let specs: Vec<(&String, &'static str)> = o.bulks.iter().map(|p| (p, "bulk")).chain(o.cells.iter().map(|p| (p, "cell"))).collect();
     let samples: Vec<Sample> = par_map(specs.len(), o.threads, |i| open_sample(specs[i].0, specs[i].1)).into_iter().collect::<R<_>>()?;
     let mut seen = HashSet::new();
     for s in &samples { if !seen.insert(s.name.clone()) { return Err(format!("two samples are named {} (the second: {})", s.name, s.path)); } }
+    let models: Vec<Option<Model>> = par_map(samples.len(), o.threads, |i| -> R<Option<Model>> {
+        if samples[i].role == "cell" { Model::load(&samples[i].path).map(Some) } else { Ok(None) }
+    }).into_iter().collect::<R<_>>()?;
+    let ncells = samples.iter().filter(|s| s.role == "cell").count();
 
-    // Pass 1, and the catalog.
-    let p1: Vec<_> = par_map(samples.len(), o.threads, |i| pass1(&samples[i], &reg)).into_iter().collect::<R<_>>()?;
-    let mut catalog: BTreeMap<Key, (bool, bool)> = BTreeMap::new();
-    for (s, (named, _)) in samples.iter().zip(&p1) {
-        for k in named.keys() {
-            let e = catalog.entry(k.clone()).or_insert((false, false));
-            if s.role == "cell" { e.0 = true } else { e.1 = true }
+    // Pass 1: calls, evidence, and the screen's sums.
+    let q = Region { chrom: reg.chrom.clone(), start: reg.start, end: (reg.end + 1).min(clen) };
+    let rlen = (q.end - q.start + 1) as usize;
+    let screen = Mutex::new(Screen { start: reg.start, k: vec![0; rlen], mu: vec![0.0; rlen] });
+    let p1: Vec<_> = par_map(samples.len(), o.threads, |i| pass1(&samples[i], &reg, &q, &seq, models[i].as_ref(), &screen))
+        .into_iter().collect::<R<_>>()?;
+    let screen = screen.into_inner().unwrap();
+
+    let mut catalog: BTreeMap<Key, [bool; 3]> = BTreeMap::new();   // source: cell GVCF, bulk GVCF, shared
+    for (s, (named, _, _)) in samples.iter().zip(&p1) {
+        for k in named.keys() { catalog.entry(k.clone()).or_insert([false; 3])[if s.role == "cell" { 0 } else { 1 }] = true; }
+    }
+    // the bulks' variant sites, +-10 bp: left out of the calibration sample (as of the noise table)
+    let mut near_bulk: HashSet<u32> = HashSet::new();
+    for (s, (named, _, _)) in samples.iter().zip(&p1) {
+        if s.role != "bulk" { continue; }
+        for k in named.keys() { for p in k.pos.saturating_sub(10)..=k.pos + k.refa.len() as u32 + 10 { near_bulk.insert(p); } }
+    }
+    // the screen
+    let mut screened: Vec<u32> = Vec::new();
+    for i in 0..rlen {
+        let k = screen.k[i] as u32;
+        if k >= 2 && noise::poisson_upper(k, screen.mu[i]) <= o.alpha_screen { screened.push(screen.start + i as u32); }
+    }
+    let calib: Vec<u32> = match &o.calibrate {
+        Some((stride, _)) => (reg.start..=reg.end).filter(|p| p % stride == 0 && !near_bulk.contains(p) && seq.ctx(*p).is_some()).collect(),
+        None => vec![],
+    };
+    let mut tested: HashSet<u32> = HashSet::new();
+    for k in catalog.keys() { tested.insert(k.pos); if gvcf::muttype(k) == "indel" { tested.insert(k.pos + 1); } }
+    tested.extend(screened.iter().copied());
+    tested.extend(calib.iter().copied());
+    let mut positions = tested.clone();
+    for &p in &screened { if p > 1 { positions.insert(p - 1); } }
+
+    // Pass 2: each sample at those positions.
+    let p2: Vec<HashMap<u32, PosInfo>> = par_map(samples.len(), o.threads, |i| pass2(&samples[i], &q, &positions, &seq, models[i].as_ref()))
+        .into_iter().collect::<R<_>>()?;
+    let mut tests: HashMap<u32, Test> = HashMap::new();
+    for &pos in &tested {
+        let mut ps = Vec::with_capacity(ncells);
+        let (mut k, mut reads) = (0u32, 0u64);
+        for (s, info) in samples.iter().zip(&p2) {
+            if s.role != "cell" { continue; }
+            if let Some(pi) = info.get(&pos) {
+                if pi.rate.is_nan() { continue; }
+                ps.push(pi.rate);
+                if pi.anyalt > 0 { k += 1; reads += pi.anyalt as u64; }
+            }
+        }
+        let p = if ps.is_empty() { f64::NAN } else { noise::pb_upper(&ps, k as usize) };
+        tests.insert(pos, Test { n: ps.len() as u32, k, reads, p });
+    }
+    let bulk_alt = |pos: u32| -> String {
+        let v: Vec<u32> = samples.iter().zip(&p2).filter(|(s, _)| s.role == "bulk").filter_map(|(_, i)| i.get(&pos).map(|x| x.anyalt)).collect();
+        if v.is_empty() { "NA".into() } else { v.iter().sum::<u32>().to_string() }
+    };
+
+    // Gains and near misses, at screened positions the GVCF calls do not already explain: a
+    // called site's position and reference span (an indel's anchor and its deleted bases), +1.
+    let mut covered: HashSet<u32> = HashSet::new();
+    for (_, _, spans) in &p1 { for &(a, b) in spans { for p in a..=b { covered.insert(p); } } }
+    let mut nearmiss: Vec<String> = Vec::new();
+    let (mut n_gain_pos, mut n_gain_sites, mut n_noallele) = (0usize, 0usize, 0usize);
+    for &pos in &screened {
+        let t = &tests[&pos];
+        if t.p.is_nan() || covered.contains(&pos) { continue; }
+        let mine = reg.has(pos);   // pos may be the position after the region: only its indels count here
+        if t.p <= o.alpha_gain {
+            if mine { n_gain_pos += 1; }
+            let mut found = false;
+            for (s, (_, evid, _)) in samples.iter().zip(&p1) {
+                if s.role != "cell" { continue; }
+                for k in evid.keys().filter(|k| k.pos == pos || (k.pos + 1 == pos && gvcf::muttype(k) == "indel")) {
+                    found = true;
+                    if !reg.has(k.pos) { continue; }
+                    let e = catalog.entry(k.clone()).or_insert([false; 3]);
+                    if !e[0] && !e[1] && !e[2] { n_gain_sites += 1; }
+                    e[2] = true;
+                }
+            }
+            if !found && mine {
+                n_noallele += 1;
+                nearmiss.push(format!("{}\t{}\t{}\t.\tallele\tno_evidence_allele\t{}\t{}\t{}\t{}\t{}\n", reg.chrom, pos,
+                    seq.at(pos) as char, fmt_p(t.p), fmt_p(o.alpha_gain), t.k, t.reads, bulk_alt(pos)));
+            }
+        } else if t.p <= o.alpha_near && mine {
+            nearmiss.push(format!("{}\t{}\t{}\t.\tshare\tshare_p\t{}\t{}\t{}\t{}\t{}\n", reg.chrom, pos,
+                seq.at(pos) as char, fmt_p(t.p), fmt_p(o.alpha_gain), t.k, t.reads, bulk_alt(pos)));
         }
     }
     let keys: Vec<Key> = catalog.keys().cloned().collect();
     let n = keys.len();
-    let positions: HashSet<u32> = keys.iter().map(|k| k.pos).collect();
     let sha = keys_sha(keys.iter().map(|k| (reg.chrom.as_str(), k.pos, k.refa.as_str(), k.alt.as_str())));
+    let share_p = |k: &Key| -> f64 {
+        let a = tests.get(&k.pos).map(|t| t.p).unwrap_or(f64::NAN);
+        if gvcf::muttype(k) != "indel" { return a; }
+        let b = tests.get(&(k.pos + 1)).map(|t| t.p).unwrap_or(f64::NAN);
+        if a.is_nan() { b } else if b.is_nan() { a } else { a.min(b) }
+    };
 
-    // Pass 2: each sample's block, written as it is filled.
     let tmp = format!("{}.tmp.d", o.out);
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).map_err(|e| format!("{}: {}", tmp, e))?;
@@ -205,8 +403,8 @@ pub fn run(o: &Opts) -> R<()> {
         let agg = Mutex::new((vec![0u32; n], vec![0u32; n], vec![0u64; n]));
         par_map(samples.len(), o.threads, |i| -> R<()> {
             let s = &samples[i];
-            let (named, evid) = &p1[i];
-            let info = pass2(s, &reg, &positions)?;
+            let (named, evid, _) = &p1[i];
+            let info = &p2[i];
             let mut c: Vec<Vec<u32>> = vec![Vec::with_capacity(n); 7];
             for k in &keys {
                 let v = if let Some(x) = named.get(k) {
@@ -236,31 +434,43 @@ pub fn run(o: &Opts) -> R<()> {
         }).into_iter().collect::<R<Vec<()>>>()?;
         let (cov, calt, atot) = agg.into_inner().unwrap();
 
-        let mut sites = crate::ffi::BgzfWriter::create(&format!("{}/sites.tsv.gz", tmp))?;
+        let mut sites = BgzfWriter::create(&format!("{}/sites.tsv.gz", tmp))?;
         sites.write(SITES_HEADER.as_bytes())?;
-        for (j, (k, &(c, b))) in catalog.iter().enumerate() {
-            let src = match (c, b) { (true, true) => "gvcf,bulk", (true, false) => "gvcf", _ => "bulk" };
-            sites.write(format!("{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\tNA\t.\n", reg.chrom, k.pos, k.refa, k.alt, gvcf::muttype(k), src, cov[j], calt[j], atot[j]).as_bytes())?;
+        for (j, (k, src)) in catalog.iter().enumerate() {
+            let s: Vec<&str> = ["gvcf", "bulk", "shared"].iter().zip(src).filter(|(_, &b)| b).map(|(x, _)| *x).collect();
+            sites.write(format!("{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t.\n", reg.chrom, k.pos, k.refa, k.alt, gvcf::muttype(k),
+                                s.join(","), cov[j], calt[j], atot[j], fmt_p(share_p(k))).as_bytes())?;
         }
         sites.finish()?;
-        let mut nm = crate::ffi::BgzfWriter::create(&format!("{}/nearmiss.tsv.gz", tmp))?;
+        let mut nm = BgzfWriter::create(&format!("{}/nearmiss.tsv.gz", tmp))?;
         nm.write(NEARMISS_HEADER.as_bytes())?;
+        for l in &nearmiss { nm.write(l.as_bytes())?; }
         nm.finish()?;
 
         let manifest = J::obj(vec![
             ("format", J::s("scantk-collate-region")), ("format_version", J::n(1)),
             ("made_by", J::s(&format!("scantk collate {}", env!("CARGO_PKG_VERSION")))),
             ("command", J::s(&o.command)),
-            ("region", J::obj(vec![("chrom", J::s(&reg.chrom)), ("start", J::n(reg.start as u64)),
-                                   ("end", if reg.end == u32::MAX { J::Null } else { J::n(reg.end as u64) })])),
+            ("region", J::obj(vec![("chrom", J::s(&reg.chrom)), ("start", J::n(reg.start as u64)), ("end", J::n(reg.end as u64))])),
             ("n_sites", J::n(n as u64)), ("site_keys_sha256", J::s(&sha)),
             ("samples", J::Arr(samples.iter().map(|s| J::obj(vec![
                 ("name", J::s(&s.name)), ("role", J::s(s.role)), ("member", J::s(&format!("samples/{}.bin", s.name))),
                 ("crev", J::s(&s.path)), ("crev_size", J::n(s.size)), ("crev_manifest_sha256", J::s(&s.manifest_sha)),
                 ("gvcfs", J::Arr(s.gvcfs.iter().map(|g| J::s(g)).collect())),
             ])).collect())),
-            ("stages", J::obj(vec![("catalog", J::s("gvcf union")), ("sharing_test", J::Null), ("targeted_counts", J::Null),
-                                   ("cigars", J::Null), ("indel_reassembly", J::Null), ("panel", J::Null), ("nearmiss_band", J::Null)])),
+            ("stages", J::obj(vec![
+                ("catalog", J::s("gvcf union + sharing test")),
+                ("sharing_test", J::obj(vec![
+                    ("statistic", J::s("cells with >= 1 non-reference read (MAPQ 60, any allele); null: each cell's noise table, by context and depth")),
+                    ("p_value", J::s("exact Poisson-binomial upper tail")),
+                    ("alpha_screen", J::Num(o.alpha_screen)), ("alpha_gain", J::Num(o.alpha_gain)), ("alpha_near", J::Num(o.alpha_near)),
+                    ("shrink_positions", J::Num(noise::SHRINK)), ("min_pool_positions", J::Num(noise::MIN_POOL)),
+                    ("screened_positions", J::n(screened.len() as u64)), ("gained_positions", J::n(n_gain_pos as u64)),
+                    ("gained_sites", J::n(n_gain_sites as u64)), ("positions_without_allele", J::n(n_noallele as u64)),
+                ])),
+                ("targeted_counts", J::Null), ("cigars", J::Null), ("indel_reassembly", J::Null), ("panel", J::Null),
+                ("nearmiss", J::obj(vec![("rows", J::n(nearmiss.len() as u64))])),
+            ])),
         ]).write();
 
         let part = format!("{}.part", o.out);
@@ -275,6 +485,14 @@ pub fn run(o: &Opts) -> R<()> {
     let _ = std::fs::remove_dir_all(&tmp);
     if res.is_err() { let _ = std::fs::remove_file(format!("{}.part", o.out)); }
     res?;
-    eprintln!("scantk collate region {}: {} samples, {} sites, {:.1} s", reg.query(), samples.len(), n, t0.elapsed().as_secs_f64());
+    if let Some((_, path)) = &o.calibrate {
+        let mut w = std::fs::File::create(path).map_err(|e| format!("{}: {}", path, e))?;
+        use std::io::Write;
+        let mut s = String::from("#pos\tcells_tested\tcells_alt\talt_reads\tshare_p\n");
+        for p in &calib { let t = &tests[p]; s.push_str(&format!("{}\t{}\t{}\t{}\t{}\n", p, t.n, t.k, t.reads, fmt_p(t.p))); }
+        w.write_all(s.as_bytes()).map_err(|e| format!("{}: {}", path, e))?;
+    }
+    eprintln!("scantk collate region {}: {} samples, {} sites ({} gained by sharing at {} positions; {} screened), {} near-miss rows, {:.1} s",
+              reg.query(), samples.len(), n, n_gain_sites, n_gain_pos, screened.len(), nearmiss.len(), t0.elapsed().as_secs_f64());
     Ok(())
 }
