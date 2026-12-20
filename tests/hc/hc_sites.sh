@@ -184,6 +184,16 @@ if [ -x "$ROOT/build/scantk-collate" ]; then
     done
     "$ROOT/tests/collate/check_region.sh" whole.collate mini 1 $LEN "$cname=cell.g.vcf.gz" "$bname=bulk.g.vcf.gz" > cltcheck.log \
         || { cat cltcheck.log; fail "collate: the region file disagrees with the GVCFs"; }
+    SCANTK_COLLATE_ALL_TARGETED=1 clt region -T ref.fa -r mini -o allt.collate -b bulk.crev pack.crev 2>> clt.log \
+        || { cat clt.log; fail "collate region (all targeted)"; }
+    "$ROOT/tests/collate/check_targeted.sh" whole.collate allt.collate ref.fa "$cname=pack.crev" "$bname=bulk.crev" > clttgt.log \
+        || { cat clttgt.log; fail "collate: targeted or CIGAR counts disagree with count-cigars or the evidence"; }
+    "$ROOT/tests/collate/check_depth.sh" whole.collate mini 1 $LEN "$cname=cell.g.vcf.gz" bulk.g.vcf.gz > cltdp.log \
+        || { cat cltdp.log; fail "collate: the depth profile disagrees with a recount"; }
+    clt gather -o mini.json whole.collate 2> gather.log || { cat gather.log; fail "collate gather"; }
+    clt view --check whole.collate > /dev/null || fail "collate view --check after gather"
+    ng=$(unzip -p whole.collate gathered/sites.tsv.gz | gzip -dc | grep -vc '^#' || true)
+    [ "$ng" -eq "$ns" ] || fail "collate gather: $ng gathered rows for $ns sites"
     cp p1.collate bad.collate
     unzip -p p2.collate "samples/$cname.bin" > other.bin
     "$ROOT/bin/scantk" crev add bad.collate "samples/$cname.bin=other.bin"
@@ -192,7 +202,7 @@ if [ -x "$ROOT/build/scantk-collate" ]; then
     if clt region -T ref.fa -r mini -o dup.collate pack.crev pack2.crev > dup.log 2>&1; then fail "collate accepted two samples with one name"; fi
     grep -q "two samples are named" dup.log || { cat dup.log; fail "collate's duplicate-name refusal does not say why"; }
     [ ! -e dup.collate ] || fail "collate left a region file behind after refusing"
-    echo "collate: PASS ($ns sites; two regions == whole; $(cut -d'(' -f2 cltcheck.log | tr -d ')'); swapped block and duplicate names refused)"
+    echo "collate: PASS ($ns sites; two regions == whole; $(cut -d'(' -f2 cltcheck.log | tr -d ')'); targeted, CIGAR and depth checks; gather; swapped block and duplicate names refused)"
 else
     echo "collate: SKIPPED (build/scantk-collate not built: cargo was not on PATH)"
 fi

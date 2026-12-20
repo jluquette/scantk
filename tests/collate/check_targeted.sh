@@ -7,7 +7,7 @@
 # Usage: check_targeted.sh NORMAL.collate ALL_TARGETED.collate REF.fa NAME=CREV ...
 # SCANTK: the scantk command (default: scantk on PATH).
 set -euo pipefail
-SCANTK=${SCANTK:-scantk}
+SCANTK=${SCANTK:-$(cd "$(dirname "$0")/../.." && pwd)/bin/scantk}
 [ $# -ge 4 ] || { echo "usage: check_targeted.sh NORMAL.collate ALL_TARGETED.collate REF.fa NAME=CREV ..." >&2; exit 2; }
 cf=$1 af=$2 ref=$3; shift 3
 W=$(mktemp -d); trap 'rm -rf "${W:?}"' EXIT
