@@ -1,0 +1,270 @@
+# vim: syntax=python
+#
+# --pipeline three_step: SCAN2's calling as scantk's three steps (scantk docs/notes/hc-dev-log.md,
+# "Three-step model"), in place of joint HaplotypeCaller, the integrated table and the chunked
+# R pipeline. All under three_step/:
+#
+#   bulk/                 the bulk's CREV (scantk crev make), then scantk bulk per chromosome: its
+#                         GVCF, rough genotypes, phasing (Eagle) and CIGAR counts, added to the CREV
+#   step 1, per cell      scantk hc --bulk per chromosome (BP_RESOLUTION GVCF, MAPQ 60 calls with
+#                         MAPQ 1 counts), then scantk pack: the cell's CREV (reads, GVCFs, pileup
+#                         evidence, noise and germline background tables)
+#   step 2, collate       scantk collate region per region (config three_step_region_mb, default
+#                         10 Mb) across all cells and the bulk; scantk collate gather per chromosome
+#   step 3, refine        scantk refine per cell and chromosome (AB model, mutation models, CIGAR
+#                         scores, static filters: scantk hc-score), then scantk refine-genome per
+#                         cell (FDR priors and FDR, calls, burdens: r-scan2's functions)
+#
+# Outputs per cell: three_step/calls/CELL.{calls.tsv,burden.tsv,summary.tsv,rda}.
+# scantk must be on PATH, with eagle, bcftools, tabix and an Rscript whose library has scan2.
+# Not yet here: the cross-sample panel, sensitivity models, mutation signature rescue, sex
+# chromosome burdens.
+
+import os
+
+TS = "three_step"
+TS_REGION_BP = int(config.get('three_step_region_mb', 10)) * 1000000
+
+
+def ts_chrom_lengths():
+    lens = {}
+    with open(config['ref'] + '.fai') as f:
+        for line in f:
+            fields = line.split('\t')
+            lens[fields[0]] = int(fields[1])
+    return lens
+
+
+TS_LENGTHS = ts_chrom_lengths()
+
+
+# For tests only: config three_step_test_region CHROM:START-END limits hc, pack (--partial) and
+# collate to that region of its chromosome (config chrs must then be that chromosome alone).
+TS_TEST = config.get('three_step_test_region')
+if TS_TEST is not None:
+    TS_TEST_CHR, _r = TS_TEST.split(':')
+    TS_TEST_START, TS_TEST_END = [ int(x) for x in _r.split('-') ]
+
+
+def ts_regions(chrom):
+    """1-based CHROM:START-END region strings tiling the chromosome (or the test region)."""
+    lo, hi = 1, TS_LENGTHS[str(chrom)]
+    if TS_TEST is not None:
+        lo, hi = TS_TEST_START, TS_TEST_END
+    return [ "{}:{}-{}".format(chrom, s, min(s + TS_REGION_BP - 1, hi)) for s in range(lo, hi + 1, TS_REGION_BP) ]
+
+
+def ts_region_names(chrom):
+    return [ "{:04d}".format(i) for i in range(len(ts_regions(chrom))) ]
+
+
+def ts_eagle_ref(chrom):
+    return config['eagle_refpanel'][str(chrom)]
+
+
+TS_CELLS = list(config['sc_bams'].keys())
+TS_BULK = config['bulk_sample']
+TS_BULK_CREV = TS + "/bulk/" + TS_BULK + ".crev"
+TS_CHRS = [ str(c) for c in config['chrs'] ]
+TS_HC_ARGS = "--dont-use-soft-clipped-bases --minimum-mapping-quality 1 --call-mmq 60 " \
+             "--min-base-quality-score 10 --emit-ref-confidence BP_RESOLUTION"
+
+
+rule three_step_all:
+    input:
+        expand(TS + "/calls/{sample}.summary.tsv", sample=TS_CELLS)
+    default_target: True
+
+
+rule three_step_bulk_crev:
+    input:
+        bam=config['bulk_bam'],
+        ref=config['ref']
+    output:
+        crev=TS_BULK_CREV
+    log:
+        TS + "/bulk/crev_make.log"
+    benchmark:
+        TS + "/bulk/crev_make.benchmark.txt"
+    threads: 1
+    resources:
+        mem_mb=4000
+    shell:
+        "scantk crev make -T {input.ref} -o {output.crev} {input.bam} >& {log}"
+
+
+# scantk bulk adds its members to the bulk's CREV (crev add, which waits for other writers), so
+# its outputs are flag files; the CREV itself is the input of every later rule.
+rule three_step_bulk:
+    input:
+        crev=TS_BULK_CREV,
+        bam=config['bulk_bam'],
+        ref=config['ref'],
+        dbsnp=config['dbsnp'],
+        eagle_ref=lambda wildcards: ts_eagle_ref(wildcards.chr),
+        genmap=config['eagle_genmap']
+    output:
+        done=touch(TS + "/bulk/{chr}.done")
+    log:
+        TS + "/bulk/{chr}.log"
+    benchmark:
+        TS + "/bulk/{chr}.benchmark.txt"
+    threads: 1
+    resources:
+        mem_mb=6000
+    shell:
+        """
+        scantk bulk -R {input.ref} -I {input.bam} --crev {input.crev} -L {wildcards.chr} \
+            --dbsnp {input.dbsnp} --eagle-ref {input.eagle_ref} --genetic-map {input.genmap} \
+            --wait 3600 --java-options "-Xmx$(({resources.mem_mb} - 1500))M" >& {log}
+        """
+
+
+rule three_step_hc:
+    input:
+        bam=lambda wildcards: config['sc_bams'][wildcards.sample],
+        ref=config['ref'],
+        dbsnp=config['dbsnp'],
+        bulk=TS_BULK_CREV,
+        bulk_done=TS + "/bulk/{chr}.done"
+    output:
+        gvcf=TS + "/hc/{sample}/{chr}.g.vcf.gz",
+        tbi=TS + "/hc/{sample}/{chr}.g.vcf.gz.tbi"
+    params:
+        L=lambda wildcards: TS_TEST if TS_TEST is not None else wildcards.chr
+    log:
+        TS + "/hc/{sample}/{chr}.log"
+    benchmark:
+        TS + "/hc/{sample}/{chr}.benchmark.txt"
+    threads: 1
+    resources:
+        mem_mb=4500
+    shell:
+        """
+        scantk hc --java-options "-Xmx$(({resources.mem_mb} - 1500))M" -R {input.ref} -I {input.bam} \
+            --dbsnp {input.dbsnp} {TS_HC_ARGS} -L {params.L} --bulk {input.bulk} -O {output.gvcf} >& {log}
+        """
+
+
+rule three_step_pack:
+    input:
+        bam=lambda wildcards: config['sc_bams'][wildcards.sample],
+        ref=config['ref'],
+        bulk=TS_BULK_CREV,
+        gvcfs=lambda wildcards: expand(TS + "/hc/{sample}/{chr}.g.vcf.gz", sample=wildcards.sample, chr=TS_CHRS)
+    output:
+        crev=TS + "/crev/{sample}.crev"
+    log:
+        TS + "/crev/{sample}.log"
+    benchmark:
+        TS + "/crev/{sample}.benchmark.txt"
+    params:
+        gvcfs=lambda wildcards, input: ' '.join('-g ' + g for g in input.gvcfs),
+        partial='--partial' if TS_TEST is not None else ''
+    threads: 2
+    resources:
+        mem_mb=2000
+    shell:
+        "scantk pack {params.partial} -@ {threads} -T {input.ref} -b {input.bulk} {params.gvcfs} -o {output.crev} {input.bam} >& {log}"
+
+
+rule three_step_collate_region:
+    input:
+        ref=config['ref'],
+        bulk=TS_BULK_CREV,
+        cells=expand(TS + "/crev/{sample}.crev", sample=TS_CELLS)
+    output:
+        TS + "/collate/{chr}/{region}.collate"
+    log:
+        TS + "/collate/{chr}/{region}.log"
+    benchmark:
+        TS + "/collate/{chr}/{region}.benchmark.txt"
+    params:
+        region=lambda wildcards: ts_regions(wildcards.chr)[int(wildcards.region)]
+    threads: 4
+    resources:
+        mem_mb=2000
+    shell:
+        """
+        scantk collate region -@ {threads} -T {input.ref} -r {params.region} -o {output} \
+            -b {input.bulk} {input.cells} >& {log}
+        """
+
+
+rule three_step_collate_gather:
+    input:
+        regions=lambda wildcards: expand(TS + "/collate/{chr}/{region}.collate", chr=wildcards.chr,
+            region=ts_region_names(wildcards.chr)),
+        dbsnp=config['dbsnp'],
+        eagle_ref=lambda wildcards: ts_eagle_ref(wildcards.chr),
+        genmap=config['eagle_genmap']
+    output:
+        TS + "/collate/{chr}.json"
+    log:
+        TS + "/collate/{chr}.gather.log"
+    benchmark:
+        TS + "/collate/{chr}.gather.benchmark.txt"
+    threads: 1
+    resources:
+        mem_mb=2000
+    shell:
+        """
+        scantk collate gather -o {output} --eagle-ref {input.eagle_ref} --genetic-map {input.genmap} \
+            --dbsnp {input.dbsnp} {input.regions} >& {log}
+        """
+
+
+rule three_step_refine:
+    input:
+        json=TS + "/collate/{chr}.json"
+    output:
+        score=TS + "/refine/{sample}/{chr}.score.tsv.gz",
+        fit=TS + "/refine/{sample}/{chr}.fit.tsv",
+        annot=TS + "/refine/{sample}/{chr}.annot.tsv.gz",
+        depth=TS + "/refine/{sample}/{chr}.depth.tsv.gz"
+    log:
+        TS + "/refine/{sample}/{chr}.log"
+    benchmark:
+        TS + "/refine/{sample}/{chr}.benchmark.txt"
+    params:
+        amp=lambda wildcards: config['amplification_map'].get(wildcards.sample, 'pta').upper(),
+        hc_score=' '.join('--{}-{} {}'.format(mt, o.replace('_', '-'), config['{}_{}'.format(mt, o)])
+            for mt in [ 'snv', 'indel' ] for o in [ 'min_sc_alt', 'min_sc_dp', 'min_bulk_dp', 'max_bulk_alt' ])
+    threads: 2
+    resources:
+        mem_mb=2000
+    shell:
+        """
+        scantk refine -j {input.json} -c {wildcards.sample} -o {output.score} --fit-out {output.fit} \
+            --annot-out {output.annot} --depth-out {output.depth} --amp {params.amp} -@ {threads} \
+            -- {params.hc_score} >& {log}
+        """
+
+
+rule three_step_refine_genome:
+    input:
+        score=expand(TS + "/refine/{{sample}}/{chr}.score.tsv.gz", chr=TS_CHRS),
+        annot=expand(TS + "/refine/{{sample}}/{chr}.annot.tsv.gz", chr=TS_CHRS),
+        depth=expand(TS + "/refine/{{sample}}/{chr}.depth.tsv.gz", chr=TS_CHRS)
+    output:
+        calls=TS + "/calls/{sample}.calls.tsv",
+        burden=TS + "/calls/{sample}.burden.tsv",
+        summary=TS + "/calls/{sample}.summary.tsv",
+        rda=TS + "/calls/{sample}.rda"
+    log:
+        TS + "/calls/{sample}.log"
+    benchmark:
+        TS + "/calls/{sample}.benchmark.txt"
+    params:
+        prefix=TS + "/calls/{sample}",
+        inputs=lambda wildcards, input: ' '.join(':'.join(x) for x in zip(TS_CHRS, input.score, input.annot, input.depth)),
+        sfp=' '.join('--{}-{} {}'.format(mt, o.replace('_', '-'), config['{}_{}'.format(mt, o)])
+            for mt in [ 'snv', 'indel' ] for o in [ 'min_sc_alt', 'min_sc_dp', 'min_bulk_dp', 'max_bulk_alt' ])
+    threads: 1
+    resources:
+        mem_mb=4000
+    shell:
+        """
+        scantk refine-genome --cell {wildcards.sample} --genome {config[genome]} --out {params.prefix} \
+            --target-fdr {config[target_fdr]} {params.sfp} {params.inputs} >& {log}
+        """

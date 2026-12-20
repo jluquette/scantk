@@ -1611,3 +1611,24 @@ Decisions:
   mutsig_rescue() takes SCAN2 objects, so it needs a thin adapter), sex chromosome burdens.
 - D-k. refine-genome is an R script (r-scan2's functions) and not C: it is 8-10 s per cell on 10 Mb;
   port later only if profiling says so.
+
+## Pipeline rules: --pipeline three_step (2026-12-20, Joe away)
+
+scwga-pipeline: `scan2 config --pipeline three_step` (default classic, unchanged) includes
+snakemake/snakefile.three_step in place of snakefile.call_mutations: bulk CREV + scantk bulk per chromosome;
+scantk hc --bulk per cell and chromosome; scantk pack per cell; collate region per 10 Mb
+(`--three-step-region-mb`); gather per chromosome; refine per cell and chromosome; refine-genome per
+cell. Outputs: three_step/calls/CELL.{calls,burden,summary}.tsv and CELL.rda. A hidden
+`--three-step-test-region CHROM:START-END` limits hc, pack (--partial) and collate to one region, for tests.
+
+- D-l. **Not run under Snakemake yet: the pipeline's Python environment is broken.** env-scan2orig lost
+  its Python sources (0 .py files in its stdlib, dated 2026-12-20 00:00; also the encodings caches and
+  the os.py landmark). Most likely macOS's daily /tmp purge, which deletes files under /private/tmp not
+  accessed for 3 days: Python reads cached .pyc files and never the .py sources, so they aged out. The
+  same purge emptied the old r-scan2 checkouts (work/r-scan2, r-scan2). I restored 3,591 sourceless .pyc
+  files from __pycache__ (adds files only), but that is not enough; the environment needs reinstalling
+  (a download: needs Joe's OK). The running 83-cell scheduler is unaffected (its modules are loaded), and
+  the chr1 chain after it does not use Python. **Anything in the scratchpad untouched for 3 days can be
+  deleted this way**: scantk work is pushed; primary data is in /Users/jluquette/claude.
+- D-m. Instead of the Snakemake test, every rule's command was run by hand on the same data (r10 above:
+  10 cells, 10 Mb) and on whole chr22 (below). Snakemake parsing of the new file is untested.

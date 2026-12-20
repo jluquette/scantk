@@ -14,7 +14,11 @@ include: "snakefile.crev"
 
 print("SCAN2 version=" + config['scan2_version'] + ", buildnum=" + str(config['scan2_buildnum']) + ", githash=" + config['scan2_githash'])
 
-if config['analysis'] == 'call_mutations':
+if config['analysis'] == 'call_mutations' and config.get('pipeline', 'classic') == 'three_step':
+    # scantk's three steps (per-cell hc and pack, collate, refine); see snakefile.three_step
+    include: "snakefile.three_step"
+
+elif config['analysis'] == 'call_mutations':
     include: "snakefile.call_mutations"
 
     rule call_mutations:
