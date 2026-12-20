@@ -42,6 +42,7 @@
 #include <htslib/sam.h>
 
 #include "../crev/zipwrite.h"
+#include "crev_build.h"
 #include "tools.h"
 
 static void usage(FILE *f)
@@ -224,9 +225,20 @@ int crev_make_main(int argc, char **argv)
         }
     }
     if (!ref || !out || optind != argc - 1) { usage(stderr); return 2; }
-    const char *in = argv[optind];
+    crev_build_t o = {"crev make", "scantk crev make", argv[optind], ref, out, threads, (int)sch, strong, ghosts,
+                      NULL, NULL, NULL, NULL};
+    return crev_build(&o);
+}
 
-    kstring_t tmp_cram = {0}, tmp_crai = {0}, tmp_out = {0}, manifest = {0};
+/* Write a CREV file: the reads of o->in that SCAN2 uses, as crev make does, with hooks
+ * for tools that do more in the same pass (scantk pack). */
+int crev_build(const crev_build_t *o)
+{
+    const char *in = o->in, *ref = o->ref, *out = o->out, *T = o->tool;
+    int threads = o->threads, strong = o->strong, ghosts = o->ghosts;
+    enum scheme sch = (enum scheme)o->scheme;
+
+    kstring_t tmp_cram = {0}, tmp_crai = {0}, tmp_out = {0}, manifest = {0}, manifest_extra = {0};
     ksprintf(&tmp_cram, "%s.tmp.reads.cram", out);
     ksprintf(&tmp_crai, "%s.crai", tmp_cram.s);
     ksprintf(&tmp_out, "%s.tmp", out);
@@ -239,26 +251,27 @@ int crev_make_main(int argc, char **argv)
     htsThreadPool pool = {NULL, 0};
     refcache rc = {NULL, -1, NULL, 0};
     if (sch != SCHEME_K && !(rc.fai = fai_load(ref))) {
-        tool_err("crev make", "cannot load the index of reference %s", ref); return 1;
+        tool_err(T, "cannot load the index of reference %s", ref); return 1;
     }
 
-    if (!(fin = sam_open(in, "r"))) { tool_err("crev make", "cannot open %s: %s", in, strerror(errno)); goto done; }
-    if (hts_set_fai_filename(fin, ref) < 0) { tool_err("crev make", "cannot use reference %s", ref); goto done; }
-    if (!(hdr = sam_hdr_read(fin))) { tool_err("crev make", "cannot read the header of %s", in); goto done; }
-    if (!(fout = sam_open(tmp_cram.s, "wc"))) { tool_err("crev make", "cannot create %s: %s", tmp_cram.s, strerror(errno)); goto done; }
+    if (!(fin = sam_open(in, "r"))) { tool_err(T, "cannot open %s: %s", in, strerror(errno)); goto done; }
+    if (hts_set_fai_filename(fin, ref) < 0) { tool_err(T, "cannot use reference %s", ref); goto done; }
+    if (!(hdr = sam_hdr_read(fin))) { tool_err(T, "cannot read the header of %s", in); goto done; }
+    if (!(fout = sam_open(tmp_cram.s, "wc"))) { tool_err(T, "cannot create %s: %s", tmp_cram.s, strerror(errno)); goto done; }
     if (hts_set_fai_filename(fout, ref) < 0 || hts_set_opt(fout, CRAM_OPT_VERSION, "3.1") < 0) {
-        tool_err("crev make", "cannot set up CRAM 3.1 output against %s", ref); goto done;
+        tool_err(T, "cannot set up CRAM 3.1 output against %s", ref); goto done;
     }
     if (threads > 0) {
-        if (!(pool.pool = hts_tpool_init(threads))) { tool_err("crev make", "cannot start threads"); goto done; }
+        if (!(pool.pool = hts_tpool_init(threads))) { tool_err(T, "cannot start threads"); goto done; }
         hts_set_opt(fin, HTS_OPT_THREAD_POOL, &pool);
         hts_set_opt(fout, HTS_OPT_THREAD_POOL, &pool);
     }
-    if (sam_hdr_write(fout, hdr) < 0) { tool_err("crev make", "cannot write the header"); goto done; }
+    if (sam_hdr_write(fout, hdr) < 0) { tool_err(T, "cannot write the header"); goto done; }
 
     int r;
     while ((r = sam_read1(fin, hdr, b)) >= 0) {
         n[N_INPUT]++;
+        if (o->on_read && o->on_read(o->ctx, hdr, b) < 0) goto done;
         uint16_t f = b->core.flag;
         int drop = (f & BAM_FUNMAP) ? N_UNMAPPED : (f & BAM_FSECONDARY) ? N_SECONDARY
                  : (f & BAM_FQCFAIL) ? N_QCFAIL : (f & BAM_FDUP) ? N_DUP
@@ -266,8 +279,8 @@ int crev_make_main(int argc, char **argv)
         if (drop >= 0) {
             n[drop]++;
             if (!ghosts || b->core.tid < 0) continue;   /* no position: never returned by a region query */
-            if (make_ghost(g, b) < 0) { tool_err("crev make", "out of memory"); goto done; }
-            if (sam_write1(fout, hdr, g) < 0) { tool_err("crev make", "cannot write %s", tmp_cram.s); goto done; }
+            if (make_ghost(g, b) < 0) { tool_err(T, "out of memory"); goto done; }
+            if (sam_write1(fout, hdr, g) < 0) { tool_err(T, "cannot write %s", tmp_cram.s); goto done; }
             n[N_GHOST]++;
             continue;
         }
@@ -278,26 +291,27 @@ int crev_make_main(int argc, char **argv)
         if (rgv) {
             int ok = bam_aux_append(b, "RG", 'Z', (int)strlen(rgv) + 1, (uint8_t *)rgv) == 0;
             free(rgv);
-            if (!ok) { tool_err("crev make", "out of memory"); goto done; }
+            if (!ok) { tool_err(T, "out of memory"); goto done; }
         }
         if (sch != SCHEME_K) {
             long long e = rewrite_quals(b, hdr, &rc, sch, (uint8_t)strong);
             if (e < 0) {
-                tool_err("crev make", "cannot read contig %s from reference %s",
+                tool_err(T, "cannot read contig %s from reference %s",
                          sam_hdr_tid2name(hdr, b->core.tid), ref);
                 goto done;
             }
             n[N_EXACT] += e;
             n[N_BASES] += b->core.l_qseq;
         }
-        if (sam_write1(fout, hdr, b) < 0) { tool_err("crev make", "cannot write %s", tmp_cram.s); goto done; }
+        if (sam_write1(fout, hdr, b) < 0) { tool_err(T, "cannot write %s", tmp_cram.s); goto done; }
         n[N_KEPT]++;
     }
-    if (r < -1) { tool_err("crev make", "error reading %s (record %lld)", in, n[N_INPUT] + 1); goto done; }
-    if (sam_close(fout) < 0) { fout = NULL; tool_err("crev make", "cannot finish %s", tmp_cram.s); goto done; }
+    if (r < -1) { tool_err(T, "error reading %s (record %lld)", in, n[N_INPUT] + 1); goto done; }
+    if (o->on_done && o->on_done(o->ctx, hdr, &manifest_extra) < 0) goto done;
+    if (sam_close(fout) < 0) { fout = NULL; tool_err(T, "cannot finish %s", tmp_cram.s); goto done; }
     fout = NULL;
     if (sam_index_build3(tmp_cram.s, tmp_crai.s, 0, threads) < 0) {
-        tool_err("crev make", "cannot index %s", tmp_cram.s); goto done;
+        tool_err(T, "cannot index %s", tmp_cram.s); goto done;
     }
 
     /* manifest.json */
@@ -317,7 +331,8 @@ int crev_make_main(int argc, char **argv)
             "  \"qualities\": {\"below_10\": 2, \"below_18\": 11, \"strong\": %d, "
             "\"exact\": [\"mismatches\"%s], \"bases\": %lld, \"bases_exact\": %lld},\n",
             strong, sch == SCHEME_W ? ", \"insertions\"" : "", n[N_BASES], n[N_EXACT]);
-    kputs("  \"made_by\": \"scantk crev make\",\n  \"scantk_version\": ", &manifest);
+    kputs("  \"made_by\": ", &manifest); json_str(&manifest, o->made_by);
+    kputs(",\n  \"scantk_version\": ", &manifest);
     json_str(&manifest, SCANTK_VERSION);
     kputs(",\n  \"created\": ", &manifest); json_str(&manifest, when);
     kputs(",\n  \"source\": {\"path\": ", &manifest); json_str(&manifest, ain);
@@ -331,22 +346,24 @@ int crev_make_main(int argc, char **argv)
         n[N_INPUT], n[N_KEPT], n[N_UNMAPPED], n[N_SECONDARY], n[N_QCFAIL], n[N_DUP], n[N_MAPQ0], n[N_GHOST], ghosts ? "true" : "false");
     kputs("  \"tags_kept\": [\"RG\"],\n", &manifest);
     kputs("  \"members\": {\"reads\": \"reads.cram\", \"reads_index\": \"reads.cram.crai\"},\n", &manifest);
+    if (manifest_extra.l) kputsn(manifest_extra.s, manifest_extra.l, &manifest);
     kputs("  \"cram_version\": \"3.1\"\n}\n", &manifest);
     free(ain); free(aref);
 
     crev_zip *z = crev_zip_create(tmp_out.s);
-    if (!z) { tool_err("crev make", "cannot create %s: %s", tmp_out.s, strerror(errno)); goto done; }
+    if (!z) { tool_err(T, "cannot create %s: %s", tmp_out.s, strerror(errno)); goto done; }
     if (crev_zip_add_bytes(z, "manifest.json", manifest.s, manifest.l) < 0 ||
+        (o->add_members && o->add_members(o->ctx, z) < 0) ||
         crev_zip_add_file(z, "reads.cram.crai", tmp_crai.s) < 0 ||
         crev_zip_add_file(z, "reads.cram", tmp_cram.s) < 0) {
-        tool_err("crev make", "cannot write %s: %s", tmp_out.s, strerror(errno));
+        tool_err(T, "cannot write %s: %s", tmp_out.s, strerror(errno));
         crev_zip_abort(z);
         goto done;
     }
-    if (crev_zip_close(z) < 0) { tool_err("crev make", "cannot finish %s: %s", tmp_out.s, strerror(errno)); goto done; }
-    if (rename(tmp_out.s, out) < 0) { tool_err("crev make", "cannot rename %s to %s: %s", tmp_out.s, out, strerror(errno)); goto done; }
-    fprintf(stderr, "crev make: %s: scheme %s, kept %lld of %lld reads, %lld more as ghosts\n",
-            out, scheme_name[sch], n[N_KEPT], n[N_INPUT], n[N_GHOST]);
+    if (crev_zip_close(z) < 0) { tool_err(T, "cannot finish %s: %s", tmp_out.s, strerror(errno)); goto done; }
+    if (rename(tmp_out.s, out) < 0) { tool_err(T, "cannot rename %s to %s: %s", tmp_out.s, out, strerror(errno)); goto done; }
+    fprintf(stderr, "%s: %s: scheme %s, kept %lld of %lld reads, %lld more as ghosts\n",
+            T, out, scheme_name[sch], n[N_KEPT], n[N_INPUT], n[N_GHOST]);
     ret = 0;
 
  done:
@@ -361,6 +378,6 @@ int crev_make_main(int argc, char **argv)
     unlink(tmp_cram.s);
     unlink(tmp_crai.s);
     if (ret != 0) unlink(tmp_out.s);
-    free(tmp_cram.s); free(tmp_crai.s); free(tmp_out.s); free(manifest.s);
+    free(tmp_cram.s); free(tmp_crai.s); free(tmp_out.s); free(manifest.s); free(manifest_extra.s);
     return ret;
 }

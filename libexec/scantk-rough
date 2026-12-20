@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 # scantk rough: rough calling for one cell, one whole chromosome at a time, after scantk hc.
 #
+# INTERIM: superseded by the three-step model (scantk hc --bulk, then scantk pack per cell; then
+# combine; then refine). Kept, with its bulk lookups and scoring, only as a way to score cells until
+# combine and refine exist. Known issue: its pileup rows repeat indels the GVCF names in padded form
+# (CTTT>CTT written as CT>C); scantk pack matches those.
+#
 #   scantk rough -R REF.fa --cell CELL.crev --bulk BULK.crev -L CHROM --gvcf CELL.g.vcf.gz [--gvcf ...]
 #       [--amp PTA|MDA] [--sex female|male] [--dbsnp DBSNP.vcf.gz] [--no-pileup] [--pileup-min-alt 2]
 #       [-@ THREADS] [--wait SECONDS] [--keep-temp DIR]

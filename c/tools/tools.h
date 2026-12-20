@@ -15,5 +15,6 @@ int crev_add_main(int argc, char **argv);
 int crev_recover_main(int argc, char **argv);
 int hc_sites_main(int argc, char **argv);
 int hc_score_main(int argc, char **argv);
+int pack_main(int argc, char **argv);
 
 #endif

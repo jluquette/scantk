@@ -4,7 +4,8 @@
 #   scantk hc [--java-options "..."] [--bulk BULK.crev ...] <HaplotypeCaller-style arguments>
 #   scantk combine --gvcf G [--cell-reads crev:...] ...  joint phase of two-phase calling
 #   scantk bulk -R REF -I BULK.bam --crev BULK.crev -L CHROM ...  bulk GVCF + phasing (see --help)
-#   scantk rough -R REF --cell C.crev --bulk B.crev -L CHROM --gvcf G  rough calls for a cell (see --help)
+#   scantk rough -R REF --cell C.crev --bulk B.crev -L CHROM --gvcf G  interim scoring of a cell (see --help)
+#   scantk pack -T REF -g CELL.g.vcf.gz [-g ...] -o CELL.crev CELL.bam  a cell's CREV: reads, GVCFs, pileup evidence
 #   scantk crev make [-@ THREADS] -T REF.fa -o OUT.crev IN.bam
 #   scantk crev info [--json] FILE  what the CREV records (scheme, source, read counts)
 #   scantk crev url FILE.crev       print the crev: URL htslib programs read
@@ -170,7 +171,7 @@ case $cmd in
                 echo "$ROOT/build:${HTS_PATH:-}" ;;
             *) die "usage: scantk crev make|info|add|recover|url|htspath ..." ;;
         esac ;;
-    count-cigars|hc-sites|hc-score)
+    count-cigars|hc-sites|hc-score|pack)
         [ -x "$ROOT/build/scantk-tools" ] || die "$ROOT/build/scantk-tools not built: run 'make' in $ROOT"
         exec "$ROOT/build/scantk-tools" "$cmd" "$@" ;;
     gatk)  # any GATK tool, with scantk's jar on the class path so it reads crev: inputs

@@ -124,5 +124,30 @@ cmp -s <(unzip -p cell.crev rough/mini.sites.tsv.gz | gzip -dc) <(unzip -p cell2
 cp cell.crev cell3.crev
 if rough --cell cell3.crev --gvcf cellpart.g.vcf.gz > rough3.log 2>&1; then fail "scantk rough accepted a truncated GVCF"; fi
 grep -q "no record at mini:40001" rough3.log || { cat rough3.log; fail "rough's refusal does not name mini:40001"; }
+# scantk pack: the cell's CREV (reads, GVCFs, evidence table) in one pass over the BAM
+pack() { "$ROOT/bin/scantk" pack -T ref.fa "$@"; }
+pack -@ 2 -g cell.g.vcf.gz -o pack.crev cell.bam > pack.log 2>&1 || { cat pack.log; fail "scantk pack"; }
+pack -g cellpart.g.vcf.gz -g cellpart2.g.vcf.gz -o pack2.crev cell.bam > pack2.log 2>&1 || { cat pack2.log; fail "scantk pack on two parts"; }
+for m in manifest.json reads.cram reads.cram.crai evidence.tsv.gz evidence.tsv.gz.tbi hc/cell.g.vcf.gz hc/cell.g.vcf.gz.tbi; do
+    unzip -l pack.crev | awk '{print $4}' | grep -qx "$m" || fail "pack.crev has no $m"
+done
+cmp -s <(samtools view -T ref.fa <(unzip -p pack.crev reads.cram)) <(samtools view -T ref.fa <(unzip -p cell.crev reads.cram)) \
+    || fail "pack's reads differ from crev make's"
+ne=$(($(unzip -p pack.crev evidence.tsv.gz | gzip -dc | wc -l) - 1))
+[ "$ne" -gt 0 ] || fail "pack's evidence table is empty"
+cmp -s <(unzip -p pack.crev evidence.tsv.gz | gzip -dc) <(unzip -p pack2.crev evidence.tsv.gz | gzip -dc) \
+    || fail "pack on two GVCF parts differs from pack on the whole GVCF"
+# every evidence row is a pileup row of hc-sites --reads, with the same counts, unless the GVCF names it
+# (hc-sites does not match padded GVCF alleles) or it is at or next to an hSNP (hc-sites piles up elsewhere)
+gzip -dc pile.tsv.gz | awk -F'\t' 'NR > 1 && $10 == 2 {print $2"\t"$4"\t"$5"\t"$8"\t"$9}' | sort > hs_pile.txt
+unzip -p pack.crev evidence.tsv.gz | gzip -dc | awk -F'\t' 'NR > 1 {print $2"\t"$3"\t"$4"\t"$6"\t"$7}' | sort > pk.txt
+gzip -dc phased.tsv.gz | awk 'NR > 1 {print $2}' > hpos.txt
+extra=$(comm -13 hs_pile.txt pk.txt | awk -F'\t' 'NR == FNR {h[$1] = 1; next} !(($1 in h) || (($1 + 1) in h))' hpos.txt - | wc -l)
+[ "$extra" -eq 0 ] || fail "pack has $extra evidence rows hc-sites --reads does not explain"
+if pack -g cellpart.g.vcf.gz -o pack3.crev cell.bam > pack3.log 2>&1; then fail "pack accepted a GVCF missing part of mini"; fi
+grep -q "no record at mini:40001" pack3.log || { cat pack3.log; fail "pack's refusal does not name mini:40001"; }
+[ ! -e pack3.crev ] || fail "pack left a CREV behind after refusing"
+pack --partial -g cellpart.g.vcf.gz -o pack4.crev cell.bam > pack4.log 2>&1 || { cat pack4.log; fail "pack --partial"; }
+echo "pack: PASS ($ne evidence rows; reads as crev make; two parts == whole; truncated GVCF refused; --partial ok)"
 echo "hc-sites: PASS ($n rows on the whole chromosome, $np with pileup rows; partial GVCF refused; --partial and sub-chromosome warning ok;"
 echo "          scantk rough on the whole GVCF and on two parts, members in the cell CREV, truncated GVCF refused)"

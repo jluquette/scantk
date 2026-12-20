@@ -1440,3 +1440,19 @@ members for the -L chromosomes (unzip: conda's bcftools does not load the crev: 
 (bcftools concat -a -D) and passes the union to --alleles. 10 Mb check (PTA C2, 22:20-30 Mb): --bulk and
 --bulk twice are byte-identical (non-## lines) to the manual --alleles run with the genotyped file;
 277 s wall each. tests/hc/hc_sites.sh checks the same on the mini chromosome, plus --bulk without -L.
+
+### scantk pack (2026-12-20)
+Step 1 of the three-step model: `scantk hc --bulk` then `scantk pack -T REF -g GVCF [-g ...] -o CELL.crev CELL.bam`.
+One pass over the BAM writes the CREV's reads (crev make's code, now crev_build() with hooks), stores
+each GVCF as hc/NAME, and builds evidence.tsv.gz (chr pos refnt altnt muttype scref scalt): pileup
+alleles at reference-block positions with AD[<NON_REF>] >= 2 that the GVCF does not name. GVCF readers
+are worker threads running ahead of the read pass, one chromosome each. Pileup code moved from
+hc_sites.c to gvcf_pile.c (hc-sites output on C2 chr22 byte-identical before/after).
+chr22 (whole, unforced GVCFs): PTA C2 39.9 s CPU, 21.6 s wall (-@ 4), 36 s CPU / 31 s wall (-@ 0),
+0.5-0.8 GB; MDA C1 34 s CPU. Whole genome by x80: ~50 CPU-min per PTA cell (estimate was 1.5 CPU-h).
+Reads == crev make's (samtools view md5); two GVCF parts == whole; -@ 0 == -@ 8.
+vs hc-sites --reads pileup rows (C2): 228k rows identical with counts; 441 only in pack, all at or
+next to an hSNP (hc-sites piles up only away from hSNPs); 4,682 only in hc-sites, all indels the GVCF
+already names in padded form (CTTT>CTT vs CT>C): hc-sites duplicates them (interim rough only; not fixed).
+Tests: tests/hc/hc_sites.sh (pack section), tests/crev/run.sh PASS (run with env-torch's python3:
+env-scan2orig's and env-arm's python stdlib .py files are gone from the scratchpad).
