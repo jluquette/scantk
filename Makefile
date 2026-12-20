@@ -110,9 +110,11 @@ test: build/test-classes/.built $(NATIVE_LIB) build/scantk-tools $(PLUGIN)
 	bin/scantk _test
 	tests/crev/run.sh
 
-# End-to-end check on the bundled NA12878 slice (about a minute).
+# End-to-end check on the bundled NA12878 slice (about a minute), then the hc tests (seconds).
 e2e: build/scantk-hc.jar $(NATIVE_LIB) build/scantk-tools
 	tests/e2e/run.sh
+	tests/hc/per_contig_random.sh
+	tests/hc/hc_sites.sh
 
 clean:
 	rm -rf build

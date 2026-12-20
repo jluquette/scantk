@@ -1331,3 +1331,19 @@ reads, so its CIGAR counts were all 0. Joe: not intended. Fixed in both scantk c
 scwga-pipeline's count_cigars.py (they stay identical): single-end reads count too. Paired samples
 are unchanged (tests identical); that bulk now has mean dp.cigars 29 at its hSNPs.
 Not in pass 1 yet: mutsig channels (only the MDA indel artifact test uses them) and panel columns.
+
+### P4, slimmed (Joe, 2026-12-19): no threads in hc
+Joe: threading was for a single BAM-to-rough-calls `scantk hc`. With hc only writing the GVCF and a
+follow-up building the tables, users can parallelize GVCF generation however they like; the
+follow-up needs whole chromosomes. So strict-mode threads are dropped (saves the 10-14 h). Kept:
+- `--per-contig-random-state` (default true): every contig starts from the random state a run of that
+  contig alone has. GATK's downsampler and QD jitter carry one process-wide state from contig to
+  contig, so a chromosome's GVCF depended on which chromosomes ran before it in the same job.
+  Single-contig runs are unchanged (e2e still identical to GATK); false restores GATK's behavior.
+  SCMDA C1 chr21-copy + chr22 test: contig 22 identical to a 22-only run; carried state changes 92
+  records. tests/hc/per_contig_random.sh (bundled slice, forced downsampling): 25,000 identical,
+  187 differ when carried.
+- hc-sites -r CHROM requires both GVCFs to have one record at every position 1..length (hc writes
+  records over N bases too); otherwise it refuses, naming the first missing position. --partial for
+  tests; -r CHROM:START-END warns. tests/hc/hc_sites.sh (50 kb "mini" chromosome).
+Both tests run in `make e2e` (CI).

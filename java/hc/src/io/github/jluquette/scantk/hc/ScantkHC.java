@@ -119,6 +119,15 @@ public final class ScantkHC extends AssemblyRegionWalker {
     private int lowMmq = -1;
     private LowReads low = null;
     private RandomState lowRandom = null;
+    private RandomState lowStartRandom = null;
+
+    @Argument(fullName = "per-contig-random-state",
+              doc = "Start every contig from the random state a run of that contig alone would have, so a "
+                    + "contig's output does not depend on which other contigs the run covers (GATK's "
+                    + "downsampler and QD jitter otherwise carry their random state from contig to contig). "
+                    + "false: carry it, as GATK does (for exact comparisons with multi-contig GATK runs).",
+              optional = true)
+    public boolean perContigRandomState = true;
     private org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkLowMq.Config lowConfig = null;
 
     /** The --call-mmq lower-MAPQ reads of one contig, handed out per region (padded span). */
@@ -236,6 +245,7 @@ public final class ScantkHC extends AssemblyRegionWalker {
         VariantContextWriter writer;
         CountingReadFilter readFilter;
         RandomState random;
+        RandomState startRandom;   // the state at the start of the first contig
         Iterator<AssemblyRegion> regions;
         FileActivityRegionIterator fileRegions;
         ActivityEvaluator activity;
@@ -423,10 +433,12 @@ public final class ScantkHC extends AssemblyRegionWalker {
                 }
             }
             b.random = RandomState.capture();
+            b.startRandom = b.random;
             logger.info("scantk hc: calling at minimum mapping quality " + b.mmq + " -> " + b.path);
         }
         if (lowMmq >= 0) {
             lowRandom = RandomState.capture();
+            lowStartRandom = lowRandom;
             logger.info("scantk hc: scoring reads with mapping quality " + lowMmq + "-" + (callMmq - 1)
                     + " for AD_MMQ" + lowMmq + "/DP_MMQ" + lowMmq + " (genotyping threshold " + lowConfig.scoringMinimum() + ")");
         }
@@ -442,6 +454,15 @@ public final class ScantkHC extends AssemblyRegionWalker {
                 : IntervalUtils.getAllIntervalsForReference(header.getSequenceDictionary());
 
         for (final List<SimpleInterval> contigIntervals : IntervalUtils.groupIntervalsByContig(intervals)) {
+            if (perContigRandomState) {
+                // each contig as if run alone: whole chromosomes give the same output however they are grouped
+                for (final Branch b : branches) {
+                    b.random = b.startRandom;
+                }
+                if (lowStartRandom != null) {
+                    lowRandom = lowStartRandom;
+                }
+            }
             // No transformers, filter or downsampler: raw reads in the shard's padded intervals.
             final MultiIntervalLocalReadShard shard = new MultiIntervalLocalReadShard(
                     contigIntervals, assemblyRegionArgs.assemblyRegionPadding, ScantkEngineAccess.reads(this));

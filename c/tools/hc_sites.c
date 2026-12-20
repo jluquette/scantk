@@ -30,6 +30,7 @@
 #include <htslib/hts.h>
 #include <htslib/kstring.h>
 #include <htslib/tbx.h>
+#include <htslib/vcf.h>
 
 #include "tools.h"
 
@@ -58,6 +59,9 @@ typedef struct {
     const char *name;
     rec_t r;
     int eof;
+    /* whole-chromosome check: one record at every position 1..length */
+    int check;
+    long long length, expect, gap_at;
 } gvcf_t;
 
 static int split_cols(rec_t *r)
@@ -128,11 +132,24 @@ static int parse_sample(rec_t *r)
     return 0;
 }
 
-static int gvcf_open(gvcf_t *g, const char *path, const char *region)
+static int gvcf_open(gvcf_t *g, const char *path, const char *region, int check)
 {
     memset(g, 0, sizeof *g);
     g->name = path;
     if (!(g->fp = hts_open(path, "r"))) { tool_err(TOOL, "cannot open %s", path); return -1; }
+    if (check) {
+        bcf_hdr_t *h = bcf_hdr_read(g->fp);
+        int rid = h ? bcf_hdr_name2id(h, region) : -1;
+        if (rid < 0 || !h->id[BCF_DT_CTG][rid].val || h->id[BCF_DT_CTG][rid].val->info[0] <= 0) {
+            tool_err(TOOL, "%s: no ##contig length for %s in the header", path, region);
+            if (h) bcf_hdr_destroy(h);
+            return -1;
+        }
+        g->length = (long long)h->id[BCF_DT_CTG][rid].val->info[0];
+        bcf_hdr_destroy(h);
+        g->check = 1;
+        g->expect = 1;
+    }
     if (!(g->tbx = tbx_index_load(path))) { tool_err(TOOL, "cannot load the tabix index of %s", path); return -1; }
     g->itr = region ? tbx_itr_querys(g->tbx, region) : tbx_itr_queryi(g->tbx, HTS_IDX_START, 0, 0);
     if (!g->itr) { tool_err(TOOL, "cannot query %s for %s", path, region ? region : "all"); return -1; }
@@ -153,8 +170,16 @@ static int gvcf_next(gvcf_t *g)
     if (g->eof) return 1;
     int ret = tbx_itr_next(g->fp, g->tbx, g->itr, &g->r.line);
     if (ret < -1) { tool_err(TOOL, "error reading %s", g->name); return -1; }
-    if (ret == -1) { g->eof = 1; return 1; }
+    if (ret == -1) {
+        g->eof = 1;
+        if (g->check && !g->gap_at && g->expect != g->length + 1) g->gap_at = g->expect;
+        return 1;
+    }
     if (split_cols(&g->r) < 0) { tool_err(TOOL, "%s: cannot parse: %.80s", g->name, g->r.line.s); return -1; }
+    if (g->check) {
+        if (!g->gap_at && g->r.pos != g->expect) g->gap_at = g->expect;
+        g->expect = g->r.pos + 1;
+    }
     return 0;
 }
 
@@ -260,21 +285,27 @@ static void usage(FILE *f)
         "  -r CHROM           one chromosome (or part of one, CHROM:START-END, for tests)\n"
         "  --haploid LIST     chromosomes whose training hSNPs are 1|1 (default X,Y,chrX,chrY;\n"
         "                     give the male sample's list; an empty string for none)\n"
-        "  --indel-window W   bulk.indel.near looks W bases either side (default 10)\n");
+        "  --indel-window W   bulk.indel.near looks W bases either side (default 10)\n"
+        "  --partial          do not require whole-chromosome GVCFs (tests only)\n"
+        "\n"
+        "With -r CHROM, both GVCFs must be whole-chromosome per-base GVCFs: one record at every position\n"
+        "from 1 to the chromosome's length (hc writes them over N bases too). hc may run per chromosome\n"
+        "or split however the user likes, but split parts must be gathered into whole chromosomes first.\n");
 }
 
 int hc_sites_main(int argc, char **argv)
 {
-    enum { OPT_HAPLOID = 1000, OPT_WINDOW };
+    enum { OPT_HAPLOID = 1000, OPT_WINDOW, OPT_PARTIAL };
     static const struct option lopts[] = {
         {"cell", required_argument, NULL, 'c'}, {"bulk", required_argument, NULL, 'b'},
         {"phased", required_argument, NULL, 'p'}, {"output", required_argument, NULL, 'o'},
         {"region", required_argument, NULL, 'r'}, {"haploid", required_argument, NULL, OPT_HAPLOID},
-        {"indel-window", required_argument, NULL, OPT_WINDOW}, {"help", no_argument, NULL, 'h'},
+        {"indel-window", required_argument, NULL, OPT_WINDOW}, {"partial", no_argument, NULL, OPT_PARTIAL},
+        {"help", no_argument, NULL, 'h'},
         {NULL, 0, NULL, 0}};
     const char *cell = NULL, *bulk = NULL, *phased = NULL, *output = NULL, *region = NULL;
     char *haploid_arg = strdup("");
-    int haploid_set = 0, window = 10, c;
+    int haploid_set = 0, window = 10, partial = 0, c;
     while ((c = getopt_long(argc, argv, "c:b:p:o:r:h", lopts, NULL)) != -1) {
         switch (c) {
         case 'c': cell = optarg; break;
@@ -284,6 +315,7 @@ int hc_sites_main(int argc, char **argv)
         case 'r': region = optarg; break;
         case OPT_HAPLOID: free(haploid_arg); haploid_arg = strdup(optarg); haploid_set = 1; break;
         case OPT_WINDOW: window = atoi(optarg); break;
+        case OPT_PARTIAL: partial = 1; break;
         case 'h': usage(stdout); free(haploid_arg); return 0;
         default: usage(stderr); free(haploid_arg); return 2;
         }
@@ -301,7 +333,13 @@ int hc_sites_main(int argc, char **argv)
     kstring_t o = {0};
     long long n_rows = 0, n_hsnp = 0, n_cand = 0, n_cell_missing = 0;
 
-    if (gvcf_open(&gc, cell, region) < 0 || gvcf_open(&gb, bulk, region) < 0 || gvcf_open(&gb2, bulk, region) < 0)
+    int whole = strchr(region, ':') == NULL;
+    if (!whole)
+        fprintf(stderr, "scantk hc-sites: WARNING: %s is part of a chromosome; AB fits, phasing and the CIGAR "
+                "null use whole chromosomes, so results depend on the split. Use whole chromosomes for real runs.\n",
+                region);
+    if (gvcf_open(&gc, cell, region, whole && !partial) < 0 || gvcf_open(&gb, bulk, region, whole && !partial) < 0
+        || gvcf_open(&gb2, bulk, region, 0) < 0)
         goto done;
     if (load_hsnps(phased, region, &hs) < 0) goto done;
     if (!(out = bgzf_open(output, "w"))) { tool_err(TOOL, "cannot create %s", output); goto done; }
@@ -371,6 +409,20 @@ int hc_sites_main(int argc, char **argv)
         }
     }
     n_cell_missing += (long long)(hs.n - hi);
+    while (rb == 0) rb = gvcf_next(&gb);   /* the rest of the bulk, for the whole-chromosome check */
+    if (rb < 0) goto done;
+    {
+        gvcf_t *gs[2] = {&gc, &gb};
+        for (int k = 0; k < 2; k++) {
+            if (gs[k]->gap_at) {
+                tool_err(TOOL, "%s is not a whole-chromosome per-base GVCF for %s (%lld positions): no record at "
+                         "%s:%lld. Make GVCFs with --emit-ref-confidence BP_RESOLUTION over whole chromosomes "
+                         "(gather the parts first if a chromosome was split); --partial skips this check, for tests.",
+                         gs[k]->name, region, gs[k]->length, region, gs[k]->gap_at);
+                goto done;
+            }
+        }
+    }
     if (bgzf_close(out) < 0) { out = NULL; goto werr; }
     out = NULL;
     {
