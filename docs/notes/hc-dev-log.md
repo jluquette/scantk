@@ -1405,3 +1405,18 @@ of per-base GVCF -> bulk records kept in memory during the main loop). rough on 
 763 s, 150 -> 336 MB: hc-sites 81 s, count-cigars 313 s (random access, 4x rows), hc-score 369 s
 (mutation models 80% of it, 1 thread). Next: stream the cell's CIGAR counts in the pileup pass;
 bulk CIGAR counts; hc-score threads / abc-only for some rows (Joe deciding).
+
+### Forcing the bulk's sites into per-cell hc (2026-12-20)
+Joe: if the bulk is dropped from the per-cell step, combine must fix every germline site per-cell hc
+missed, which may be too slow. Test: scantk hc --alleles BULK_NONREF.vcf.gz (GATK force-calling:
+positions marked active, alleles injected into assembly and PairHMM; works in BP_RESOLUTION GVCF
+mode) with the bulk's 55,744 non-reference chr22 sites (from scantk bulk's GenotypeGVCFs), vs plain hc,
+Gonzalez-Pena chr22 (whole; future tests of this kind use 10 Mb, Joe), all four runs side by side.
+At the bulk's 39,860 phased SNV hSNPs:
+| | own allele in GVCF | alt reads but only <NON_REF> | AD = SCAN2 joint (25,863 shared) | alt = SCAN2 |
+|---|---|---|---|---|
+| PTA C2 plain / forced | 35,049 / 38,608 | 2,522 / 178 | 22,764 / 23,177 | 24,074 / 24,089 |
+| MDA C1 plain / forced | 24,709 / 33,783 | 4,743 / 289 | 24,605 / 24,560 | 25,248 / 24,983 |
+Away from the forced positions: 62k (PTA) / 36k (MDA) of 51.2M records differ; called-allele records
+22,712 -> 25,077 (PTA), 11,685 -> 12,154 (MDA): forced active regions assemble their neighbourhoods.
+Cost: CPU 1,082 -> 1,096 s (+1.4%) PTA, 507 -> 540 s (+6.6%) MDA; peak RSS 1.28 -> 1.52 GB, 1.02 -> 1.45 GB.
