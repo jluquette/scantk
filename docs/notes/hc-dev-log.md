@@ -1660,3 +1660,14 @@ refine-genome 10 s and 4 s. Compared with p8base's scan2_object.rda (`p8test/w22
   any bulk read; SCAN2 bulk alt 3). Only C4-style reassembly of the bulk at catalog sites can see these.
   Recommend C4 (or a bulk reassembly pass at candidate sites) before trusting indel calls.
 - Indel sensitivity/burdens: NA on chr22 alone (< 100 resampled germline indels), as in SCAN2.
+
+## Correction to D-h: GVCF depth is not identical to the BAM depth profile (2026-12-20, Joe asked)
+
+The pipeline's depth profile is `samtools depth -a --min-MQ 60 --excl-flags UNMAP,SECONDARY,QCFAIL,DUP,SUPPLEMENTARY`
+on the BAMs (all base qualities, deletions not counted). The three-step tables use GVCF DP instead, which is
+HaplotypeCaller's count (its read filters, no soft-clipped bases, downsampling). Measured on whole chr22 against
+p8base's depth tables (same cells): **not identical**. The (cell DP, bulk DP) table differs in 14,035 of 251,001
+cells for PTA C2 (0.65% of positions moved) and 15,266 for MDA C1 (0.43%); mean cell DP 16.737 vs 16.719 (C2),
+8.151 vs 8.174 (C1); bulk mean equal to 0.01; positions with bulk DP >= 11 differ by 0.01%; callable bp per
+quartile within 0.2%. Options for Joe: keep GVCF DP, or have pack count samtools-depth-identical depth in its
+single pass over the reads (it already reads every read) and store it in the CREV for collate to use.

@@ -18,6 +18,11 @@ if config['analysis'] == 'call_mutations' and config.get('pipeline', 'classic') 
     # scantk's three steps (per-cell hc and pack, collate, refine); see snakefile.three_step
     include: "snakefile.three_step"
 
+    rule call_mutations:
+        input:
+            expand("three_step/calls/{sample}.summary.tsv", sample=config['sc_bams'].keys())
+        default_target: True
+
 elif config['analysis'] == 'call_mutations':
     include: "snakefile.call_mutations"
 

@@ -70,12 +70,6 @@ TS_HC_ARGS = "--dont-use-soft-clipped-bases --minimum-mapping-quality 1 --call-m
              "--min-base-quality-score 10 --emit-ref-confidence BP_RESOLUTION"
 
 
-rule three_step_all:
-    input:
-        expand(TS + "/calls/{sample}.summary.tsv", sample=TS_CELLS)
-    default_target: True
-
-
 rule three_step_bulk_crev:
     input:
         bam=config['bulk_bam'],
