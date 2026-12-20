@@ -1,0 +1,160 @@
+//! Joint reassembly in collate region (C4): `scantk combine` (ScantkCombine, GATK's
+//! HaplotypeCaller engine) over the region, with every sample's GVCF and reads.
+//!
+//! For now every sample, the bulk included, takes part in reassembly and PairHMM everywhere in
+//! the region (no IAP pruning): the maximum baseline, as SCAN2's joint HaplotypeCaller, to work
+//! backward from. Its per-sample AD (MAPQ 60) and AD_MMQ1 (MAPQ >= 1) replace the region job's
+//! other counts at the alleles it reports; alleles only it finds join the catalog.
+//!
+//! combine reads GVCFs as plain files, so each sample's GVCF records for the region (padded) are
+//! written to a temporary bgzipped, tabix-indexed slice; its reads come from the CREV directly.
+
+use std::collections::HashMap;
+use std::process::Command;
+
+use crate::block::NA;
+use crate::ffi::{indexed_url, member_url, tbx_index_vcf, BgzfWriter, Tbx, R};
+use crate::gvcf::{self, Key};
+use crate::region::par_map;
+
+/// What combine is run with.
+pub struct Cfg { pub java_options: String, pub pad: u32, pub dbsnp: String }
+
+/// A sample as combine sees it: name, CREV path, GVCF members (hc/*.g.vcf.gz).
+pub struct Input<'a> { pub name: &'a str, pub crev: &'a str, pub gvcfs: &'a [String] }
+
+/// Per allele, per sample (Input order): dp, dp1, ref, alt, ref1, alt1, gt (1 0/0, 2 het, 3 hom
+/// alt for the allele; NA otherwise). NA where combine gives no value.
+pub type Counts = HashMap<Key, Vec<Option<[u32; 7]>>>;
+
+pub struct Out { pub counts: Counts, pub records: usize, pub seconds: f64, pub command: String, pub log: String }
+
+/// The settings that let every sample take part (see ScantkCombine's options): the max preset
+/// (--max-haplotypes 128, --skip-identical-haplotypes false, no screen, no read gate, --min-finder-pl
+/// 0), with joint reassembly over the whole region instead of the preset's "lacking".
+pub const EVERYONE: [&str; 8] = ["--gatk-accuracy", "max", "--reassembly-scope", "all", "--no-screen", "--no-read-gate",
+                                 "--min-finder-pl", "0"];
+pub const HC_ARGS: &str = "--dont-use-soft-clipped-bases --min-base-quality-score 10";
+
+fn scantk() -> R<String> {
+    // build/scantk-collate -> ROOT/bin/scantk
+    let exe = std::env::current_exe().map_err(|e| format!("cannot find scantk-collate's own path: {}", e))?;
+    let root = exe.parent().and_then(|p| p.parent()).ok_or("cannot find scantk's root from scantk-collate's path")?;
+    let s = root.join("bin").join("scantk");
+    if !s.exists() { return Err(format!("{}: not found (scantk combine runs through it)", s.display())); }
+    Ok(s.to_string_lossy().into_owned())
+}
+
+/// Writes DIR/NAME.g.vcf.gz (+ .tbi): the sample's GVCF records in chrom:beg-end.
+fn slice(inp: &Input, chrom: &str, beg: u32, end: u32, dir: &str) -> R<String> {
+    let out = format!("{}/{}.g.vcf.gz", dir, inp.name);
+    let mut w = BgzfWriter::create(&out)?;
+    let mut header = false;
+    for g in inp.gvcfs {
+        let mut t = Tbx::open(&indexed_url(inp.crev, g))?;
+        if !header {
+            let mut h = t.header()?;
+            if !h.ends_with('\n') { h.push('\n'); }
+            w.write(h.as_bytes())?;
+            header = true;
+        }
+        if t.query(&format!("{}:{}-{}", chrom, beg, end))? {
+            while let Some(l) = t.next()? { w.write(l)?; w.write(b"\n")?; }
+        }
+    }
+    w.finish()?;
+    tbx_index_vcf(&out)?;
+    Ok(out)
+}
+
+fn num(x: &str) -> u32 { x.parse().unwrap_or(NA) }
+
+/// The genotype's code for allele `i` (1-based): 1 hom ref, 2 one copy, 3 two copies; NA for a
+/// no-call or another alt allele.
+fn gt_code(gt: &str, i: usize) -> u32 {
+    let a: Vec<&str> = gt.split(|c| c == '/' || c == '|').collect();
+    if a.len() != 2 || a.iter().any(|x| *x == ".") { return NA; }
+    let n = a.iter().filter(|x| x.parse::<usize>().ok() == Some(i)).count();
+    let r = a.iter().filter(|x| **x == "0").count();
+    match (n, r) { (0, 2) => 1, (1, 1) => 2, (2, 0) => 3, _ => NA }
+}
+
+pub fn run(cfg: &Cfg, reference: &str, chrom: &str, start: u32, end: u32, clen: u32, inputs: &[Input], dir: &str, threads: usize) -> R<Out> {
+    let t0 = std::time::Instant::now();
+    let (pb, pe) = (start.saturating_sub(cfg.pad).max(1), end.saturating_add(cfg.pad).min(clen));
+    let slices: Vec<String> = par_map(inputs.len(), threads, |i| slice(&inputs[i], chrom, pb, pe, dir)).into_iter().collect::<R<_>>()?;
+    let vcf = format!("{}/combine.vcf", dir);
+    let log = format!("{}/combine.log", dir);
+    let mut args: Vec<String> = vec!["combine".into(), "--java-options".into(), cfg.java_options.clone()];
+    for (inp, s) in inputs.iter().zip(&slices) {
+        args.extend(["--gvcf".into(), s.clone(), "--cell-reads".into(), member_url(inp.crev, "reads.cram")]);
+    }
+    args.extend(["--mmq", "60", "--low-mmq", "1"].iter().map(|x| x.to_string()));
+    args.extend(EVERYONE.iter().map(|x| x.to_string()));
+    args.extend(["--hc-args".into(), HC_ARGS.into(), "--dbsnp".into(), cfg.dbsnp.clone(), "-L".into(), format!("{}:{}-{}", chrom, start, end),
+                 "-R".into(), reference.into(), "-O".into(), vcf.clone()]);
+    let exe = scantk()?;
+    let command = std::iter::once(exe.clone()).chain(args.iter().map(|a| if a.contains(' ') { format!("'{}'", a) } else { a.clone() }))
+        .collect::<Vec<_>>().join(" ");
+    let lf = std::fs::File::create(&log).map_err(|e| format!("{}: {}", log, e))?;
+    let st = Command::new(&exe).args(&args).stdout(lf.try_clone().map_err(|e| e.to_string())?).stderr(lf)
+        .status().map_err(|e| format!("cannot run {}: {}", exe, e))?;
+    if !st.success() {
+        let l = std::fs::read_to_string(&log).unwrap_or_default();
+        let tail: Vec<&str> = l.lines().rev().take(15).collect::<Vec<_>>().into_iter().rev().collect();
+        return Err(format!("scantk combine failed ({}) on {}:{}-{}; the end of its log:\n{}", st, chrom, start, end, tail.join("\n")));
+    }
+
+    let text = std::fs::read_to_string(&vcf).map_err(|e| format!("{}: {}", vcf, e))?;
+    let mut col_of: Vec<Option<usize>> = vec![None; inputs.len()];
+    let mut counts: Counts = HashMap::new();
+    let mut records = 0usize;
+    for l in text.lines() {
+        if l.starts_with("##") { continue; }
+        let f: Vec<&str> = l.split('\t').collect();
+        if l.starts_with('#') {
+            for (k, inp) in inputs.iter().enumerate() { col_of[k] = f.iter().position(|x| *x == inp.name); }
+            if let Some(k) = col_of.iter().position(|c| c.is_none()) { return Err(format!("{}: no column for sample {}", vcf, inputs[k].name)); }
+            continue;
+        }
+        if f.len() < 10 { continue; }
+        let pos: u32 = f[1].parse().map_err(|_| format!("{}: bad position {}", vcf, f[1]))?;
+        if pos < start || pos > end { continue; }
+        records += 1;
+        let fmt: Vec<&str> = f[8].split(':').collect();
+        let idx = |k: &str| fmt.iter().position(|x| *x == k);
+        let (iad, iad1, idp, idp1, igt) = (idx("AD"), idx("AD_MMQ1"), idx("DP"), idx("DP_MMQ1"), idx("GT"));
+        for (ai, alt) in f[4].split(',').enumerate() {
+            if !gvcf::is_real(alt) { continue; }
+            let key = gvcf::normalize(pos, f[3], alt);
+            let mut v: Vec<Option<[u32; 7]>> = vec![None; inputs.len()];
+            for (k, c) in col_of.iter().enumerate() {
+                let g: Vec<&str> = f[c.unwrap()].split(':').collect();
+                let get = |i: Option<usize>| i.and_then(|i| g.get(i).copied()).unwrap_or(".");
+                let ad: Vec<&str> = get(iad).split(',').collect();
+                let ad1: Vec<&str> = get(iad1).split(',').collect();
+                let (r, a) = (ad.first().map_or(NA, |x| num(x)), ad.get(ai + 1).map_or(NA, |x| num(x)));
+                if r == NA || a == NA { continue; }
+                let (r1, a1) = (ad1.first().map_or(NA, |x| num(x)), ad1.get(ai + 1).map_or(NA, |x| num(x)));
+                v[k] = Some([num(get(idp)), num(get(idp1)), r, a, r1, a1, gt_code(get(igt), ai + 1)]);
+            }
+            counts.insert(key, v);
+        }
+    }
+    Ok(Out { counts, records, seconds: t0.elapsed().as_secs_f64(), command, log })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn gt() {
+        assert_eq!(gt_code("0/0", 1), 1);
+        assert_eq!(gt_code("0|1", 1), 2);
+        assert_eq!(gt_code("1/1", 1), 3);
+        assert_eq!(gt_code("0/2", 1), NA);
+        assert_eq!(gt_code("1/2", 2), NA);
+        assert_eq!(gt_code("./.", 1), NA);
+        assert_eq!(gt_code("2/2", 2), 3);
+    }
+}

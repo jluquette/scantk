@@ -5,8 +5,10 @@
 //! Catalog: the non-reference alleles any sample's GVCF calls (C1), and the sharing test's gains
 //! (C2): positions where more cells show non-reference reads than their noise allows, with the
 //! alleles the cells' evidence tables name there. Each sample's counts come from its GVCF, else
-//! pack's evidence table, else stay NA (src 0) for the targeted counts of C3. CIGAR counts (C3),
-//! indel reassembly (C4) and the panel (C6) come later.
+//! pack's evidence table, else stay NA (src 0) for the targeted counts of C3. CIGAR counts (C3)
+//! come from the targeted pass; joint reassembly (C4, reassembly.rs) runs scantk combine over the
+//! region with every sample and its counts replace the others where it reports an allele; the
+//! panel (C6) comes later.
 //!
 //! The sharing test (noise.rs): at each position, k = cells with at least one non-reference
 //! read (MAPQ 60, any allele); under the null each cell shows one with its own rate for the
@@ -23,6 +25,7 @@ use crate::ffi::{self, depth_read, indexed_url, member_url, zip_list, zip_read, 
 use crate::gvcf::{self, is_real, normalize, Key};
 use crate::json::J;
 use crate::noise::{self, Model};
+use crate::reassembly;
 use crate::sha256::{self, Sha256};
 
 pub const SITES_HEADER: &str = "#chr\tpos\trefnt\taltnt\tmuttype\tsource\tcells_cov\tcells_alt\talt_total\tshare_p\tpanel\n";
@@ -33,6 +36,7 @@ pub const SRC_NONE: u32 = 0;
 pub const SRC_GVCF: u32 = 1;
 pub const SRC_EVIDENCE: u32 = 2;
 pub const SRC_TARGETED: u32 = 3;
+pub const SRC_REASSEMBLY: u32 = 4;
 
 pub struct Region { pub chrom: String, pub start: u32, pub end: u32 }
 
@@ -58,6 +62,8 @@ pub struct Opts {
     pub threads: usize, pub command: String,
     pub alpha_screen: f64, pub alpha_gain: f64, pub alpha_near: f64,
     pub calibrate: Option<(u32, String)>,
+    /// C4: joint reassembly (scantk combine) with every sample; its java options
+    pub reassembly: bool, pub combine_java: String, pub dbsnp: Option<String>,
 }
 
 struct Sample { path: String, role: &'static str, name: String, gvcfs: Vec<String>, evidence: Option<String>, size: u64, manifest_sha: String,
@@ -387,9 +393,9 @@ pub fn run(o: &Opts) -> R<()> {
     for x in slots { let (a, b, c, d) = x.unwrap(); p1.push((a, b, c)); depth.push(d); }
     let screen = screen.into_inner().unwrap();
 
-    let mut catalog: BTreeMap<Key, [bool; 3]> = BTreeMap::new();   // source: cell GVCF, bulk GVCF, shared
+    let mut catalog: BTreeMap<Key, [bool; 4]> = BTreeMap::new();   // source: cell GVCF, bulk GVCF, shared, reassembly
     for (s, (named, _, _)) in samples.iter().zip(&p1) {
-        for k in named.keys() { catalog.entry(k.clone()).or_insert([false; 3])[if s.role == "cell" { 0 } else { 1 }] = true; }
+        for k in named.keys() { catalog.entry(k.clone()).or_insert([false; 4])[if s.role == "cell" { 0 } else { 1 }] = true; }
     }
     // the bulks' variant sites, +-10 bp: left out of the calibration sample (as of the noise table)
     let mut near_bulk: HashSet<u32> = HashSet::new();
@@ -455,7 +461,7 @@ pub fn run(o: &Opts) -> R<()> {
                 for k in evid.keys().filter(|k| k.pos == pos || (k.pos + 1 == pos && gvcf::muttype(k) == "indel")) {
                     found = true;
                     if !reg.has(k.pos) { continue; }
-                    let e = catalog.entry(k.clone()).or_insert([false; 3]);
+                    let e = catalog.entry(k.clone()).or_insert([false; 4]);
                     if !e[0] && !e[1] && !e[2] { n_gain_sites += 1; }
                     e[2] = true;
                 }
@@ -470,6 +476,20 @@ pub fn run(o: &Opts) -> R<()> {
                 seq.at(pos) as char, fmt_p(t.p), fmt_p(o.alpha_gain), t.k, t.reads, bulk_alt(pos)));
         }
     }
+    // C4: joint reassembly with every sample (scantk combine); alleles only it finds join the catalog
+    let rdir = format!("{}.reassembly.d", o.out);
+    let rea = if o.reassembly {
+        let _ = std::fs::remove_dir_all(&rdir);
+        std::fs::create_dir_all(&rdir).map_err(|e| format!("{}: {}", rdir, e))?;
+        let inputs: Vec<reassembly::Input> = samples.iter().map(|s| reassembly::Input { name: &s.name, crev: &s.path, gvcfs: &s.gvcfs }).collect();
+        let r = reassembly::run(&reassembly::Cfg { java_options: o.combine_java.clone(), pad: 1000,
+            dbsnp: o.dbsnp.clone().ok_or("--reassembly all needs --dbsnp (scantk combine's rescoring)")? }, &o.reference, &reg.chrom,
+                                reg.start, reg.end, clen, &inputs, &rdir, o.threads);
+        if r.is_err() { let _ = std::fs::remove_dir_all(&rdir); }
+        let r = r?;
+        for k in r.counts.keys() { if reg.has(k.pos) { catalog.entry(k.clone()).or_insert([false; 4])[3] = true; } }
+        Some(r)
+    } else { None };
     let keys: Vec<Key> = catalog.keys().cloned().collect();
     let n = keys.len();
     let sha = keys_sha(keys.iter().map(|k| (reg.chrom.as_str(), k.pos, k.refa.as_str(), k.alt.as_str())));
@@ -494,7 +514,7 @@ pub fn run(o: &Opts) -> R<()> {
             let tsites: Vec<(u32, &str, &str)> = keys.iter().map(|k| (k.pos, k.refa.as_str(), k.alt.as_str())).collect();
             let tg = ffi::targeted(&s.path, &o.reference, &reg.chrom, &tsites)?;
             let nt = TARGETED_COLS.len();
-            let mut c: Vec<Vec<u32>> = vec![Vec::with_capacity(n); 12];
+            let mut c: Vec<Vec<u32>> = vec![Vec::with_capacity(n); 13];
             for (j, k) in keys.iter().enumerate() {
                 let t = &tg[j * nt..(j + 1) * nt];
                 let mut v = if let Some(x) = named.get(k) {
@@ -531,6 +551,13 @@ pub fn run(o: &Opts) -> R<()> {
                         v[5] = up(v[5], pi.nonref1);
                     }
                 }
+                let mut gt = NA;
+                if let Some(x) = rea.as_ref().and_then(|r| r.counts.get(k)).and_then(|v| v[i]) {
+                    // C4: the joint reassembly's counts (MAPQ >= 1 ones kept from above if it has none)
+                    v = [x[0], x[1], x[2], x[3], if x[4] == NA { v[4] } else { x[4] }, if x[5] == NA { v[5] } else { x[5] }, SRC_REASSEMBLY];
+                    gt = x[6];
+                }
+                c[12].push(gt);
                 for (col, x) in c.iter_mut().zip(v) { col.push(x); }
                 for (q, x) in t[6..].iter().enumerate() { c[7 + q].push(*x); }
             }
@@ -541,7 +568,7 @@ pub fn run(o: &Opts) -> R<()> {
                     if c[3][j] != NA && c[3][j] > 0 { g.1[j] += 1; g.2[j] += c[3][j] as u64; }
                 }
             }
-            let names = ["dp", "dp1", "ref", "alt", "ref1", "alt1", "src", "cig_m", "cig_id", "cig_hs", "cig_other", "cig_dp"];
+            let names = ["dp", "dp1", "ref", "alt", "ref1", "alt1", "src", "cig_m", "cig_id", "cig_hs", "cig_other", "cig_dp", "gt"];
             let b = Block { sample: s.name.clone(), role: s.role.into(), n_sites: n as u64, sites_sha256: sha.clone(),
                             columns: names.iter().map(|x| x.to_string()).zip(c).collect() };
             b.write(&format!("{}/{}.bin", tmp, s.name))
@@ -551,7 +578,7 @@ pub fn run(o: &Opts) -> R<()> {
         let mut sites = BgzfWriter::create(&format!("{}/sites.tsv.gz", tmp))?;
         sites.write(SITES_HEADER.as_bytes())?;
         for (j, (k, src)) in catalog.iter().enumerate() {
-            let s: Vec<&str> = ["gvcf", "bulk", "shared"].iter().zip(src).filter(|(_, &b)| b).map(|(x, _)| *x).collect();
+            let s: Vec<&str> = ["gvcf", "bulk", "shared", "reassembly"].iter().zip(src).filter(|(_, &b)| b).map(|(x, _)| *x).collect();
             sites.write(format!("{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t.\n", reg.chrom, k.pos, k.refa, k.alt, gvcf::muttype(k),
                                 s.join(","), cov[j], calt[j], atot[j], fmt_p(share_p(k))).as_bytes())?;
         }
@@ -593,7 +620,12 @@ pub fn run(o: &Opts) -> R<()> {
                     ("gained_sites", J::n(n_gain_sites as u64)), ("positions_without_allele", J::n(n_noallele as u64)),
                 ])),
                 ("targeted_counts", J::s("src 3: the sample's reads where its GVCF and evidence leave the allele's count NA (scantk pack's pileup rules); evidence rows get MAPQ >= 1 counts from it")),
-                ("cigars", J::s("cig_*: scantk count-cigars' rules at every catalog site, every sample")), ("indel_reassembly", J::Null), ("panel", J::Null),
+                ("cigars", J::s("cig_*: scantk count-cigars' rules at every catalog site, every sample")), ("reassembly", match &rea {
+                    Some(r) => J::obj(vec![
+                        ("what", J::s("src 4, gt: scantk combine (GATK HaplotypeCaller engine) over the region, every sample in reassembly and PairHMM (no IAP pruning); AD at MAPQ 60, AD_MMQ1 at MAPQ >= 1; gt 1 0/0, 2 het, 3 hom alt")),
+                        ("command", J::s(&r.command)), ("records", J::n(r.records as u64)), ("seconds", J::Num(r.seconds)),
+                        ("log", J::s("reassembly/combine.log"))]),
+                    None => J::Null }), ("panel", J::Null),
                 ("nearmiss", J::obj(vec![("rows", J::n(nearmiss.len() as u64))])),
                 ("bulk_nonref", J::s("bulk alt and alt1 at alleles the bulk's GVCF does not name: at least its <NON_REF> reads there")),
                 ("depth_profile", J::s(if tracks { "depth/CELL.tsv.gz: positions by (cell depth, bulk depth), from the CREVs' depth tracks (samtools depth -a --min-MQ 60 --excl-flags UNMAP,SECONDARY,QCFAIL,DUP,SUPPLEMENTARY), clamped at 500; bulks summed" }
@@ -607,6 +639,7 @@ pub fn run(o: &Opts) -> R<()> {
         z.add_file("sites.tsv.gz", &format!("{}/sites.tsv.gz", tmp))?;
         for s in &samples { z.add_file(&format!("samples/{}.bin", s.name), &format!("{}/{}.bin", tmp, s.name))?; }
         z.add_file("nearmiss.tsv.gz", &format!("{}/nearmiss.tsv.gz", tmp))?;
+        if let Some(r) = &rea { z.add_file("reassembly/combine.log", &r.log)?; }
         for (smp, h) in samples.iter().zip(&depth) {
             if h.is_some() { z.add_file(&format!("depth/{}.tsv.gz", smp.name), &format!("{}/{}.depth.tsv.gz", tmp, smp.name))?; }
         }
@@ -614,6 +647,7 @@ pub fn run(o: &Opts) -> R<()> {
         std::fs::rename(&part, &o.out).map_err(|e| format!("{}: {}", o.out, e))
     })();
     let _ = std::fs::remove_dir_all(&tmp);
+    let _ = std::fs::remove_dir_all(&rdir);
     if res.is_err() { let _ = std::fs::remove_file(format!("{}.part", o.out)); }
     res?;
     if let Some((_, path)) = &o.calibrate {
@@ -623,7 +657,8 @@ pub fn run(o: &Opts) -> R<()> {
         for p in &calib { let t = &tests[p]; s.push_str(&format!("{}\t{}\t{}\t{}\t{}\n", p, t.n, t.k, t.reads, fmt_p(t.p))); }
         w.write_all(s.as_bytes()).map_err(|e| format!("{}: {}", path, e))?;
     }
-    eprintln!("scantk collate region {}: {} samples, {} sites ({} gained by sharing at {} positions; {} screened), {} near-miss rows, {:.1} s",
-              reg.query(), samples.len(), n, n_gain_sites, n_gain_pos, screened.len(), nearmiss.len(), t0.elapsed().as_secs_f64());
+    eprintln!("scantk collate region {}: {} samples, {} sites ({} gained by sharing at {} positions; {} screened), {} near-miss rows, {}{:.1} s",
+              reg.query(), samples.len(), n, n_gain_sites, n_gain_pos, screened.len(), nearmiss.len(),
+              rea.as_ref().map(|r| format!("reassembly {} records in {:.1} s, ", r.records, r.seconds)).unwrap_or_default(), t0.elapsed().as_secs_f64());
     Ok(())
 }

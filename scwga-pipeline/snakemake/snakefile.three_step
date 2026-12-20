@@ -165,6 +165,7 @@ rule three_step_pack:
 rule three_step_collate_region:
     input:
         ref=config['ref'],
+        dbsnp=config['dbsnp'],
         bulk=TS_BULK_CREV,
         cells=expand(TS + "/crev/{sample}.crev", sample=TS_CELLS)
     output:
@@ -174,13 +175,18 @@ rule three_step_collate_region:
     benchmark:
         TS + "/collate/{chr}/{region}.benchmark.txt"
     params:
-        region=lambda wildcards: ts_regions(wildcards.chr)[int(wildcards.region)]
+        region=lambda wildcards: ts_regions(wildcards.chr)[int(wildcards.region)],
+        # joint reassembly (scantk combine) with every sample in reassembly and PairHMM: the maximum
+        # baseline (as SCAN2's joint HaplotypeCaller); infeasible at high cell counts until IAP pruning
+        reassembly=config.get('three_step_reassembly', 'all'),
+        xmx=lambda wildcards, resources: max(resources.mem_mb - 2000, 2000)
     threads: 4
     resources:
-        mem_mb=2000
+        mem_mb=8000
     shell:
         """
         scantk collate region -@ {threads} -T {input.ref} -r {params.region} -o {output} \
+            --reassembly {params.reassembly} --dbsnp {input.dbsnp} --combine-java-options "-Xmx{params.xmx}M" \
             -b {input.bulk} {input.cells} >& {log}
         """
 

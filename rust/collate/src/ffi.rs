@@ -14,6 +14,7 @@ extern "C" {
     fn sk_bgzf_read(fp: *mut c_void, data: *mut c_void, n: usize) -> c_long;
     fn sk_bgzf_close(fp: *mut c_void) -> c_int;
     fn sk_depth_read(url: *const c_char, beg1: c_long, n: usize, out: *mut u16) -> c_int;
+    fn sk_tbx_index_vcf(path: *const c_char) -> c_int;
     fn sk_zip_list(path: *const c_char) -> *mut c_char;
     fn sk_zip_read(path: *const c_char, member: *const c_char, len: *mut usize) -> *mut c_void;
     fn sk_zip_create(path: *const c_char) -> *mut c_void;
@@ -106,6 +107,11 @@ impl BgzfWriter {
     }
 }
 impl Drop for BgzfWriter { fn drop(&mut self) { if !self.fp.is_null() { unsafe { sk_bgzf_close(self.fp) }; } } }
+
+/// Writes PATH.tbi for a bgzipped VCF.
+pub fn tbx_index_vcf(path: &str) -> R<()> {
+    if unsafe { sk_tbx_index_vcf(cs(path)?.as_ptr()) } != 0 { Err(format!("{}: cannot build its tabix index", path)) } else { Ok(()) }
+}
 
 /// A depth track (scantk's depth/CHROM.u16.gz with its .gzi): positions start..=end (1-based).
 pub fn depth_read(url: &str, start: u32, end: u32) -> R<Vec<u16>> {

@@ -1747,3 +1747,32 @@ MAPQ 60 (bref/balt/bulk.gt) and MAPQ 1 (balt.lowmq); bulk columns and tests reco
   C1 unchanged. Rescoring only indels changes no calls (indels are suppressed without a panel).
 - Cost: 34 CPU-min per 10 Mb for both passes, under 0.9 GB per 1 Mb job. With -L windows of +-150 bp around the
   catalog sites (0.25 Mb of 1 Mb), the counts are identical at all 1,251 sites and CPU drops 35 s -> 23 s.
+
+## Joint reassembly back in collate (C4, every sample participating; 2026-12-20)
+
+Joe: reassembly is the meat of collate; bring ScantkCombine back with every cell in reassembly and PairHMM
+(the maximum baseline to work backward from with IAP, informed allele pruning: now meaning pruning as many
+participants as possible from reassembly, informed by single-cell metrics).
+
+`scantk collate region --reassembly all` (the default; `none` keeps the old behaviour) runs `scantk combine`
+over its region with every sample's GVCF slice (written from the CREV and tabix-indexed: combine reads GVCFs
+only as files) and reads (crev:...!/reads.cram), settings --gatk-accuracy max --reassembly-scope all
+--no-screen --no-read-gate --min-finder-pl 0, --mmq 60 --low-mmq 1, and --dbsnp (now a collate option).
+Its AD and AD_MMQ1 replace the other counts (src 4) at the alleles it reports, with its genotype in a new
+block column gt; alleles only it finds join the catalog (source "reassembly"); combine.log is kept in the
+region file. refine treats src 4 as the sample's own call and takes the bulk's genotype from it.
+The Snakemake rule passes --reassembly (config three_step_reassembly, default all), --dbsnp and -Xmx.
+hc_sites mini test: PASS with --reassembly none (two regions == whole does not hold with reassembly).
+
+Results, bulk + C2 + C1, 22:20-30 Mb (p8test/w22r; other chr22 regions from w22d), against fixed SCAN2:
+- bulk alt, ref and genotype equal at 100% of shared sites (SNV and indel; before: SNV ~97%, indel 76-92%);
+  cell alt 99.8-99.9%, cell ref 99.3-99.9%, bulk MAPQ 1 alt ~99%.
+- calls: C2 loses 22:24930919, as SCAN2; nothing else changes. The other C2 difference in the region,
+  22:22830035, is a CIGAR HS-score case (same counts).
+- cost: 683 s for the reassembly (one combine, single thread), 1.8 GB.
+
+Cost, bulk + 10 PTA cells (pipe3's CREVs), 22:20-30 Mb as ten 1 Mb jobs (p8test/r10s): 4.64 CPU-h in all,
+13-43 min per 1 Mb job (single thread), at most 2.8 GB; 25,141 records. collate without reassembly: 128
+CPU-s for the 10 Mb. So 3.7x the samples cost 21x the reassembly CPU (775 -> 16,700 s): superlinear. Naive
+genome scale for 10 cells: ~1,350 CPU-h. The same 10 Mb as one job (p8test/r10) runs on one core for hours:
+pipeline regions for reassembly must be small (or combine threaded).

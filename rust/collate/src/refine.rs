@@ -9,7 +9,7 @@
 //!   dbsnp, phased.gt          gathered/sites.tsv.gz
 //!   scref, scalt              the cell's block (ref, alt; MAPQ 60); a row whose counts are NA is left out
 //!   sc.gt                     "NA" (the matrix holds counts, not genotypes; hc-score passes it through)
-//!   sc.allele / bulk.allele   1 when the counts are the sample's GVCF's own, 2 otherwise (pileup)
+//!   sc.allele / bulk.allele   1 when the counts are the sample's GVCF's own or joint reassembly's, 2 otherwise (pileup)
 //!   bulk.gt                   0/1 or 1/1 where the bulk genotypes the allele (gathered bulk_gt), else
 //!                             0/0 when the bulk is covered, ./. when not
 //!   bref, balt, balt.lowmq    the bulks' blocks summed (ref, alt, alt1)
@@ -116,6 +116,8 @@ pub fn run(args: &[String]) -> R<()> {
                 Ok(v)
             };
             let (bref, balt, balt1, bsrc) = (sum("ref")?, sum("alt")?, sum("alt1")?, bl.first().map(|b| get(b, "src")).transpose()?.unwrap_or(vec![0; n]));
+            // the bulk's genotype from joint reassembly (src 4; one bulk), where the region job has it
+            let bgt4: Option<Vec<u32>> = if bl.len() == 1 { col(&bl[0], "gt").ok().cloned() } else { None };
             let bcig: Vec<Vec<u32>> = ["cig_m", "cig_id", "cig_hs", "cig_other", "cig_dp"].iter().map(|k| sum(k)).collect::<R<_>>()?;
             let site: Vec<Vec<&str>> = r.sites.lines().filter(|l| !l.starts_with('#')).map(|l| l.split('\t').collect()).collect();
             // catalog indels with their bulk alt counts, for bulk.indel.near
@@ -132,10 +134,15 @@ pub fn run(args: &[String]) -> R<()> {
                 let near = if mt == "indel" {
                     indels.iter().filter(|(p, _)| p.abs_diff(pos) <= window).map(|x| x.1).max().unwrap_or(0)
                 } else { 0 };
-                let bgt = match gr[3] { "het" => "0/1", "homalt" => "1/1", _ => if bref[j] == NA { "./." } else { "0/0" } };
+                let joint = if bsrc[j] == 4 { bgt4.as_ref().map(|v| v[j]).unwrap_or(NA) } else { NA };
+                let bgt = match joint {
+                    // as SCAN2: the joint call's genotype
+                    1 => "0/0", 2 => "0/1", 3 => "1/1",
+                    _ => match gr[3] { "het" => "0/1", "homalt" => "1/1", _ => if bref[j] == NA { "./." } else { "0/0" } },
+                };
                 let training = gr[4] == "0|1" || gr[4] == "1|0";
                 if training { ntrain += 1; }
-                let allele = |src: u32| if src == 1 { 1 } else { 2 };
+                let allele = |src: u32| if src == 1 || src == 4 { 1 } else { 2 };
                 tab.write(format!("{}\t{}\t{}\t{}\t{}\t{}\tNA\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
                     f[0], pos, gr[0], f[2], f[3], mt, cref[j], calt[j], allele(csrc[j]), bgt,
                     if bref[j] == NA { 0 } else { bref[j] }, if balt[j] == NA { 0 } else { balt[j] }, s(balt1[j]),

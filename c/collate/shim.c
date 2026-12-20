@@ -66,6 +66,9 @@ char *sk_tbx_header(sk_tbx *t)
     return h.s;
 }
 
+/* Builds PATH.tbi for a bgzipped VCF. */
+int sk_tbx_index_vcf(const char *path) { return tbx_index_build(path, 0, &tbx_conf_vcf); }
+
 void sk_tbx_close(sk_tbx *t)
 {
     if (!t) return;
