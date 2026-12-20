@@ -4,6 +4,7 @@
 #   scantk hc [--java-options "..."] <HaplotypeCaller-style arguments>
 #   scantk combine --gvcf G [--cell-reads crev:...] ...  joint phase of two-phase calling
 #   scantk bulk -R REF -I BULK.bam --crev BULK.crev -L CHROM ...  bulk GVCF + phasing (see --help)
+#   scantk rough -R REF --cell C.crev --bulk B.crev -L CHROM --gvcf G  rough calls for a cell (see --help)
 #   scantk crev make [-@ THREADS] -T REF.fa -o OUT.crev IN.bam
 #   scantk crev info [--json] FILE  what the CREV records (scheme, source, read counts)
 #   scantk crev url FILE.crev       print the crev: URL htslib programs read
@@ -100,6 +101,8 @@ case $cmd in
         run_java io.github.jluquette.scantk.hc.ScantkMain ScantkCombine "$@" ;;
     bulk)  # the bulk's part of rough calling: GVCF, rough genotyping, phasing, into its CREV
         exec "$ROOT/libexec/scantk-bulk" "$@" ;;
+    rough)  # rough calling for one cell and chromosome, after hc: tables, scores, into its CREV
+        exec "$ROOT/libexec/scantk-rough" "$@" ;;
     hc)
         run_java io.github.jluquette.scantk.hc.ScantkMain ScantkHC "$@" ;;
     crev)

@@ -1,0 +1,122 @@
+#!/usr/bin/env bash
+# scantk rough: rough calling for one cell, one whole chromosome at a time, after scantk hc.
+#
+#   scantk rough -R REF.fa --cell CELL.crev --bulk BULK.crev -L CHROM --gvcf CELL.g.vcf.gz [--gvcf ...]
+#       [--amp PTA|MDA] [--sex female|male] [-@ THREADS] [--wait SECONDS] [--keep-temp DIR]
+#       [hc-score options: --snv-min-sc-dp 6 ... --cigar-q 0.05 --keep-dbsnp --seed 1 --search thorough]
+#
+# Inputs:
+#   --cell    the cell's CREV (scantk crev make): its reads (reads.cram) and where results go
+#   --bulk    the bulk's CREV after scantk bulk: hc/CHROM.g.vcf.gz, bulk/CHROM.phased.tsv.gz and
+#             bulk/CHROM.cigars.tsv.gz
+#   --gvcf    the cell's per-base GVCF for CHROM (scantk hc --emit-ref-confidence BP_RESOLUTION).
+#             hc may be run however the user likes; give the parts of a split chromosome in order
+#             (repeat --gvcf) and they are concatenated. Together they must cover the whole
+#             chromosome, one record per position, or nothing is done.
+#
+# Steps: concatenate the GVCF parts; scantk hc-sites (pass 1: the site table); count-cigars on
+# the cell's reads at every site, and on the bulk's reads at the cell's own alleles (the bulk's
+# counts at its hSNPs come from its CREV); scantk hc-score (pass 2); then add to the cell's CREV
+# (scantk crev add, waiting for other writers up to --wait seconds):
+#   hc/CHROM.g.vcf.gz(.tbi)              the cell's GVCF
+#   rough/CHROM.sites.tsv.gz(.tbi)       scored site table (hc-score's columns, candidate flag)
+#   rough/CHROM.abfit.tsv                the AB model fit and the CIGAR quantile cutoffs
+#   rough/CHROM.cigars.tsv.gz            the cell's CIGAR counts at the sites
+#   rough/CHROM.bulk_cigars.tsv.gz       the bulk's CIGAR counts at the cell's own alleles
+#
+# --sex male makes X and Y haploid (training hSNPs there are 1|1); it is required for X and Y.
+# Needs bcftools, bgzip and tabix on PATH.
+set -euo pipefail
+
+die() { echo "scantk rough: $*" >&2; exit 2; }
+SCANTK=$(dirname "$0")/../bin/scantk
+TOOLS=$(dirname "$0")/../build/scantk-tools
+[ -x "$TOOLS" ] || die "$TOOLS not built: run make"
+
+REF= CELL= BULK= CHROM= AMP=PTA SEX= THREADS=1 WAIT=3600 KEEP=
+GVCFS=() SCORE_ARGS=()
+while [ $# -gt 0 ]; do
+    case $1 in
+        -R) REF=$2; shift 2 ;;
+        --cell) CELL=$2; shift 2 ;;
+        --bulk) BULK=$2; shift 2 ;;
+        -L) CHROM=$2; shift 2 ;;
+        --gvcf) GVCFS+=("$2"); shift 2 ;;
+        --amp) AMP=$2; shift 2 ;;
+        --sex) SEX=$2; shift 2 ;;
+        -@) THREADS=$2; shift 2 ;;
+        --wait) WAIT=$2; shift 2 ;;
+        --keep-temp) KEEP=$2; shift 2 ;;
+        --keep-dbsnp) SCORE_ARGS+=("$1"); shift ;;
+        --snv-*|--indel-*|--cigar-q|--seed|--search) SCORE_ARGS+=("$1" "$2"); shift 2 ;;
+        -h|--help) sed -n '2,/^set -euo/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; exit 0 ;;
+        *) die "unknown argument: $1 (see scantk rough --help)" ;;
+    esac
+done
+[ -n "$REF" ] && [ -n "$CELL" ] && [ -n "$BULK" ] && [ -n "$CHROM" ] && [ ${#GVCFS[@]} -gt 0 ] \
+    || die "needs -R, --cell, --bulk, -L and --gvcf (see scantk rough --help)"
+case $CHROM in *:*) die "-L takes a whole chromosome (rough calling fits per chromosome), not $CHROM" ;; esac
+case $AMP in PTA|MDA) ;; *) die "--amp: PTA or MDA" ;; esac
+HAPLOID=
+case $CHROM in
+    X|Y|chrX|chrY)
+        case $SEX in
+            male) HAPLOID="X,Y,chrX,chrY" ;;
+            female) ;;
+            *) die "--sex female|male is required for $CHROM" ;;
+        esac ;;
+esac
+[ -f "$CELL" ] || die "$CELL not found (make it with scantk crev make)"
+[ -f "$BULK" ] || die "$BULK not found (make it with scantk crev make and scantk bulk)"
+for t in bcftools bgzip tabix; do command -v $t > /dev/null || die "$t not found on PATH"; done
+
+m() { echo "crev:$1!/$2##idx##crev:$1!/$2.tbi"; }   # a member, with its index
+reads() { echo "crev:$1!/reads.cram##idx##crev:$1!/reads.cram.crai"; }
+
+W=$(mktemp -d "${TMPDIR:-/tmp}/scantk-rough.XXXXXX")
+[ -n "$KEEP" ] || trap 'rm -rf "${W:?}"' EXIT
+echo "scantk rough: $CHROM (work in $W)" >&2
+
+# 1. The cell's GVCF for the whole chromosome.
+if [ ${#GVCFS[@]} -eq 1 ]; then
+    cp "${GVCFS[0]}" "$W/g.vcf.gz"
+    if [ -f "${GVCFS[0]}.tbi" ]; then cp "${GVCFS[0]}.tbi" "$W/g.vcf.gz.tbi"; else tabix -p vcf "$W/g.vcf.gz"; fi
+else
+    bcftools concat -Oz -o "$W/g.vcf.gz" "${GVCFS[@]}" 2> "$W/concat.log" \
+        || { cat "$W/concat.log" >&2; die "cannot concatenate the GVCF parts"; }
+    tabix -p vcf "$W/g.vcf.gz"
+fi
+
+# 2. Pass 1: the site table (refuses GVCFs that do not cover the whole chromosome).
+"$TOOLS" hc-sites -c "$W/g.vcf.gz" -b "$(m "$BULK" "hc/$CHROM.g.vcf.gz")" \
+    -p "$(m "$BULK" "bulk/$CHROM.phased.tsv.gz")" -r "$CHROM" ${HAPLOID:+--haploid "$HAPLOID"} \
+    -o "$W/sites.tsv.gz" 2> "$W/sites.log" || { cat "$W/sites.log" >&2; die "hc-sites failed"; }
+cat "$W/sites.log" >&2
+
+# 3. CIGAR counts: the cell at every site; the bulk at the cell's own alleles (not phased hSNPs).
+gzip -dc "$W/sites.tsv.gz" | awk -F'\t' '/^#/ || $17 == "NA"' | cut -f1-2 | bgzip -c > "$W/own.tsv.gz"
+tabix -s 1 -b 2 -e 2 -S 1 "$W/own.tsv.gz"
+"$TOOLS" count-cigars -T "$REF" "$(reads "$CELL")" "$W/sites.tsv.gz" "$W/cigars.tsv" &
+p1=$!
+"$TOOLS" count-cigars -T "$REF" "$(reads "$BULK")" "$W/own.tsv.gz" "$W/bulk_cigars.tsv" &
+p2=$!
+wait $p1 || die "count-cigars failed on the cell"
+wait $p2 || die "count-cigars failed on the bulk"
+
+# 4. Pass 2.
+"$TOOLS" hc-score -s "$W/sites.tsv.gz" -r "$CHROM" --cell-cigars "$W/cigars.tsv" \
+    --bulk-cigars "$(m "$BULK" "bulk/$CHROM.cigars.tsv.gz")" --bulk-cigars "$W/bulk_cigars.tsv" \
+    --amp "$AMP" -@ "$THREADS" ${SCORE_ARGS[@]+"${SCORE_ARGS[@]}"} \
+    -o "$W/scores.tsv.gz" --fit-out "$W/abfit.tsv" 2> "$W/score.log" || { cat "$W/score.log" >&2; die "hc-score failed"; }
+cat "$W/score.log" >&2
+gzip -c "$W/cigars.tsv" > "$W/cigars.tsv.gz"
+gzip -c "$W/bulk_cigars.tsv" > "$W/bulk_cigars.tsv.gz"
+
+# 5. Into the cell's CREV.
+"$SCANTK" crev add --wait "$WAIT" "$CELL" \
+    "hc/$CHROM.g.vcf.gz=$W/g.vcf.gz" "hc/$CHROM.g.vcf.gz.tbi=$W/g.vcf.gz.tbi" \
+    "rough/$CHROM.sites.tsv.gz=$W/scores.tsv.gz" "rough/$CHROM.sites.tsv.gz.tbi=$W/scores.tsv.gz.tbi" \
+    "rough/$CHROM.abfit.tsv=$W/abfit.tsv" \
+    "rough/$CHROM.cigars.tsv.gz=$W/cigars.tsv.gz" "rough/$CHROM.bulk_cigars.tsv.gz=$W/bulk_cigars.tsv.gz"
+if [ -n "$KEEP" ]; then mkdir -p "$KEEP/$CHROM" && cp -R "$W"/. "$KEEP/$CHROM/"; fi
+echo "scantk rough: $CHROM added to $CELL" >&2

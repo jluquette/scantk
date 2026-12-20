@@ -1370,3 +1370,16 @@ indel CIGAR null needs them). hc-sites' --haploid default was X,Y (wrong for fem
 none, set by the follow-up from the sample's sex.
 Per-chromosome differences from r-scan2 (by design here): CIGAR null and quantiles per chromosome,
 not genome-wide; no panel (csf.test TRUE); mda.indel.artifact.test NA for MDA indels (no mutsig).
+
+### P6/P7: `scantk rough`, the follow-up command (2026-12-19)
+`scantk rough -R REF --cell CELL.crev --bulk BULK.crev -L CHROM --gvcf G [--gvcf G2 ...]`, per whole
+chromosome after scantk hc: concatenates GVCF parts (users may split hc however they like; parts in
+order), hc-sites (refuses anything but a whole-chromosome per-base GVCF), count-cigars on the
+cell's CREV reads at every site and on the bulk's CREV reads at the cell's own alleles (the bulk's
+hSNP counts come from bulk/CHROM.cigars.tsv.gz), hc-score, then `crev add --wait` into the cell's
+CREV: hc/CHROM.g.vcf.gz(.tbi), rough/CHROM.sites.tsv.gz(.tbi), rough/CHROM.abfit.tsv,
+rough/CHROM.cigars.tsv.gz, rough/CHROM.bulk_cigars.tsv.gz. --sex male|female is required for X/Y
+(male: X and Y haploid). hc-score options pass through. This replaces the planned `hc gather` and
+the single `scantk hc` command (no threads in hc, Joe).
+tests/hc/hc_sites.sh now also runs rough end to end on the 50 kb mini chromosome (whole GVCF and two
+parts; members present; CREV reads unchanged; truncated GVCF refused), in make e2e.

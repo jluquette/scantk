@@ -8,7 +8,10 @@
 #   - hc-sites -r mini on the whole GVCFs works;
 #   - a cell GVCF missing the chromosome's end is refused, naming the first missing position;
 #   - --partial accepts it;
-#   - -r mini:1-20000 warns that the region is part of a chromosome.
+#   - -r mini:1-20000 warns that the region is part of a chromosome;
+#   - scantk rough end to end: a bulk CREV holding what scantk bulk would add (its GVCF, the phased
+#     table, its CIGAR counts at the hSNPs), then rough on the cell's whole GVCF and on the GVCF in
+#     two parts; the cell's CREV gets its members; a truncated GVCF is refused.
 # Needs samtools, bgzip and tabix on PATH, and `make` run first. Exits 1 on failure.
 set -euo pipefail
 
@@ -45,6 +48,7 @@ hc() {  # hc NAME BAM [ARGS]
 hc bulk bulk.bam &
 hc cell cell.bam &
 hc cellpart cell.bam -L mini:1-40000 &
+hc cellpart2 cell.bam -L mini:40001-$LEN &
 wait
 
 # A phased table with the bulk's het SNVs (the phase itself does not matter here).
@@ -67,4 +71,34 @@ $T hc-sites -c cellpart.g.vcf.gz -b bulk.g.vcf.gz -p phased.tsv.gz -r mini --par
 $T hc-sites -c cell.g.vcf.gz -b bulk.g.vcf.gz -p phased.tsv.gz -r mini:1-20000 -o sub.tsv.gz 2> sub.err \
     || { cat sub.err; fail "sub-chromosome region refused"; }
 grep -q "WARNING: mini:1-20000 is part of a chromosome" sub.err || fail "no warning for a sub-chromosome region"
-echo "hc-sites: PASS ($n rows on the whole chromosome; partial GVCF refused; --partial and sub-chromosome warning ok)"
+
+# scantk rough, end to end
+for s in bulk cell; do "$ROOT/bin/scantk" crev make -T ref.fa -o $s.crev $s.bam > crev_$s.log 2>&1 || fail "crev make $s"; done
+$T count-cigars -T ref.fa bulk.bam phased.tsv.gz bulk_cigars.tsv
+bgzip -c bulk_cigars.tsv > bulk_cigars.tsv.gz && tabix -s 1 -b 2 -e 2 -S 1 bulk_cigars.tsv.gz
+"$ROOT/bin/scantk" crev add bulk.crev hc/mini.g.vcf.gz=bulk.g.vcf.gz hc/mini.g.vcf.gz.tbi=bulk.g.vcf.gz.tbi \
+    bulk/mini.phased.tsv.gz=phased.tsv.gz bulk/mini.phased.tsv.gz.tbi=phased.tsv.gz.tbi \
+    bulk/mini.cigars.tsv.gz=bulk_cigars.tsv.gz bulk/mini.cigars.tsv.gz.tbi=bulk_cigars.tsv.gz.tbi
+cp cell.crev cell2.crev
+nreads() { HTS_PATH=$("$ROOT/bin/scantk" crev htspath) samtools view -c -T ref.fa \
+     "crev:$PWD/$1!/reads.cram##idx##crev:$PWD/$1!/reads.cram.crai" 2> /dev/null || echo 0; }
+nr0=$(nreads cell.crev)
+rough() { "$ROOT/bin/scantk" rough -R ref.fa --bulk bulk.crev -L mini -@ 2 "$@"; }
+rough --cell cell.crev --gvcf cell.g.vcf.gz > rough.log 2>&1 || { cat rough.log; fail "scantk rough (whole GVCF)"; }
+rough --cell cell2.crev --gvcf cellpart.g.vcf.gz --gvcf cellpart2.g.vcf.gz > rough2.log 2>&1 \
+    || { cat rough2.log; fail "scantk rough (GVCF in two parts)"; }
+for f in cell.crev cell2.crev; do
+    for mem in hc/mini.g.vcf.gz rough/mini.sites.tsv.gz rough/mini.sites.tsv.gz.tbi rough/mini.abfit.tsv \
+               rough/mini.cigars.tsv.gz rough/mini.bulk_cigars.tsv.gz; do
+        unzip -l "$f" | grep -q " $mem\$" || fail "$f has no member $mem"
+    done
+done
+nr=$(nreads cell.crev)
+[ "$nr0" -gt 0 ] && [ "$nr" -eq "$nr0" ] || fail "cell.crev's reads changed after rough ($nr0 -> $nr reads)"
+ns=$(($(unzip -p cell.crev rough/mini.sites.tsv.gz | gzip -dc | wc -l) - 1))
+[ "$ns" -eq "$n" ] || fail "rough's site table has $ns rows, hc-sites had $n"
+cp cell.crev cell3.crev
+if rough --cell cell3.crev --gvcf cellpart.g.vcf.gz > rough3.log 2>&1; then fail "scantk rough accepted a truncated GVCF"; fi
+grep -q "no record at mini:40001" rough3.log || { cat rough3.log; fail "rough's refusal does not name mini:40001"; }
+echo "hc-sites: PASS ($n rows on the whole chromosome; partial GVCF refused; --partial and sub-chromosome warning ok;"
+echo "          scantk rough on the whole GVCF and on two parts, members in the cell CREV, truncated GVCF refused)"
