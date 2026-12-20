@@ -3,5 +3,5 @@
 version = 4
 
 [[package]]
-name = "scantk-combine"
+name = "scantk-collate"
 version = "0.1.0"

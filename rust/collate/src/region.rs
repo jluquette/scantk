@@ -1,4 +1,4 @@
-//! `combine region`: one region job. Reads the region from every sample's CREV (its GVCFs and, for
+//! `collate region`: one region job. Reads the region from every sample's CREV (its GVCFs and, for
 //! cells, pack's evidence table), builds the region's site catalog and writes the region file.
 //!
 //! C1 (this version): the catalog is the union of the non-reference alleles any sample's GVCF
@@ -248,8 +248,8 @@ pub fn run(o: &Opts) -> R<()> {
         nm.finish()?;
 
         let manifest = J::obj(vec![
-            ("format", J::s("scantk-combine-region")), ("format_version", J::n(1)),
-            ("made_by", J::s(&format!("scantk combine {}", env!("CARGO_PKG_VERSION")))),
+            ("format", J::s("scantk-collate-region")), ("format_version", J::n(1)),
+            ("made_by", J::s(&format!("scantk collate {}", env!("CARGO_PKG_VERSION")))),
             ("command", J::s(&o.command)),
             ("region", J::obj(vec![("chrom", J::s(&reg.chrom)), ("start", J::n(reg.start as u64)),
                                    ("end", if reg.end == u32::MAX { J::Null } else { J::n(reg.end as u64) })])),
@@ -275,6 +275,6 @@ pub fn run(o: &Opts) -> R<()> {
     let _ = std::fs::remove_dir_all(&tmp);
     if res.is_err() { let _ = std::fs::remove_file(format!("{}.part", o.out)); }
     res?;
-    eprintln!("scantk combine region {}: {} samples, {} sites, {:.1} s", reg.query(), samples.len(), n, t0.elapsed().as_secs_f64());
+    eprintln!("scantk collate region {}: {} samples, {} sites, {:.1} s", reg.query(), samples.len(), n, t0.elapsed().as_secs_f64());
     Ok(())
 }

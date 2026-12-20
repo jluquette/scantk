@@ -1,7 +1,7 @@
 //! Sample blocks (samples/NAME.bin in a region file): one sample's counts, row-aligned with the
 //! region's site block.
 //!
-//! Layout, all BGZF-compressed: the 8 bytes "SKCMXB1\n"; a little-endian u32 L; L bytes of JSON
+//! Layout, all BGZF-compressed: the 8 bytes "SKCLTB1\n"; a little-endian u32 L; L bytes of JSON
 //! header ({"sample", "role", "n_sites", "sites_sha256", "columns": [{"name", "type"}]}); then each
 //! column in header order, n_sites little-endian integers of its type (u8, u16 or u32: the smallest
 //! that holds the column). A type's largest value means NA (not measured); real values saturate one
@@ -10,7 +10,7 @@
 use crate::ffi::{bgzf_read_all, BgzfWriter, R};
 use crate::json::{parse, J};
 
-pub const MAGIC: &[u8; 8] = b"SKCMXB1\n";
+pub const MAGIC: &[u8; 8] = b"SKCLTB1\n";
 pub const NA: u32 = u32::MAX;
 
 pub struct Block {

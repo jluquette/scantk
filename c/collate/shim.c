@@ -1,4 +1,4 @@
-/* C side of scantk combine (Rust): htslib calls that are macros or need structs, and the CREV
+/* C side of scantk collate (Rust): htslib calls that are macros or need structs, and the CREV
  * pieces (crev: URLs, the zip writer and member listing), behind a small plain-C interface. */
 #define _POSIX_C_SOURCE 200809L
 #include <errno.h>

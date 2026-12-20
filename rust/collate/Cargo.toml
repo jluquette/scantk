@@ -1,12 +1,12 @@
 [package]
-name = "scantk-combine"
+name = "scantk-collate"
 version = "0.1.0"
 edition = "2021"
-description = "scantk combine: region jobs of the three-step model (catalog, evidence matrix), and their viewer"
+description = "scantk collate: region jobs of the three-step model (catalog, evidence matrix), and their viewer"
 license = "BSD-3-Clause"
 
 [[bin]]
-name = "scantk-combine"
+name = "scantk-collate"
 path = "src/main.rs"
 
 [dependencies]

@@ -1,13 +1,13 @@
 #!/bin/bash
-# Checks a combine region file against its samples' GVCFs, independently of scantk combine:
+# Checks a collate region file against its samples' GVCFs, independently of scantk collate:
 #   - the site catalog is the union of the non-reference alleles the GVCFs call in the region
 #     (alleles normalized: common suffix, then common prefix, trimmed);
 #   - every count a sample's GVCF names (DP, DP_MMQ1, AD and AD_MMQ1 of ref and allele) is in the
 #     sample's block, unchanged, with src 1.
-# usage: check_region.sh REGION.cmx CHROM START END NAME=GVCF [NAME=GVCF ...]
+# usage: check_region.sh REGION.collate CHROM START END NAME=GVCF [NAME=GVCF ...]
 # Needs bcftools. Prints one line; exits 1 on a difference.
 set -euo pipefail
-cmx=$1 chrom=$2 start=$3 end=$4; shift 4
+cf=$1 chrom=$2 start=$3 end=$4; shift 4
 SCANTK=${SCANTK:-$(cd "$(dirname "$0")/../.." && pwd)/bin/scantk}
 W=$(mktemp -d); trap 'rm -r "$W"' EXIT
 NORM='function norm(pos, r, a,   s) {
@@ -17,7 +17,7 @@ NORM='function norm(pos, r, a,   s) {
     while (length(r) - s > 1 && length(a) - s > 1 && toupper(substr(r, s + 1, 1)) == toupper(substr(a, s + 1, 1))) s++
     return (pos + s) "\t" toupper(substr(r, s + 1)) "\t" toupper(substr(a, s + 1)) }
 function g(v, j,   x, n) { n = split(v, x, ","); return (j <= n && x[j] != ".") ? x[j] : "NA" }'
-"$SCANTK" combine view "$cmx" | awk -F'\t' '!/^#/ {print $2 "\t" $3 "\t" $4}' > "$W/sites"
+"$SCANTK" collate view "$cf" | awk -F'\t' '!/^#/ {print $2 "\t" $3 "\t" $4}' > "$W/sites"
 : > "$W/union"
 checked=0
 for spec in "$@"; do
@@ -33,7 +33,7 @@ for spec in "$@"; do
               seen[k] = 1
               print k "\t" g($6, 1) "\t" g($7, 1) "\t" g($4, 1) "\t" g($4, i + 1) "\t" g($5, 1) "\t" g($5, i + 1) "\t1" } }' > "$W/named.$name"
     cut -f1-3 "$W/named.$name" >> "$W/union"
-    "$SCANTK" combine view --sample "$name" "$cmx" | awk '!/^#/' > "$W/block.$name"
+    "$SCANTK" collate view --sample "$name" "$cf" | awk '!/^#/' > "$W/block.$name"
     [ "$(wc -l < "$W/block.$name")" -eq "$(wc -l < "$W/sites")" ] || { echo "check_region: $name's block has the wrong row count"; exit 1; }
     bad=$(awk -F'\t' 'NR == FNR { want[$1 "\t" $2 "\t" $3] = $0; next }
                       { k = $2 "\t" $3 "\t" $4; if (!(k in want)) next; n++

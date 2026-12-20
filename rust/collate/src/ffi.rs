@@ -1,4 +1,4 @@
-//! The C side (c/combine/shim.c): htslib and scantk's CREV code. Each wrapper owns its handle.
+//! The C side (c/collate/shim.c): htslib and scantk's CREV code. Each wrapper owns its handle.
 
 use std::ffi::{c_char, c_int, c_long, c_void, CStr, CString};
 

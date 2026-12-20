@@ -1,4 +1,4 @@
-//! `combine view`: a region file as text, and its row-alignment check.
+//! `collate view`: a region file as text, and its row-alignment check.
 
 use crate::block::{Block, NA};
 use crate::ffi::{bgzf_read_all, member_url, zip_list, zip_read, R};
@@ -11,8 +11,8 @@ pub struct Region { pub path: String, pub manifest: J, pub sites: String, pub n:
 pub fn open(path: &str) -> R<Region> {
     let m = String::from_utf8(zip_read(path, "manifest.json")?).map_err(|_| format!("{}: manifest is not UTF-8", path))?;
     let manifest = parse(&m).map_err(|e| format!("{}: manifest: {}", path, e))?;
-    if manifest.get("format").and_then(|x| x.str()) != Some("scantk-combine-region") {
-        return Err(format!("{}: not a combine region file", path));
+    if manifest.get("format").and_then(|x| x.str()) != Some("scantk-collate-region") {
+        return Err(format!("{}: not a collate region file", path));
     }
     let sites = String::from_utf8(bgzf_read_all(&member_url(path, "sites.tsv.gz"))?).map_err(|_| format!("{}: site block is not UTF-8", path))?;
     let mut rows = Vec::new();
@@ -71,7 +71,7 @@ pub fn check(r: &Region) -> R<String> {
 }
 
 pub fn run(args: &[String]) -> R<()> {
-    let usage = "Usage: scantk combine view [--manifest | --sites | --check | --sample NAME [--sample NAME ...]] REGION.cmx\n\
+    let usage = "Usage: scantk collate view [--manifest | --sites | --check | --sample NAME [--sample NAME ...]] REGION.collate\n\
                  Prints a region file's manifest, its site block (the default) or sample blocks as text (NA: not\n\
                  measured), or checks that every sample block and gathered table matches the site block.";
     let (mut mode, mut samples, mut file) = ("sites", Vec::new(), None);

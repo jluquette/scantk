@@ -1485,3 +1485,9 @@ One job == ten 1 Mb jobs, byte for byte (sites and every block). Independent che
 tests/combine/check_region.sh): catalog == union of the three GVCFs' alleles; all 47,615 GVCF-named counts
 equal. A block from another region file, a site block from another file, a block under another sample's
 name and two samples with one name are all refused. Mini end-to-end test: combine PASS.
+
+### Step 2 renamed: combine -> collate (2026-12-20)
+Joe chose `collate` for step 2 (joint clashes with the scantk_joint rule; multi, census, recur and share
+were also considered). `scantk collate region|view` (gather later), region files `.collate`, code in
+rust/collate, c/collate, tests/collate. Plain `scantk combine` is again only the exact pipeline's Java
+GVCF merge. Mini test and the 10 Mb checks pass unchanged under the new name.

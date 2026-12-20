@@ -2,7 +2,7 @@
 
 use crate::ffi::R;
 
-/// The parts of a GVCF record combine uses. Counts are -1 when missing.
+/// The parts of a GVCF record collate uses. Counts are -1 when missing.
 pub struct Rec<'a> {
     pub pos: u32,
     pub refa: &'a str,
@@ -56,7 +56,7 @@ pub fn muttype(k: &Key) -> &'static str {
     match (k.refa.len(), k.alt.len()) { (1, 1) => "snv", (a, b) if a == b => "mnv", _ => "indel" }
 }
 
-/// An allele combine catalogs: not the symbolic <NON_REF>, not the spanning deletion *.
+/// An allele collate catalogs: not the symbolic <NON_REF>, not the spanning deletion *.
 pub fn is_real(alt: &str) -> bool { alt != "<NON_REF>" && alt != "*" && !alt.starts_with('<') }
 
 #[cfg(test)]

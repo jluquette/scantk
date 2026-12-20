@@ -6,6 +6,7 @@
 #   scantk bulk -R REF -I BULK.bam --crev BULK.crev -L CHROM ...  bulk GVCF + phasing (see --help)
 #   scantk rough -R REF --cell C.crev --bulk B.crev -L CHROM --gvcf G  interim scoring of a cell (see --help)
 #   scantk pack -T REF -g CELL.g.vcf.gz [-g ...] -o CELL.crev CELL.bam  a cell's CREV: reads, GVCFs, pileup evidence
+#   scantk collate region -r REGION -o OUT.collate [-b BULK.crev] CELL.crev ...  step 2: one region across cells; view: print/check
 #   scantk crev make [-@ THREADS] -T REF.fa -o OUT.crev IN.bam
 #   scantk crev info [--json] FILE  what the CREV records (scheme, source, read counts)
 #   scantk crev url FILE.crev       print the crev: URL htslib programs read
@@ -143,14 +144,10 @@ hc_main() {
 }
 cmd=${1:-help}; [ $# -gt 0 ] && shift
 case $cmd in
+    collate)  # step 2 of the three-step model: region jobs across cells (Rust)
+        [ -x "$ROOT/build/scantk-collate" ] || die "$ROOT/build/scantk-collate not built: run 'make' in $ROOT with cargo on PATH"
+        exec "$ROOT/build/scantk-collate" "$@" ;;
     combine)
-        # combine region|view: the three-step model's region jobs (Rust). Anything else: the exact
-        # pipeline's GVCF merge (Java), whose arguments never start with those words.
-        case ${1:-} in
-            region|view)
-                [ -x "$ROOT/build/scantk-combine" ] || die "$ROOT/build/scantk-combine not built: run 'make' in $ROOT with cargo on PATH"
-                exec "$ROOT/build/scantk-combine" "$@" ;;
-        esac
         run_java io.github.jluquette.scantk.hc.ScantkMain ScantkCombine "$@" ;;
     bulk)  # the bulk's part of rough calling: GVCF, rough genotyping, phasing, into its CREV
         exec "$ROOT/libexec/scantk-bulk" "$@" ;;

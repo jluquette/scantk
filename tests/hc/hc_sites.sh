@@ -150,34 +150,34 @@ grep -q "no record at mini:40001" pack3.log || { cat pack3.log; fail "pack's ref
 pack --partial -g cellpart.g.vcf.gz -o pack4.crev cell.bam > pack4.log 2>&1 || { cat pack4.log; fail "pack --partial"; }
 echo "pack: PASS ($ne evidence rows; reads as crev make; two parts == whole; truncated GVCF refused; --partial ok)"
 
-# scantk combine region / view (built when cargo was on PATH at make time)
-if [ -x "$ROOT/build/scantk-combine" ]; then
-    cmb() { "$ROOT/bin/scantk" combine "$@"; }
-    cmb region -r mini -o whole.cmx -b bulk.crev -@ 2 pack.crev 2> cmb.log || { cat cmb.log; fail "combine region"; }
-    cmb region -r mini:1-30000 -o p1.cmx -b bulk.crev pack.crev 2>> cmb.log || { cat cmb.log; fail "combine region (part 1)"; }
-    cmb region -r mini:30001-$LEN -o p2.cmx -b bulk.crev pack.crev 2>> cmb.log || { cat cmb.log; fail "combine region (part 2)"; }
-    cmb view --check whole.cmx > /dev/null || fail "combine view --check on a fresh region file"
-    ns=$(($(cmb view whole.cmx | wc -l) - 1))
-    [ "$ns" -gt 0 ] || fail "combine: empty site catalog"
+# scantk collate region / view (built when cargo was on PATH at make time)
+if [ -x "$ROOT/build/scantk-collate" ]; then
+    clt() { "$ROOT/bin/scantk" collate "$@"; }
+    clt region -r mini -o whole.collate -b bulk.crev -@ 2 pack.crev 2> clt.log || { cat clt.log; fail "collate region"; }
+    clt region -r mini:1-30000 -o p1.collate -b bulk.crev pack.crev 2>> clt.log || { cat clt.log; fail "collate region (part 1)"; }
+    clt region -r mini:30001-$LEN -o p2.collate -b bulk.crev pack.crev 2>> clt.log || { cat clt.log; fail "collate region (part 2)"; }
+    clt view --check whole.collate > /dev/null || fail "collate view --check on a fresh region file"
+    ns=$(($(clt view whole.collate | wc -l) - 1))
+    [ "$ns" -gt 0 ] || fail "collate: empty site catalog"
     cname=$(tabix -H cell.g.vcf.gz | awk '/^#CHROM/ {print $10}')
     bname=$(tabix -H bulk.g.vcf.gz | awk '/^#CHROM/ {print $10}')
     for v in "" "--sample $cname" "--sample $bname"; do
         # shellcheck disable=SC2086
-        cmp -s <(cmb view $v whole.cmx) <(cmb view $v p1.cmx; cmb view $v p2.cmx | tail -n +2) \
-            || fail "combine: two regions differ from the whole (view $v)"
+        cmp -s <(clt view $v whole.collate) <(clt view $v p1.collate; clt view $v p2.collate | tail -n +2) \
+            || fail "collate: two regions differ from the whole (view $v)"
     done
-    "$ROOT/tests/combine/check_region.sh" whole.cmx mini 1 $LEN "$cname=cell.g.vcf.gz" "$bname=bulk.g.vcf.gz" > cmbcheck.log \
-        || { cat cmbcheck.log; fail "combine: the region file disagrees with the GVCFs"; }
-    cp p1.cmx bad.cmx
-    unzip -p p2.cmx "samples/$cname.bin" > other.bin
-    "$ROOT/bin/scantk" crev add bad.cmx "samples/$cname.bin=other.bin"
-    if cmb view --check bad.cmx > bad.log 2>&1; then fail "combine view accepted another region's sample block"; fi
-    grep -q "written for another site block" bad.log || { cat bad.log; fail "combine's refusal does not say why"; }
-    if cmb region -r mini -o dup.cmx pack.crev pack2.crev > dup.log 2>&1; then fail "combine accepted two samples with one name"; fi
-    [ ! -e dup.cmx ] || fail "combine left a region file behind after refusing"
-    echo "combine: PASS ($ns sites; two regions == whole; $(cut -d'(' -f2 cmbcheck.log | tr -d ')'); swapped block and duplicate names refused)"
+    "$ROOT/tests/collate/check_region.sh" whole.collate mini 1 $LEN "$cname=cell.g.vcf.gz" "$bname=bulk.g.vcf.gz" > cltcheck.log \
+        || { cat cltcheck.log; fail "collate: the region file disagrees with the GVCFs"; }
+    cp p1.collate bad.collate
+    unzip -p p2.collate "samples/$cname.bin" > other.bin
+    "$ROOT/bin/scantk" crev add bad.collate "samples/$cname.bin=other.bin"
+    if clt view --check bad.collate > bad.log 2>&1; then fail "collate view accepted another region's sample block"; fi
+    grep -q "written for another site block" bad.log || { cat bad.log; fail "collate's refusal does not say why"; }
+    if clt region -r mini -o dup.collate pack.crev pack2.crev > dup.log 2>&1; then fail "collate accepted two samples with one name"; fi
+    [ ! -e dup.collate ] || fail "collate left a region file behind after refusing"
+    echo "collate: PASS ($ns sites; two regions == whole; $(cut -d'(' -f2 cltcheck.log | tr -d ')'); swapped block and duplicate names refused)"
 else
-    echo "combine: SKIPPED (build/scantk-combine not built: cargo was not on PATH)"
+    echo "collate: SKIPPED (build/scantk-collate not built: cargo was not on PATH)"
 fi
 echo "hc-sites: PASS ($n rows on the whole chromosome, $np with pileup rows; partial GVCF refused; --partial and sub-chromosome warning ok;"
 echo "          scantk rough on the whole GVCF and on two parts, members in the cell CREV, truncated GVCF refused)"
