@@ -283,8 +283,8 @@ static void usage(FILE *f)
         "alt reads, and every phased hSNP), with the cell's and the bulk's counts from their\n"
         "per-base GVCFs. Inputs may be CREV members (crev:FILE!/MEMBER##idx##crev:FILE!/MEMBER.tbi).\n"
         "  -r CHROM           one chromosome (or part of one, CHROM:START-END, for tests)\n"
-        "  --haploid LIST     chromosomes whose training hSNPs are 1|1 (default X,Y,chrX,chrY;\n"
-        "                     give the male sample's list; an empty string for none)\n"
+        "  --haploid LIST     chromosomes whose training hSNPs are 1|1: a male sample's X,Y (or chrX,chrY);\n"
+        "                     default none (female, or autosomes)\n"
         "  --indel-window W   bulk.indel.near looks W bases either side (default 10)\n"
         "  --partial          do not require whole-chromosome GVCFs (tests only)\n"
         "\n"
@@ -305,7 +305,7 @@ int hc_sites_main(int argc, char **argv)
         {NULL, 0, NULL, 0}};
     const char *cell = NULL, *bulk = NULL, *phased = NULL, *output = NULL, *region = NULL;
     char *haploid_arg = strdup("");
-    int haploid_set = 0, window = 10, partial = 0, c;
+    int window = 10, partial = 0, c;
     while ((c = getopt_long(argc, argv, "c:b:p:o:r:h", lopts, NULL)) != -1) {
         switch (c) {
         case 'c': cell = optarg; break;
@@ -313,7 +313,7 @@ int hc_sites_main(int argc, char **argv)
         case 'p': phased = optarg; break;
         case 'o': output = optarg; break;
         case 'r': region = optarg; break;
-        case OPT_HAPLOID: free(haploid_arg); haploid_arg = strdup(optarg); haploid_set = 1; break;
+        case OPT_HAPLOID: free(haploid_arg); haploid_arg = strdup(optarg); break;
         case OPT_WINDOW: window = atoi(optarg); break;
         case OPT_PARTIAL: partial = 1; break;
         case 'h': usage(stdout); free(haploid_arg); return 0;
@@ -321,7 +321,6 @@ int hc_sites_main(int argc, char **argv)
         }
     }
     if (!cell || !bulk || !phased || !output || !region || optind != argc) { usage(stderr); free(haploid_arg); return 2; }
-    if (!haploid_set) { free(haploid_arg); haploid_arg = strdup("X,Y,chrX,chrY"); }
     char *hap[64]; int nhap = 0;
     for (char *t = strtok(haploid_arg, ","); t && nhap < 64; t = strtok(NULL, ",")) hap[nhap++] = t;
 
@@ -393,7 +392,9 @@ int hc_sites_main(int argc, char **argv)
                 const char *bgt = br ? (parse_sample(br), br->gt) : "./.";
                 const char *dbsnp = strcmp(cr->f[2], ".") != 0 ? cr->f[2] : (br ? br->f[2] : ".");
                 int training = 0;
-                if (pass == 0 && strcmp(bgt, "./.") != 0 && strcmp(mt, "snv") == 0) {
+                /* r-scan2's training.site: indels too (the AB fit itself takes only SNVs;
+                 * the indel CIGAR null uses the indel training sites) */
+                if (pass == 0 && strcmp(bgt, "./.") != 0) {
                     if (is_haploid(cr->f[0], hap, nhap)) training = strcmp(pgt, "1|1") == 0;
                     else training = strcmp(pgt, "0|1") == 0 || strcmp(pgt, "1|0") == 0;
                 }

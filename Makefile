@@ -29,7 +29,7 @@ NATIVE_CFLAGS := -O3 -std=c11 -fPIC -ffp-contract=off -fno-fast-math -Wall -Wext
 # built for the architecture of that libhts, since the htslib plugin must load
 # into its samtools.
 HTSLIB_PREFIX ?= $(shell p=$$(command -v htsfile) && dirname "$$(dirname "$$p")")
-C_CFLAGS := -O2 -std=c11 -fPIC -Wall -Wextra -Werror -I"$(HTSLIB_PREFIX)/include"
+C_CFLAGS := -O2 -std=c11 -fPIC -ffp-contract=off -Wall -Wextra -Werror -I"$(HTSLIB_PREFIX)/include"
 ifeq ($(shell uname -s),Darwin)
   HTS_ARCH := $(shell lipo -archs "$(HTSLIB_PREFIX)/lib/libhts.dylib" 2>/dev/null | awk '{print $$1}')
   C_ARCH := $(if $(HTS_ARCH),-arch $(HTS_ARCH))
@@ -41,7 +41,7 @@ else
   PLUGIN_LDFLAGS := -shared
 endif
 CREV_SRC := c/crev/zipmember.c c/crev/hfile_crev.c
-TOOLS_SRC := c/tools/main.c c/tools/crev_make.c c/tools/crev_info.c c/tools/crev_add.c c/tools/count_cigars.c c/tools/hc_sites.c \
+TOOLS_SRC := c/tools/main.c c/tools/crev_make.c c/tools/crev_info.c c/tools/crev_add.c c/tools/count_cigars.c c/tools/hc_sites.c c/tools/hc_score.c \
 	c/tools/libscantk_check.c c/crev/zipwrite.c $(CREV_SRC)
 C_HDR := $(wildcard c/crev/*.h c/tools/*.h c/rough/*.h)
 

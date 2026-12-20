@@ -1347,3 +1347,26 @@ follow-up needs whole chromosomes. So strict-mode threads are dropped (saves the
   records over N bases too); otherwise it refuses, naming the first missing position. --partial for
   tests; -r CHROM:START-END warns. tests/hc/hc_sites.sh (50 kb "mini" chromosome).
 Both tests run in `make e2e` (CI).
+
+### P5: pass 2, `scantk hc-score` (2026-12-19)
+C, on one chromosome's hc-sites table + count-cigars output for the cell and the bulk: r-scan2's
+modern AB fit (gradient descent, whole-chromosome Kalman likelihood, Matern-5/2, thorough search,
+seed 1; R's Mersenne-Twister + set.seed scrambling ported so the random starts are R's), Kalman AB
+estimates at every row, abc/lysis/mda p-values and betas (libRmath dbinom), excess CIGAR scores
+against the chromosome's training sites (D3, legacy=FALSE) and their 5% quantiles, SCAN2's static
+filter tests (mode new, pipeline defaults), and `candidate` (D4): not phased/training, not dbSNP,
+>= 1 alt read in the cell, bulk alt 0 at MAPQ 60 and 1, bulk depth >= 11, bulk GT 0/0, and for
+indels no bulk indel reads within 10 bp. Cell depth, CIGAR and AB tests are written, not required.
+
+Identity (tests/hc/identity_rscan2.R, PTA C2 22:20-30 Mb, 21,431 rows): fit a/b/c/d/logp, the four
+CIGAR quantiles, dp, af, bulk.dp/af/binom.prob, ab, gp.mu, gp.sd, the five p-values/betas, both
+CIGAR scores and the 10 static tests are bit-identical to r-scan2's functions on the same inputs;
+-@ 1 output == -@ 8. Needed: R's quantile arithmetic exactly (1 + (n-1)p), NaN vs NA kept apart,
+and -ffp-contract=off for the C tools (clang fused (1-h)q + h x into an FMA: 1 ulp).
+3.2 s, 54 MB for the 10 Mb.
+
+Fixes found on the way: hc-sites marked only SNVs as training sites; r-scan2 marks indels too (the
+indel CIGAR null needs them). hc-sites' --haploid default was X,Y (wrong for female samples); now
+none, set by the follow-up from the sample's sex.
+Per-chromosome differences from r-scan2 (by design here): CIGAR null and quantiles per chromosome,
+not genome-wide; no panel (csf.test TRUE); mda.indel.artifact.test NA for MDA indels (no mutsig).
