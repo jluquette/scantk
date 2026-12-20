@@ -7,6 +7,9 @@
 #   scantk rough -R REF --cell C.crev --bulk B.crev -L CHROM --gvcf G  interim scoring of a cell (see --help)
 #   scantk pack -T REF -g CELL.g.vcf.gz [-g ...] -o CELL.crev CELL.bam  a cell's CREV: reads, GVCFs, pileup evidence
 #   scantk collate region -r REGION -o OUT.collate [-b BULK.crev] CELL.crev ...  step 2: one region across cells; view: print/check
+#   scantk collate gather -o CHROM.json REGION.collate ...  step 2: germline, phasing, dbSNP per chromosome
+#   scantk refine -j CHROM.json -c CELL -o OUT.tsv.gz --fit-out FIT.tsv  step 3: one cell and chromosome
+#   scantk refine-genome --cell CELL --out PREFIX CHROM:SCORES:ANNOT:DEPTH ...  step 3: FDR, calls, burdens
 #   scantk crev make [-@ THREADS] -T REF.fa -o OUT.crev IN.bam
 #   scantk crev info [--json] FILE  what the CREV records (scheme, source, read counts)
 #   scantk crev url FILE.crev       print the crev: URL htslib programs read
@@ -150,6 +153,8 @@ case $cmd in
     refine)  # step 3 of the three-step model: one cell and chromosome, without reads (Rust, then hc-score)
         [ -x "$ROOT/build/scantk-collate" ] || die "$ROOT/build/scantk-collate not built: run 'make' in $ROOT with cargo on PATH"
         exec "$ROOT/build/scantk-collate" refine "$@" ;;
+    refine-genome)  # step 3, genome-wide for one cell: FDR, calls, burdens (R, r-scan2's functions)
+        exec "${SCANTK_RSCRIPT:-Rscript}" "$ROOT/libexec/scantk-refine-genome.R" "$@" ;;
     combine)
         run_java io.github.jluquette.scantk.hc.ScantkMain ScantkCombine "$@" ;;
     bulk)  # the bulk's part of rough calling: GVCF, rough genotyping, phasing, into its CREV

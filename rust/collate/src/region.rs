@@ -138,10 +138,22 @@ const CHUNK: usize = 1 << 16;
 
 /// Pass 1: the alleles a sample's GVCF calls in the region, with their counts, and its evidence
 /// rows; for a cell, its part of the screen's sums.
+/// The depth profile (for burdens, as r-scan2's digest_depth_profile): a bulk's pass 1 records its
+/// DP at every position of the region (bulks summed); a cell's pass 1 then tallies (cell DP, bulk DP),
+/// each clamped to DP_CLAMP, over the region's positions. A position without a record has DP 0.
+pub const DP_CLAMP: u32 = 500;
+pub enum DepthMode<'a> { Record(&'a Mutex<Vec<u16>>), Tally(&'a [u16]), Off }
+pub type DepthHist = HashMap<(u16, u16), u64>;
+
 /// `q` is the region plus the position after it: an indel's test takes the larger of the tests at
 /// its anchor and the next position, so a region's last site needs the next region's first position.
-fn pass1(s: &Sample, reg: &Region, q: &Region, seq: &Seq, model: Option<&Model>, screen: &Mutex<Screen>)
-         -> R<(HashMap<Key, Counts>, HashMap<Key, (u32, u32)>, Vec<(u32, u32)>)> {
+fn pass1(s: &Sample, reg: &Region, q: &Region, seq: &Seq, model: Option<&Model>, screen: &Mutex<Screen>, dm: DepthMode)
+         -> R<(HashMap<Key, Counts>, HashMap<Key, (u32, u32)>, Vec<(u32, u32)>, Option<DepthHist>)> {
+    let rlen = (reg.end - reg.start + 1) as usize;
+    let mut rec: Vec<u16> = if matches!(dm, DepthMode::Record(_)) { vec![0; rlen] } else { vec![] };
+    let mut hist: DepthHist = HashMap::new();
+    let mut seen_b = vec![0u64; DP_CLAMP as usize + 1];
+    let clamp = |d: u32| d.min(DP_CLAMP) as u16;
     let mut named = HashMap::new();
     let mut spans = Vec::new();   // every called allele's span, also of those outside the region
     let mut fc = (Vec::new(), 0, 0);
@@ -157,6 +169,22 @@ fn pass1(s: &Sample, reg: &Region, q: &Region, seq: &Seq, model: Option<&Model>,
         let mut t = Tbx::open(&indexed_url(&s.path, g))?;
         if !t.query(&q.query())? { continue; }
         while let Some(line) = t.next()? {
+            if !matches!(dm, DepthMode::Off) {
+                if let Some(x) = quick(line, &mut fc) {
+                    if reg.has(x.pos) {
+                        let off = (x.pos - reg.start) as usize;
+                        match dm {
+                            DepthMode::Record(_) => rec[off] = clamp(x.dp),
+                            DepthMode::Tally(b) => {
+                                let bd = b[off];
+                                *hist.entry((clamp(x.dp), bd)).or_insert(0) += 1;
+                                seen_b[bd as usize] += 1;
+                            }
+                            DepthMode::Off => {}
+                        }
+                    }
+                }
+            }
             if let Some(m) = model {
                 if let Some(q) = quick(line, &mut fc) {
                     let (qstart, q_has) = (qs, |p: u32| p >= qs && p <= qe);
@@ -187,6 +215,24 @@ fn pass1(s: &Sample, reg: &Region, q: &Region, seq: &Seq, model: Option<&Model>,
         }
     }
     if let Some(b) = lbase { flush(b, &mut lk, &mut lmu); }
+    let hist = match dm {
+        DepthMode::Record(m) => {
+            let mut g = m.lock().unwrap();
+            for (x, y) in g.iter_mut().zip(&rec) { *x = (*x as u32 + *y as u32).min(DP_CLAMP) as u16; }
+            None
+        }
+        DepthMode::Tally(b) => {
+            // positions without a record in the cell: cell DP 0
+            let mut tot = vec![0u64; DP_CLAMP as usize + 1];
+            for d in b { tot[*d as usize] += 1; }
+            for (bd, n) in tot.iter().enumerate() {
+                let miss = n - seen_b[bd].min(*n);
+                if miss > 0 { *hist.entry((0, bd as u16)).or_insert(0) += miss; }
+            }
+            Some(hist)
+        }
+        DepthMode::Off => None,
+    };
     let mut evid = HashMap::new();
     if let Some(e) = &s.evidence {
         // from the position before the region: a gain at the region's first position may be an
@@ -206,7 +252,7 @@ fn pass1(s: &Sample, reg: &Region, q: &Region, seq: &Seq, model: Option<&Model>,
             }
         }
     }
-    Ok((named, evid, spans))
+    Ok((named, evid, spans, hist))
 }
 
 /// A record with an allele other than <NON_REF> (a call, not a reference block).
@@ -300,8 +346,22 @@ pub fn run(o: &Opts) -> R<()> {
     let q = Region { chrom: reg.chrom.clone(), start: reg.start, end: (reg.end + 1).min(clen) };
     let rlen = (q.end - q.start + 1) as usize;
     let screen = Mutex::new(Screen { start: reg.start, k: vec![0; rlen], mu: vec![0.0; rlen] });
-    let p1: Vec<_> = par_map(samples.len(), o.threads, |i| pass1(&samples[i], &reg, &q, &seq, models[i].as_ref(), &screen))
-        .into_iter().collect::<R<_>>()?;
+    // bulks first: their depths at every position, for the cells' depth profiles
+    let bulk_dp = Mutex::new(vec![0u16; (reg.end - reg.start + 1) as usize]);
+    let bi: Vec<usize> = (0..samples.len()).filter(|&i| samples[i].role == "bulk").collect();
+    let ci: Vec<usize> = (0..samples.len()).filter(|&i| samples[i].role != "bulk").collect();
+    let pb: Vec<_> = par_map(bi.len(), o.threads, |j| pass1(&samples[bi[j]], &reg, &q, &seq, models[bi[j]].as_ref(), &screen,
+        DepthMode::Record(&bulk_dp))).into_iter().collect::<R<Vec<_>>>()?;
+    let bulk_dp = bulk_dp.into_inner().unwrap();
+    let has_bulk = !bi.is_empty();
+    let pc: Vec<_> = par_map(ci.len(), o.threads, |j| pass1(&samples[ci[j]], &reg, &q, &seq, models[ci[j]].as_ref(), &screen,
+        if has_bulk { DepthMode::Tally(&bulk_dp) } else { DepthMode::Off })).into_iter().collect::<R<Vec<_>>>()?;
+    let mut slots: Vec<Option<_>> = (0..samples.len()).map(|_| None).collect();
+    for (j, x) in pb.into_iter().enumerate() { slots[bi[j]] = Some(x); }
+    for (j, x) in pc.into_iter().enumerate() { slots[ci[j]] = Some(x); }
+    let mut p1 = Vec::with_capacity(samples.len());
+    let mut depth: Vec<Option<DepthHist>> = Vec::with_capacity(samples.len());
+    for x in slots { let (a, b, c, d) = x.unwrap(); p1.push((a, b, c)); depth.push(d); }
     let screen = screen.into_inner().unwrap();
 
     let mut catalog: BTreeMap<Key, [bool; 3]> = BTreeMap::new();   // source: cell GVCF, bulk GVCF, shared
@@ -459,6 +519,16 @@ pub fn run(o: &Opts) -> R<()> {
                                 s.join(","), cov[j], calt[j], atot[j], fmt_p(share_p(k))).as_bytes())?;
         }
         sites.finish()?;
+        for (smp, h) in samples.iter().zip(&depth) {
+            let Some(h) = h else { continue };
+            let mut w = BgzfWriter::create(&format!("{}/{}.depth.tsv.gz", tmp, smp.name))?;
+            w.write(format!("##clamp={}\n##bulk={}\n#cell_dp\tbulk_dp\tpositions\n", DP_CLAMP,
+                samples.iter().filter(|x| x.role == "bulk").map(|x| x.name.as_str()).collect::<Vec<_>>().join(",")).as_bytes())?;
+            let mut v: Vec<_> = h.iter().collect();
+            v.sort();
+            for ((c, b), n) in v { w.write(format!("{}\t{}\t{}\n", c, b, n).as_bytes())?; }
+            w.finish()?;
+        }
         let mut nm = BgzfWriter::create(&format!("{}/nearmiss.tsv.gz", tmp))?;
         nm.write(NEARMISS_HEADER.as_bytes())?;
         for l in &nearmiss { nm.write(l.as_bytes())?; }
@@ -488,6 +558,7 @@ pub fn run(o: &Opts) -> R<()> {
                 ("targeted_counts", J::s("src 3: the sample's reads where its GVCF and evidence leave the allele's count NA (scantk pack's pileup rules); evidence rows get MAPQ >= 1 counts from it")),
                 ("cigars", J::s("cig_*: scantk count-cigars' rules at every catalog site, every sample")), ("indel_reassembly", J::Null), ("panel", J::Null),
                 ("nearmiss", J::obj(vec![("rows", J::n(nearmiss.len() as u64))])),
+                ("depth_profile", J::s("depth/CELL.tsv.gz: positions by (cell DP, bulk DP), GVCF DP, clamped at 500; bulks summed")),
             ])),
         ]).write();
 
@@ -497,6 +568,9 @@ pub fn run(o: &Opts) -> R<()> {
         z.add_file("sites.tsv.gz", &format!("{}/sites.tsv.gz", tmp))?;
         for s in &samples { z.add_file(&format!("samples/{}.bin", s.name), &format!("{}/{}.bin", tmp, s.name))?; }
         z.add_file("nearmiss.tsv.gz", &format!("{}/nearmiss.tsv.gz", tmp))?;
+        for (smp, h) in samples.iter().zip(&depth) {
+            if h.is_some() { z.add_file(&format!("depth/{}.tsv.gz", smp.name), &format!("{}/{}.depth.tsv.gz", tmp, smp.name))?; }
+        }
         z.finish()?;
         std::fs::rename(&part, &o.out).map_err(|e| format!("{}: {}", o.out, e))
     })();

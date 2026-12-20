@@ -1,0 +1,165 @@
+# scantk refine-genome: step 3 of the three-step model, the genome-wide part for one cell.
+#
+# Reads the cell's per-chromosome outputs of `scantk refine` (hc-score's table, the --annot-out
+# table and the --depth-out table of every chromosome) and runs what r-scan2's run_pipeline() does
+# after its chunked part, with r-scan2's own functions where they take plain tables:
+#   somatic candidates      annotate_gatk_candidate_loci(mode='new')'s rule, written out below
+#                           because that function needs the integrated table's columns
+#   static filter           the AND of hc-score's twelve tests (compute_static_filters(mode='new'))
+#   resampled training      scan2:::resample_germline(), M=20, seed 0 (gatk_resample_training_sites())
+#   FDR prior data          compute_fdr_prior_data_for_candidates()     (compute_fdr_prior_data, new)
+#   FDR                     estimate_fdr_priors(), lysis/mda FDR          (compute_fdr, new)
+#   calls                   call_mutations()'s pass and training.pass rules
+#   burdens                 scan2:::compute_mutburden_helper() on the depth profile
+# Not done here (logged in docs/notes/hc-dev-log.md): sensitivity models, mutation signature
+# rescue (it needs all cells), the cross-sample panel (csf.test is TRUE), sex chromosome burdens.
+#
+# Usage: Rscript scantk-refine-genome.R --cell NAME --genome hs37d5|hg38 --out PREFIX
+#            [--target-fdr 0.01] [--snv-min-sc-alt 2 ...] CHROM:SCORES:ANNOT:DEPTH ...
+# Writes PREFIX.calls.tsv (passing sites), PREFIX.burden.tsv, PREFIX.rda (the full table, the
+# FDR prior data and burden lists) and PREFIX.summary.tsv.
+
+suppressPackageStartupMessages({ library(scan2); library(data.table) })
+
+args <- commandArgs(trailingOnly=TRUE)
+opt <- list(`target-fdr`=0.01, genome='hs37d5',
+    `snv-min-sc-alt`=2, `snv-min-sc-dp`=6, `snv-min-bulk-dp`=11, `snv-max-bulk-alt`=0,
+    `indel-min-sc-alt`=2, `indel-min-sc-dp`=10, `indel-min-bulk-dp`=11, `indel-max-bulk-alt`=0)
+inputs <- character(0)
+i <- 1
+while (i <= length(args)) {
+    a <- args[i]
+    if (startsWith(a, '--')) {
+        k <- substring(a, 3)
+        if (i == length(args)) stop(a, ' needs a value')
+        opt[[k]] <- args[i+1]
+        i <- i + 2
+    } else {
+        inputs <- c(inputs, a)
+        i <- i + 1
+    }
+}
+for (k in c('cell', 'out')) if (is.null(opt[[k]])) stop('--', k, ' is required')
+if (length(inputs) == 0) stop('no CHROM:SCORES:ANNOT:DEPTH inputs')
+num <- function(k) as.numeric(opt[[k]])
+sfp <- setNames(lapply(c('snv', 'indel'), function(mt) list(
+    min.sc.alt=num(paste0(mt, '-min-sc-alt')), min.sc.dp=num(paste0(mt, '-min-sc-dp')),
+    min.bulk.dp=num(paste0(mt, '-min-bulk-dp')), max.bulk.alt=num(paste0(mt, '-max-bulk-alt')),
+    max.bulk.af=1, max.bulk.binom.prob=1)), c('snv', 'indel'))
+target.fdr <- num('target-fdr')
+t0 <- Sys.time()
+
+# ---- read the chromosomes ----
+parts <- lapply(strsplit(inputs, ':', fixed=TRUE), function(f) {
+    if (length(f) != 4) stop('inputs are CHROM:SCORES:ANNOT:DEPTH')
+    s <- fread(cmd=paste('gzip -dc', shQuote(f[2])), sep='\t', colClasses=list(character=c('#chr', 'dbsnp', 'phased.gt', 'bulk.gt', 'sc.gt')))
+    setnames(s, '#chr', 'chr')
+    a <- fread(cmd=paste('gzip -dc', shQuote(f[3])), sep='\t', colClasses=list(character='#chr'))
+    setnames(a, '#chr', 'chr')
+    if (nrow(a) != nrow(s) || any(a$pos != s$pos) || any(a$refnt != s$refnt) || any(a$altnt != s$altnt))
+        stop(f[3], ': not row-aligned with ', f[2])
+    s[, c('talt', 'unique.cells') := a[, .(talt, unique.cells)]]
+    if (any(s$chr != f[1])) stop(f[2], ': not all rows are on ', f[1])
+    d <- fread(cmd=paste('gzip -dc', shQuote(f[4])), sep='\t', skip='#cell_dp')
+    list(s=s, d=d)
+})
+gatk <- rbindlist(lapply(parts, `[[`, 's'))
+gatk[, unique.donors := 1L]   # one individual: the panel step that counts donors is not built yet
+
+# depth profile: autosomes summed, as digest_depth_profile()'s dptab (rows cell DP, columns bulk DP)
+chroms <- sapply(strsplit(inputs, ':', fixed=TRUE), `[`, 1)
+auto <- !(sub('^chr', '', chroms) %in% c('X', 'Y', 'M', 'MT'))
+clamp <- 500
+dptab <- matrix(0, nrow=clamp+1, ncol=clamp+1, dimnames=list(as.character(0:clamp), as.character(0:clamp)))
+for (p in parts[auto]) {
+    d <- p$d
+    setnames(d, 1:3, c('c', 'b', 'n'))
+    dptab[cbind(d$c+1, d$b+1)] <- dptab[cbind(d$c+1, d$b+1)] + d$n
+}
+
+# ---- candidates and the static filter ----
+lg <- function(x) as.logical(x)
+tests <- c('cigar.id.test', 'cigar.hs.test', 'lowmq.test', 'dp.test', 'abc.test', 'min.sc.alt.test',
+    'max.bulk.alt.test', 'max.bulk.af.test', 'max.bulk.binom.prob.test', 'dbsnp.test', 'csf.test', 'mda.indel.artifact.test')
+gatk[, static.filter := Reduce(`&`, lapply(tests, function(t) lg(get(t))))]
+gatk[, training.site := lg(training.site)]
+gatk[, somatic.candidate :=
+    ((muttype == 'snv' & balt <= sfp$snv$max.bulk.alt & bulk.dp >= sfp$snv$min.bulk.dp &
+        !is.na(bulk.af) & bulk.af <= sfp$snv$max.bulk.af &
+        !is.na(bulk.binom.prob) & bulk.binom.prob <= sfp$snv$max.bulk.binom.prob &
+        (is.na(balt.lowmq) | balt.lowmq <= sfp$snv$max.bulk.alt) & bulk.gt == '0/0') |
+     (muttype == 'indel' & balt <= sfp$indel$max.bulk.alt & bulk.dp >= sfp$indel$min.bulk.dp &
+        !is.na(bulk.af) & bulk.af <= sfp$indel$max.bulk.af &
+        !is.na(bulk.binom.prob) & bulk.binom.prob <= sfp$indel$max.bulk.binom.prob &
+        (is.na(balt.lowmq) | balt.lowmq <= sfp$indel$max.bulk.alt) & bulk.gt == '0/0')) &
+    talt >= 2 & dbsnp == '.' & training.site == FALSE & (is.na(phased.gt) | phased.gt == '')]
+
+# ---- resampled training sites (gatk_resample_training_sites) ----
+gatk[, resampled.training.site := NA]
+resampling <- list()
+for (mt in c('snv', 'indel')) {
+    aux <- scan2:::resample_germline(sites=gatk[somatic.candidate == TRUE & muttype == mt],
+        hsnps=gatk[training.site == TRUE & muttype == mt], M=20, seed=0)
+    gatk[training.site == TRUE & muttype == mt, resampled.training.site := aux$selection$keep]
+    resampling[[mt]] <- aux
+}
+gatk[is.na(resampled.training.site), resampled.training.site := FALSE]
+
+# ---- FDR (compute_fdr_prior_data and compute_fdr, mode='new') ----
+fdr.prior.data <- setNames(lapply(c('snv', 'indel'), function(mt) {
+    s <- sfp[[mt]]
+    cand <- gatk[muttype == mt & somatic.candidate == TRUE & scalt >= s$min.sc.alt & dp >= s$min.sc.dp, .(af, dp)]
+    hets <- gatk[muttype == mt & training.site == TRUE & scalt >= s$min.sc.alt & dp >= s$min.sc.dp & bulk.dp >= s$min.bulk.dp, .(af, dp)]
+    compute_fdr_prior_data_for_candidates(candidates=cand, hsnps=hets, random.seed=0, quiet=TRUE, legacy=FALSE)
+}), c('snv', 'indel'))
+for (mt in c('snv', 'indel')) {
+    gatk[muttype == mt, c('nt', 'na') := estimate_fdr_priors(dp=dp, af=af, prior.data=fdr.prior.data[[mt]], use.ghet.loo=FALSE)]
+    gatk[muttype == mt & training.site == TRUE & scalt >= sfp[[mt]]$min.sc.alt, c('nt', 'na') :=
+        estimate_fdr_priors(dp=dp, af=af, prior.data=fdr.prior.data[[mt]], use.ghet.loo=TRUE)]
+}
+gatk[, c('lysis.fdr', 'mda.fdr') := list(lysis.pv*na / (lysis.pv*na + lysis.beta*nt), mda.pv*na / (mda.pv*na + mda.beta*nt))]
+
+# ---- calls (call_mutations) ----
+suppress.shared.indels <- max(gatk$unique.donors, na.rm=TRUE) == 1
+suppress.all.indels <- max(gatk$unique.cells, na.rm=TRUE) <= 2
+gatk[, pass := somatic.candidate & static.filter == TRUE &
+    (muttype == 'snv' | (!suppress.all.indels & (!suppress.shared.indels | unique.cells == 1))) &
+    lysis.fdr <= target.fdr & mda.fdr <= target.fdr]
+gatk[training.site == TRUE, training.pass := (lg(cigar.id.test) & lg(cigar.hs.test) & lg(dp.test) & lg(abc.test) &
+    lg(min.sc.alt.test)) & lysis.fdr <= target.fdr & mda.fdr <= target.fdr]
+
+# ---- burdens (compute_mutburden, autosomes) ----
+x <- new('SCAN2'); x@genome.string <- opt$genome
+gbp <- scan2:::get_gbp_by_genome(x)
+autos <- chroms[auto]
+mutburden <- setNames(lapply(c('snv', 'indel'), function(mt) {
+    r <- scan2:::compute_mutburden_helper(
+        germline=gatk[chr %in% autos & resampled.training.site == TRUE & muttype == mt, .(dp, bulk.dp, training.pass)],
+        somatic=gatk[chr %in% autos & pass == TRUE & muttype == mt, .(dp, bulk.dp, pass)],
+        sfp=sfp[[mt]], dptab=dptab, copy.number=2, dna.content.gbp=gbp)
+    list(pre.genotyping.burden=fdr.prior.data[[mt]]$burden[2], autosome.chroms=autos, autosomal=r)
+}), c('snv', 'indel'))
+
+# ---- outputs ----
+pre <- opt$out
+fwrite(gatk[pass == TRUE], paste0(pre, '.calls.tsv'), sep='\t', na='NA')
+bt <- rbindlist(lapply(c('snv', 'indel'), function(mt) {
+    a <- mutburden[[mt]]$autosomal
+    cbind(data.table(muttype=mt, quantile=c('q1', 'q2-3', 'q4')), as.data.table(a))
+}))
+fwrite(bt, paste0(pre, '.burden.tsv'), sep='\t', na='NA')
+summ <- rbindlist(lapply(c('snv', 'indel'), function(mt) data.table(
+    cell=opt$cell, muttype=mt, chromosomes=length(chroms), sites=gatk[muttype == mt, .N],
+    training=gatk[muttype == mt & training.site == TRUE, .N],
+    resampled.training=gatk[muttype == mt & resampled.training.site == TRUE, .N],
+    candidates=gatk[muttype == mt & somatic.candidate == TRUE, .N],
+    pass=gatk[muttype == mt & pass == TRUE, .N],
+    training.pass.frac=gatk[muttype == mt & resampled.training.site == TRUE, mean(training.pass, na.rm=TRUE)],
+    pre.genotyping.burden=mutburden[[mt]]$pre.genotyping.burden,
+    burden=mutburden[[mt]]$autosomal$burden[1],
+    burden.reason=mutburden[[mt]]$autosomal$reason[1])))
+fwrite(summ, paste0(pre, '.summary.tsv'), sep='\t', na='NA')
+save(gatk, fdr.prior.data, mutburden, resampling, sfp, dptab, file=paste0(pre, '.rda'), compress=FALSE)
+cat(sprintf('scantk refine-genome %s: %d chromosomes, %d sites; SNV %d candidates, %d pass; indel %d candidates, %d pass; %.1f s\n',
+    opt$cell, length(chroms), nrow(gatk), summ$candidates[1], summ$pass[1], summ$candidates[2], summ$pass[2],
+    as.numeric(difftime(Sys.time(), t0, units='secs'))), file=stderr())

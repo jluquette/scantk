@@ -1567,3 +1567,47 @@ training hSNPs.
   bulk.gt from gather's bulk_gt (0/0 when covered and not genotyped); bulk.indel.near from the
   catalog's indels only (hc-sites looked at every bulk GVCF indel allele); haploid chromosomes not
   handled yet (training = phased 0|1 or 1|0).
+
+## Depth profiles and genome-wide refine (2026-12-20, Joe away)
+
+Region jobs now also write `depth/CELL.tsv.gz`: positions by (cell DP, bulk DP), GVCF DP, clamped at 500,
+bulks summed, a position without a record = DP 0 (r-scan2's depth profile from the GVCF instead of
+`samtools depth`). tests/collate/check_depth.sh recounts it from the GVCFs with bcftools + awk: equal for
+both cells on 22:20-21 Mb (1,000,000 positions). The site block is unchanged by this.
+`scantk refine` gained `--annot-out` (talt and unique.cells, counting the bulk as r-scan2 does,
+row-aligned with the score table) and `--depth-out` (the cell's depth profile summed over regions).
+`libexec/scantk-refine-genome.R` is the genome-wide part for one cell (see its header): candidates,
+static filter, resampled training sites, FDR priors and FDR, pass/training.pass, autosomal burdens, all
+with r-scan2's own functions.
+
+10 PTA cells + bulk, 22:20-30 Mb, from the step-1 CREVs: region 62 s (0.68 GB), gather 20 s (Eagle;
+1.18 GB), refine 21-29 s per cell, refine-genome 8.5-9.6 s and 0.48 GB per cell.
+
+Against the SCAN2 baseline (p8base: whole chr22, PTA C2 + MDA C1 + bulk), C2 in 20-30 Mb:
+- SCAN2 passes 2 SNVs there (7 on chr22). We pass 2 other SNVs; SCAN2's two are candidates for us with
+  the same counts (alt 4, dp 7) and nearly the same p-values and betas, but lysis FDR 0.034-0.038
+  instead of 0.007-0.008. The difference is the FDR prior in the (AF, DP 7) bin: nt/na 2.35/0.65 for
+  us vs 3.78/0.22 for SCAN2. Our prior is fit on 10 Mb, SCAN2's on all of chr22; refitting ours with
+  only SCAN2's candidate sites leaves it unchanged, so it is the region size, not the larger candidate
+  pool. Expected to settle on whole-genome runs; to check on a whole chromosome.
+- Our candidate pool is ~12x SCAN2's (17,574 vs 1,467 SNV+indel; 891 shared): every GVCF ALT allele of
+  any of 10 cells plus sharing gains, vs GenotypeGVCFs' calls for 2 cells. 12,500 of our SNV candidates
+  have cell alt <= 2. They do not change the prior (above), but they make the tables larger.
+- AB estimates at the 6,437 shared training sites agree once phase orientation is matched (Eagle labelled
+  haplotypes the other way at half the sites): correlation 0.989, median |d gp.mu| 0.013.
+- C7 passes 0 and C2 2 SNVs, others 8-32: 10 Mb is small for per-cell priors and burdens (indel burdens
+  are NA: 27 resampled germline indels < 100).
+
+Decisions:
+- D-g. refine's table columns (documented in refine.rs): sc.gt "NA"; bulk.gt from gather's bulk_gt
+  (0/0 when covered and not genotyped); bulk.indel.near from the catalog's indels only; haploid
+  chromosomes not handled yet (training = phased 0|1 or 1|0).
+- D-h. Depth profile from GVCF DP (not samtools depth): no extra pass over reads, and consistent with
+  the counts used. GVCF DP counts reads HC kept (MAPQ >= 20 by default, filtered reads out), so
+  callable bp can be a little lower than SCAN2's; to check on a whole chromosome.
+- D-i. unique.donors = 1 (no cross-sample panel yet): shared indels are suppressed as SCAN2 does for one
+  individual. csf.test stays TRUE.
+- D-j. Not built yet: sensitivity models, mutation signature rescue (needs all cells; r-scan2's
+  mutsig_rescue() takes SCAN2 objects, so it needs a thin adapter), sex chromosome burdens.
+- D-k. refine-genome is an R script (r-scan2's functions) and not C: it is 8-10 s per cell on 10 Mb;
+  port later only if profiling says so.

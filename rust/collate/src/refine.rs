@@ -25,7 +25,7 @@ use crate::json::parse;
 use crate::view;
 
 const USAGE: &str = "Usage: scantk refine -j CHROM.json -c CELL -o OUT.tsv.gz --fit-out FIT.tsv [--amp PTA|MDA] [-@ N]\n\
-       [--indel-window 10] [--keep-tables DIR] [-- HC-SCORE OPTIONS]\n\
+       [--indel-window 10] [--keep-tables DIR] [--annot-out FILE] [--depth-out FILE] [-- HC-SCORE OPTIONS]\n\
 \n\
 Step 3 for one cell and chromosome, without reads: the site table from the chromosome's collate files\n\
 (CHROM.json from scantk collate gather), then scantk hc-score (AB fit, mutation models, CIGAR scores,\n\
@@ -40,6 +40,7 @@ pub fn run(args: &[String]) -> R<()> {
     let (mut json, mut cell, mut out, mut fit, mut amp, mut threads, mut window, mut keep) =
         (String::new(), String::new(), String::new(), String::new(), "PTA".to_string(), "1".to_string(), 10u32, None::<String>);
     let mut extra: Vec<String> = vec![];
+    let (mut annot_out, mut depth_out) = (None::<String>, None::<String>);
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
@@ -54,6 +55,8 @@ pub fn run(args: &[String]) -> R<()> {
             "-@" | "--threads" => threads = val()?,
             "--indel-window" => window = val()?.parse().map_err(|_| "--indel-window: not a number")?,
             "--keep-tables" => keep = Some(val()?),
+            "--annot-out" => annot_out = Some(val()?),
+            "--depth-out" => depth_out = Some(val()?),
             "-h" | "--help" => { println!("{}", USAGE); return Ok(()); }
             x => return Err(format!("unknown argument {}\n{}", x, USAGE)),
         }
@@ -78,6 +81,9 @@ pub fn run(args: &[String]) -> R<()> {
         let mut cc = String::from("#chr\tpos\tM.cigars\tID.cigars\tHS.cigars\tother.cigars\tdp.cigars\n");
         let mut bc = cc.clone();
         let (mut nrows, mut ntrain) = (0usize, 0usize);
+        let mut annot = annot_out.as_ref().map(|p| BgzfWriter::create(p)).transpose()?;
+        if let Some(a) = annot.as_mut() { a.write(b"#chr\tpos\trefnt\taltnt\ttalt\tunique.cells\n")?; }
+        let mut depth: std::collections::BTreeMap<(u32, u32), u64> = Default::default();
         for reg in doc.get("regions").and_then(|x| x.arr()).unwrap_or(&[]) {
             let path = reg.get("file").and_then(|x| x.str()).ok_or_else(|| format!("{}: region without a file", json))?;
             let r = view::open(path)?;
@@ -90,6 +96,14 @@ pub fn run(args: &[String]) -> R<()> {
                 return Err(format!("{}: gathered/sites.tsv.gz was written for another site block", path));
             }
             let grows: Vec<Vec<&str>> = g.lines().filter(|l| !l.starts_with('#')).map(|l| l.split('\t').collect()).collect();
+            if depth_out.is_some() {
+                let d = String::from_utf8(bgzf_read_all(&member_url(path, &format!("depth/{}.tsv.gz", cell)))?)
+                    .map_err(|_| format!("{}: depth table is not UTF-8", path))?;
+                for l in d.lines().filter(|l| !l.starts_with('#')) {
+                    let v: Vec<u64> = l.split('\t').map(|x| x.parse().unwrap_or(0)).collect();
+                    if v.len() == 3 { *depth.entry((v[0] as u32, v[1] as u32)).or_insert(0) += v[2]; }
+                }
+            }
             let c = r.block(&cell)?;
             let bl: Vec<Block> = bulks.iter().map(|b| r.block(b)).collect::<R<_>>()?;
             let get = |b: &Block, k: &str| col(b, k).cloned();
@@ -129,10 +143,23 @@ pub fn run(args: &[String]) -> R<()> {
                 let cg = |v: &Vec<Vec<u32>>| v.iter().map(|x| s(x[j])).collect::<Vec<_>>().join("\t");
                 cc.push_str(&format!("{}\t{}\t{}\n", f[0], pos, cg(&ccig)));
                 bc.push_str(&format!("{}\t{}\t{}\n", f[0], pos, cg(&bcig)));
+                if let Some(a) = annot.as_mut() {
+                    // r-scan2's talt and unique.cells count the bulk too
+                    let b = if balt[j] == NA { 0 } else { balt[j] } as u64;
+                    let (ca, at): (u64, u64) = (f[7].parse().unwrap_or(0), f[8].parse().unwrap_or(0));
+                    a.write(format!("{}\t{}\t{}\t{}\t{}\t{}\n", f[0], pos, f[2], f[3], at + b, ca + (b > 0) as u64).as_bytes())?;
+                }
                 nrows += 1;
             }
         }
         tab.finish()?;
+        if let Some(a) = annot { a.finish()?; }
+        if let Some(p) = &depth_out {
+            let mut w = BgzfWriter::create(p)?;
+            w.write(format!("##chrom={}\n##clamp=500\n#cell_dp\tbulk_dp\tpositions\n", chrom).as_bytes())?;
+            for ((c, b), n) in &depth { w.write(format!("{}\t{}\t{}\n", c, b, n).as_bytes())?; }
+            w.finish()?;
+        }
         std::fs::write(format!("{}/cell.cigars.tsv", tmp), cc).map_err(|e| e.to_string())?;
         std::fs::write(format!("{}/bulk.cigars.tsv", tmp), bc).map_err(|e| e.to_string())?;
         let exe = std::fs::canonicalize(std::env::current_exe().map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
