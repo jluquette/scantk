@@ -1383,3 +1383,25 @@ rough/CHROM.cigars.tsv.gz, rough/CHROM.bulk_cigars.tsv.gz. --sex male|female is 
 the single `scantk hc` command (no threads in hc, Joe).
 tests/hc/hc_sites.sh now also runs rough end to end on the 50 kb mini chromosome (whole GVCF and two
 parts; members present; CREV reads unchanged; truncated GVCF refused), in make e2e.
+
+### P8: first comparison with full SCAN2, and pileup rows (2026-12-19)
+Gonzalez-Pena NA12878 chr22 (hs37d5): scantk bulk + scantk hc + scantk rough on PTA C2 and MDA C1
+vs the scwga-pipeline (GATK4 joint, modern AB mode) on bulk + both cells. hc on PTA C2 in two parts
+gives a byte-identical rough table to the whole-chromosome GVCF.
+- SCAN2 calls PTA C2: 7 SNVs (MDA C1: none). Without pileup rows 6 were rough candidates; the
+  seventh (22:41942744 G>T, 4 alt reads) was only <NON_REF> in the cell's reference block: per-cell
+  hc made no allele (2 A + 2 T reads), SCAN2's joint calling did.
+- AB fits close to SCAN2's (PTA C2 a -1.595 both, c -1.705 vs -1.778); 25,863 training hSNPs shared.
+Pileup rows (hc-sites --reads/-T/--dbsnp; scantk rough by default, --no-pileup to skip): at
+reference-block positions with >= 2 <NON_REF> reads, one sequential pass through the cell's reads
+adds every non-reference base and every indel (anchored there or one base before) with >= 2 reads.
+SCAN2 sites with >= 2 cell alt reads, bulk alt 0, not training, missing from the rough table:
+  PTA C2 SNV 69 -> 12 of 2,948 (static-filter-passing 10 -> 1 of 377); indel 484 -> 141 of 1,628 (144 -> 21 of 617)
+  MDA C1 SNV 103 -> 6 of 1,285 (9 -> 2 of 95); indel 197 -> 125 of 1,646 (15 -> 3 of 65)
+All 7 SCAN2 PTA C2 calls are candidates. Candidates grow (PTA C2 SNV 11.5k -> 225k; Joe: fine,
+combine can ignore them). Cost: the pileup itself ~13 s on PTA C2 (first, per-position random
+access version > 45 min: CRAM slice decode per query; then tabix bulk lookups parsing 16 kb windows
+of per-base GVCF -> bulk records kept in memory during the main loop). rough on PTA C2: 200 s ->
+763 s, 150 -> 336 MB: hc-sites 81 s, count-cigars 313 s (random access, 4x rows), hc-score 369 s
+(mutation models 80% of it, 1 thread). Next: stream the cell's CIGAR counts in the pileup pass;
+bulk CIGAR counts; hc-score threads / abc-only for some rows (Joe deciding).

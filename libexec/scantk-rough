@@ -2,7 +2,8 @@
 # scantk rough: rough calling for one cell, one whole chromosome at a time, after scantk hc.
 #
 #   scantk rough -R REF.fa --cell CELL.crev --bulk BULK.crev -L CHROM --gvcf CELL.g.vcf.gz [--gvcf ...]
-#       [--amp PTA|MDA] [--sex female|male] [-@ THREADS] [--wait SECONDS] [--keep-temp DIR]
+#       [--amp PTA|MDA] [--sex female|male] [--dbsnp DBSNP.vcf.gz] [--no-pileup] [--pileup-min-alt 2]
+#       [-@ THREADS] [--wait SECONDS] [--keep-temp DIR]
 #       [hc-score options: --snv-min-sc-dp 6 ... --cigar-q 0.05 --keep-dbsnp --seed 1 --search thorough]
 #
 # Inputs:
@@ -14,7 +15,8 @@
 #             (repeat --gvcf) and they are concatenated. Together they must cover the whole
 #             chromosome, one record per position, or nothing is done.
 #
-# Steps: concatenate the GVCF parts; scantk hc-sites (pass 1: the site table); count-cigars on
+# Steps: concatenate the GVCF parts; scantk hc-sites (pass 1: the site table, with pileup rows from
+# the cell's reads for alleles hc left in <NON_REF> unless --no-pileup; --dbsnp names them); count-cigars on
 # the cell's reads at every site, and on the bulk's reads at the cell's own alleles (the bulk's
 # counts at its hSNPs come from its CREV); scantk hc-score (pass 2); then add to the cell's CREV
 # (scantk crev add, waiting for other writers up to --wait seconds):
@@ -33,7 +35,7 @@ SCANTK=$(dirname "$0")/../bin/scantk
 TOOLS=$(dirname "$0")/../build/scantk-tools
 [ -x "$TOOLS" ] || die "$TOOLS not built: run make"
 
-REF= CELL= BULK= CHROM= AMP=PTA SEX= THREADS=1 WAIT=3600 KEEP=
+REF= CELL= BULK= CHROM= AMP=PTA SEX= THREADS=1 WAIT=3600 KEEP= DBSNP= PILEUP=1 PMIN=2
 GVCFS=() SCORE_ARGS=()
 while [ $# -gt 0 ]; do
     case $1 in
@@ -44,6 +46,9 @@ while [ $# -gt 0 ]; do
         --gvcf) GVCFS+=("$2"); shift 2 ;;
         --amp) AMP=$2; shift 2 ;;
         --sex) SEX=$2; shift 2 ;;
+        --dbsnp) DBSNP=$2; shift 2 ;;
+        --no-pileup) PILEUP=0; shift ;;
+        --pileup-min-alt) PMIN=$2; shift 2 ;;
         -@) THREADS=$2; shift 2 ;;
         --wait) WAIT=$2; shift 2 ;;
         --keep-temp) KEEP=$2; shift 2 ;;
@@ -90,6 +95,7 @@ fi
 # 2. Pass 1: the site table (refuses GVCFs that do not cover the whole chromosome).
 "$TOOLS" hc-sites -c "$W/g.vcf.gz" -b "$(m "$BULK" "hc/$CHROM.g.vcf.gz")" \
     -p "$(m "$BULK" "bulk/$CHROM.phased.tsv.gz")" -r "$CHROM" ${HAPLOID:+--haploid "$HAPLOID"} \
+    $([ $PILEUP = 1 ] && echo --reads "$(reads "$CELL")" -T "$REF" --pileup-min-alt "$PMIN") ${DBSNP:+--dbsnp "$DBSNP"} \
     -o "$W/sites.tsv.gz" 2> "$W/sites.log" || { cat "$W/sites.log" >&2; die "hc-sites failed"; }
 cat "$W/sites.log" >&2
 

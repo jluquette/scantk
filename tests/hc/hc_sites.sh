@@ -95,10 +95,17 @@ for f in cell.crev cell2.crev; do
 done
 nr=$(nreads cell.crev)
 [ "$nr0" -gt 0 ] && [ "$nr" -eq "$nr0" ] || fail "cell.crev's reads changed after rough ($nr0 -> $nr reads)"
-ns=$(($(unzip -p cell.crev rough/mini.sites.tsv.gz | gzip -dc | wc -l) - 1))
-[ "$ns" -eq "$n" ] || fail "rough's site table has $ns rows, hc-sites had $n"
+# rough's table = hc-sites with the pileup rows (score columns aside)
+$T hc-sites -c cell.g.vcf.gz -b bulk.g.vcf.gz -p phased.tsv.gz -r mini -o pile.tsv.gz --reads cell.bam -T ref.fa 2> pile.err \
+    || { cat pile.err; fail "hc-sites with --reads"; }
+np=$(($(gzip -dc pile.tsv.gz | wc -l) - 1))
+[ "$np" -gt "$n" ] || fail "the pileup added no rows ($np vs $n)"
+unzip -p cell.crev rough/mini.sites.tsv.gz | gzip -dc | cut -f1-18 > rough_cols.tsv
+cmp -s rough_cols.tsv <(gzip -dc pile.tsv.gz) || fail "rough's site table differs from hc-sites --reads"
+cmp -s <(unzip -p cell.crev rough/mini.sites.tsv.gz | gzip -dc) <(unzip -p cell2.crev rough/mini.sites.tsv.gz | gzip -dc) \
+    || fail "rough on a split GVCF differs from rough on the whole GVCF"
 cp cell.crev cell3.crev
 if rough --cell cell3.crev --gvcf cellpart.g.vcf.gz > rough3.log 2>&1; then fail "scantk rough accepted a truncated GVCF"; fi
 grep -q "no record at mini:40001" rough3.log || { cat rough3.log; fail "rough's refusal does not name mini:40001"; }
-echo "hc-sites: PASS ($n rows on the whole chromosome; partial GVCF refused; --partial and sub-chromosome warning ok;"
+echo "hc-sites: PASS ($n rows on the whole chromosome, $np with pileup rows; partial GVCF refused; --partial and sub-chromosome warning ok;"
 echo "          scantk rough on the whole GVCF and on two parts, members in the cell CREV, truncated GVCF refused)"
