@@ -147,6 +147,9 @@ case $cmd in
     collate)  # step 2 of the three-step model: region jobs across cells (Rust)
         [ -x "$ROOT/build/scantk-collate" ] || die "$ROOT/build/scantk-collate not built: run 'make' in $ROOT with cargo on PATH"
         exec "$ROOT/build/scantk-collate" "$@" ;;
+    refine)  # step 3 of the three-step model: one cell and chromosome, without reads (Rust, then hc-score)
+        [ -x "$ROOT/build/scantk-collate" ] || die "$ROOT/build/scantk-collate not built: run 'make' in $ROOT with cargo on PATH"
+        exec "$ROOT/build/scantk-collate" refine "$@" ;;
     combine)
         run_java io.github.jluquette.scantk.hc.ScantkMain ScantkCombine "$@" ;;
     bulk)  # the bulk's part of rough calling: GVCF, rough genotyping, phasing, into its CREV

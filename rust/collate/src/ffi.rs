@@ -25,6 +25,8 @@ extern "C" {
     fn sk_fai_destroy(fai: *mut c_void);
     fn sk_fai_len(fai: *mut c_void, chrom: *const c_char) -> c_long;
     fn sk_fai_fetch(fai: *mut c_void, chrom: *const c_char, beg0: c_long, end0: c_long, len: *mut c_long) -> *mut c_char;
+    fn sk_targeted(reads: *const c_char, refpath: *const c_char, chrom: *const c_char, n: usize, pos: *const u32,
+                   refa: *const *const c_char, alta: *const *const c_char, out: *mut u32, err: *mut c_char, errlen: usize) -> c_int;
 }
 
 pub type R<T> = Result<T, String>;
@@ -189,3 +191,28 @@ impl Fasta {
     }
 }
 impl Drop for Fasta { fn drop(&mut self) { unsafe { sk_fai_destroy(self.0) } } }
+
+/// Values per site from `targeted`, in this order.
+pub const TARGETED_COLS: [&str; 11] = ["dp", "dp1", "ref", "alt", "ref1", "alt1", "cig_m", "cig_id", "cig_hs", "cig_other", "cig_dp"];
+
+/// collate's targeted pass (c/collate/targeted.c) over a CREV's reads at the given sites, sorted by
+/// position: TARGETED_COLS values per site, u32::MAX for NA.
+pub fn targeted(crev: &str, reference: &str, chrom: &str, sites: &[(u32, &str, &str)]) -> R<Vec<u32>> {
+    let reads = format!("crev:{p}!/reads.cram##idx##crev:{p}!/reads.cram.crai", p = crev);
+    let pos: Vec<u32> = sites.iter().map(|x| x.0).collect();
+    let refs: Vec<CString> = sites.iter().map(|x| cs(x.1)).collect::<R<_>>()?;
+    let alts: Vec<CString> = sites.iter().map(|x| cs(x.2)).collect::<R<_>>()?;
+    let rp: Vec<*const c_char> = refs.iter().map(|c| c.as_ptr()).collect();
+    let ap: Vec<*const c_char> = alts.iter().map(|c| c.as_ptr()).collect();
+    let mut out = vec![0u32; sites.len() * TARGETED_COLS.len()];
+    let mut err = vec![0 as c_char; 1024];
+    let r = unsafe {
+        sk_targeted(cs(&reads)?.as_ptr(), cs(reference)?.as_ptr(), cs(chrom)?.as_ptr(), sites.len(), pos.as_ptr(),
+                    rp.as_ptr(), ap.as_ptr(), out.as_mut_ptr(), err.as_mut_ptr(), err.len())
+    };
+    if r != 0 {
+        let m = unsafe { CStr::from_ptr(err.as_ptr()) }.to_string_lossy().into_owned();
+        return Err(format!("{}: {}", crev, m));
+    }
+    Ok(out)
+}

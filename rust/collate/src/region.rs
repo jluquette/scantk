@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use crate::block::{Block, NA};
-use crate::ffi::{indexed_url, zip_list, zip_read, BgzfWriter, Fasta, Tbx, ZipWriter, R};
+use crate::ffi::{self, indexed_url, zip_list, zip_read, BgzfWriter, Fasta, Tbx, ZipWriter, R, TARGETED_COLS};
 use crate::gvcf::{self, is_real, normalize, Key};
 use crate::json::J;
 use crate::noise::{self, Model};
@@ -32,6 +32,7 @@ pub const NEARMISS_HEADER: &str = "#chr\tpos\trefnt\taltnt\tstage\trule\tvalue\t
 pub const SRC_NONE: u32 = 0;
 pub const SRC_GVCF: u32 = 1;
 pub const SRC_EVIDENCE: u32 = 2;
+pub const SRC_TARGETED: u32 = 3;
 
 pub struct Region { pub chrom: String, pub start: u32, pub end: u32 }
 
@@ -401,13 +402,19 @@ pub fn run(o: &Opts) -> R<()> {
     std::fs::create_dir_all(&tmp).map_err(|e| format!("{}: {}", tmp, e))?;
     let res = (|| -> R<()> {
         let agg = Mutex::new((vec![0u32; n], vec![0u32; n], vec![0u64; n]));
+        let all_targeted = std::env::var("SCANTK_COLLATE_ALL_TARGETED").map(|v| v == "1").unwrap_or(false);
         par_map(samples.len(), o.threads, |i| -> R<()> {
             let s = &samples[i];
             let (named, evid, _) = &p1[i];
             let info = &p2[i];
-            let mut c: Vec<Vec<u32>> = vec![Vec::with_capacity(n); 7];
-            for k in &keys {
-                let v = if let Some(x) = named.get(k) {
+            // C3: the targeted pass over the sample's reads at every catalog site
+            let tsites: Vec<(u32, &str, &str)> = keys.iter().map(|k| (k.pos, k.refa.as_str(), k.alt.as_str())).collect();
+            let tg = ffi::targeted(&s.path, &o.reference, &reg.chrom, &tsites)?;
+            let nt = TARGETED_COLS.len();
+            let mut c: Vec<Vec<u32>> = vec![Vec::with_capacity(n); 12];
+            for (j, k) in keys.iter().enumerate() {
+                let t = &tg[j * nt..(j + 1) * nt];
+                let mut v = if let Some(x) = named.get(k) {
                     [x.dp, x.dp1, x.refc, x.alt, x.ref1, x.alt1, SRC_GVCF]
                 } else if let Some(pi) = info.get(&k.pos) {
                     if let Some(&(r, a)) = evid.get(k) {
@@ -418,7 +425,17 @@ pub fn run(o: &Opts) -> R<()> {
                         [pi.dp, pi.dp1, pi.refc, NA, pi.ref1, NA, SRC_NONE]
                     }
                 } else { [NA, NA, NA, NA, NA, NA, SRC_NONE] };
+                if all_targeted && t[3] != NA {
+                    // tests only (SCANTK_COLLATE_ALL_TARGETED=1): every count from the targeted pass
+                    v = [t[0], t[1], t[2], t[3], t[4], t[5], SRC_TARGETED];
+                } else if v[6] == SRC_NONE && t[3] != NA {
+                    v = [t[0], t[1], t[2], t[3], t[4], t[5], SRC_TARGETED];
+                } else if v[6] == SRC_EVIDENCE {
+                    // the evidence table has MAPQ 60 counts only; MAPQ >= 1 from the same pileup rules
+                    v[4] = t[4]; v[5] = t[5];
+                }
                 for (col, x) in c.iter_mut().zip(v) { col.push(x); }
+                for (q, x) in t[6..].iter().enumerate() { c[7 + q].push(*x); }
             }
             if s.role == "cell" {
                 let mut g = agg.lock().unwrap();
@@ -427,7 +444,7 @@ pub fn run(o: &Opts) -> R<()> {
                     if c[3][j] != NA && c[3][j] > 0 { g.1[j] += 1; g.2[j] += c[3][j] as u64; }
                 }
             }
-            let names = ["dp", "dp1", "ref", "alt", "ref1", "alt1", "src"];
+            let names = ["dp", "dp1", "ref", "alt", "ref1", "alt1", "src", "cig_m", "cig_id", "cig_hs", "cig_other", "cig_dp"];
             let b = Block { sample: s.name.clone(), role: s.role.into(), n_sites: n as u64, sites_sha256: sha.clone(),
                             columns: names.iter().map(|x| x.to_string()).zip(c).collect() };
             b.write(&format!("{}/{}.bin", tmp, s.name))
@@ -468,7 +485,8 @@ pub fn run(o: &Opts) -> R<()> {
                     ("screened_positions", J::n(screened.len() as u64)), ("gained_positions", J::n(n_gain_pos as u64)),
                     ("gained_sites", J::n(n_gain_sites as u64)), ("positions_without_allele", J::n(n_noallele as u64)),
                 ])),
-                ("targeted_counts", J::Null), ("cigars", J::Null), ("indel_reassembly", J::Null), ("panel", J::Null),
+                ("targeted_counts", J::s("src 3: the sample's reads where its GVCF and evidence leave the allele's count NA (scantk pack's pileup rules); evidence rows get MAPQ >= 1 counts from it")),
+                ("cigars", J::s("cig_*: scantk count-cigars' rules at every catalog site, every sample")), ("indel_reassembly", J::Null), ("panel", J::Null),
                 ("nearmiss", J::obj(vec![("rows", J::n(nearmiss.len() as u64))])),
             ])),
         ]).write();

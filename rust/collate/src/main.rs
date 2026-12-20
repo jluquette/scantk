@@ -2,14 +2,17 @@
 
 mod block;
 mod ffi;
+mod gather;
 mod gvcf;
 mod json;
 mod noise;
+mod refine;
 mod region;
 mod sha256;
 mod view;
 
 const USAGE: &str = "Usage: scantk collate region -T REF.fa -r REGION -o OUT.collate [-b BULK.crev ...] [options] CELL.crev ...\n\
+       scantk collate gather -o CHROM.json [--eagle-ref PANEL --genetic-map MAP] [--dbsnp DB] REGION.collate ...\n\
        scantk collate view [--manifest | --sites | --check | --sample NAME ...] REGION.collate\n\
 \n\
 region: one region job of collate. Reads REGION (CHROM or CHROM:START-END; sites are assigned by\n\
@@ -74,6 +77,8 @@ fn main() {
     let r = match args.first().map(String::as_str) {
         Some("region") => region_main(&args[1..]),
         Some("view") => view::run(&args[1..]),
+        Some("refine") => refine::run(&args[1..]),
+        Some("gather") => gather::run(&args[1..], std::iter::once("scantk collate gather".to_string()).chain(args[1..].iter().cloned()).collect::<Vec<_>>().join(" ")),
         Some("-h") | Some("--help") | None => { println!("{}", USAGE); Ok(()) }
         Some(c) => Err(format!("unknown command {}\n{}", c, USAGE)),
     };

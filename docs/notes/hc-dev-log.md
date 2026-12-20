@@ -1523,3 +1523,47 @@ FINDING, unsolved: the test is badly miscalibrated with 10 cells. At random posi
 noise. With 2 cells it looked fine (discreteness hid it). The outliers have 8-10 cells with 1-3 reads
 and a clean bulk (248 of 286): position-specific error (homopolymer indel slippage; depth-1 positions;
 others), shared across cells, so cells are not independent. Needs a model change (proposed to Joe).
+
+### Pipeline structure through refine: plan and decisions while Joe is away (2026-12-20)
+Joe tabled the sharing-test fixes (plan doc tab "Sharing test calibration (tabled)") and asked to finish
+the pipeline structure through refine, deciding and logging here while he is away. Plan: C3 targeted
+counts, C5 gather, refine per cell/chromosome (hc-score), refine genome-wide (FDR, rescue, burdens),
+Snakemake rules, end-to-end check on 10 Mb. 83-cell exact jobs raised to 8 slots ("8 18") at Joe's request.
+Decisions (for review):
+- D-a. C4 (indel reassembly) deferred, as recommended: indel counts come from the GVCFs, pack's evidence
+  and C3's pileup. Indel calls will be rougher than SCAN2's until C4.
+- D-b. C3 counts every sample (bulk too) at every catalog site in one region-job pass over its CREV
+  reads, with pack's pileup rules (so they equal the evidence table exactly) and count-cigars' rules for
+  CIGAR counts (so they equal count-cigars exactly, including its convention of counting reads over the
+  0-based interval [pos, pos+1)). GVCF counts stay preferred where the GVCF names the allele: pileup and
+  HaplotypeCaller's realigned AD often differ by a read (1 Mb, PTA C1: SNV ref and alt equal 69.5%,
+  within 1 alt read 94%; indels equal 27.9%, within 1 read 94.2%). src records which was used.
+- D-c. Evidence rows (src 2) get MAPQ >= 1 counts (ref1/alt1) from the C3 pass: same pileup rules.
+- D-d. Gather phases with a copy of scantk bulk's steps 3-4 (libexec/scantk-phase; scantk bulk left
+  unchanged). Default: the same sites as scantk bulk, so the phasing equals bulk/CHROM.phased.tsv.gz
+  (checked: identical on chr22, 44,983 sites, 21 s) and refine can be compared with SCAN2.
+  --phase-cell-germline adds the germline hets found by sharing across cells (Joe's idea that better
+  germline calls help phasing), off by default until it is evaluated.
+- D-e. Germline classes in gather: the bulk's genotype where bulk/CHROM.genotyped.vcf.gz calls the
+  allele (het or homalt); otherwise "het" from the cells when >= 5 cells are covered, >= 60% of them
+  show alt reads, and the bulk shows alt reads (germline_src = cells). Thresholds are options
+  (--min-cells, --cell-frac). With several bulks, genotypes are merged (highest class); phasing uses the
+  first bulk's genotypes (a stated limitation until multiple bulks are designed).
+- D-f. gathered/sites.tsv.gz has dbsnp, germline, germline_src (added), bulk_gt (added), phased_gt and
+  panel_all (always "." until C6). One gather per chromosome writes CHROM.json (the region files in
+  order with checksums) instead of one individual-level file: refine works per chromosome.
+C3 built (c/collate/targeted.c, reusing gvcf_pile.c's pile_read). 10 PTA cells + bulk, 22:20-30 Mb:
+76,673 sites, 46 s wall (120 CPU-s, -@ 4; +25 CPU-s for the targeted pass over 11 samples), 0.84 GB.
+Ten 1 Mb parts == whole. tests/collate/check_targeted.sh: all 700,150 site rows' CIGAR counts equal
+count-cigars; all 40,973 evidence rows equal the targeted counts. No src 0 left (PTA C1: GVCF 58,913,
+evidence 3,215, targeted 14,545; bulk: GVCF 71,387, targeted 5,286).
+Gather built (rust/collate/src/gather.rs, libexec/scantk-phase): 1 Mb test, 2 cells: 925 germline from
+the bulk, 746 phased (every phased hSNP in the region found its catalog row), 840 dbSNP IDs, 21 s
+(Eagle on chr22 dominates).
+Refine per cell/chromosome built (rust/collate/src/refine.rs, `scantk refine`): hc-sites-format table
+and CIGAR tables from CHROM.json, then scantk hc-score unchanged. 1 Mb, PTA C1: 1.4 s, AB fit on 420
+training hSNPs.
+- D-g. refine's table columns (documented in refine.rs): sc.gt is "NA" (hc-score passes it through);
+  bulk.gt from gather's bulk_gt (0/0 when covered and not genotyped); bulk.indel.near from the
+  catalog's indels only (hc-sites looked at every bulk GVCF indel allele); haploid chromosomes not
+  handled yet (training = phased 0|1 or 1|0).

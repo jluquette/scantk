@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+# scantk-phase: phasing for collate's gather, one chromosome.
+#
+#   scantk-phase --genotyped BULK.genotyped.vcf.gz --chrom CHROM --eagle-ref 'PANEL_{chrom}.bcf'
+#       --genetic-map MAP.txt.gz --out PHASED.tsv.gz [--extra SITES.tsv]
+#       [--min-dp 11] [--min-gq 30] [--qual-quantile 0.05]
+#
+# Steps 3 and 4 of scantk bulk (libexec/scantk-bulk), unchanged: the SCAN2 pipeline's bulk filters
+# for phasing (biallelic SNVs and indels, called non-reference, DP >= --min-dp, GQ >= --min-gq, QUAL
+# at least the --qual-quantile quantile of the chromosome's QUAL), then Eagle against the reference
+# panel. Without --extra the output equals scantk bulk's bulk/CHROM.phased.tsv.gz.
+#
+# --extra: more germline het sites to phase (chr, pos, ref, alt; tab-separated, no header), for
+# example those found by sharing across cells; added with genotype 0/1 to the filtered sites.
+#
+# Output: chr pos refnt altnt phasedgt, BGZF, tabix-indexed (as phase_info.tab.gz).
+# Needs bcftools, bgzip, tabix and eagle on PATH.
+set -euo pipefail
+die() { echo "scantk-phase: $*" >&2; exit 2; }
+
+GENO= CHROM= EAGLE_REF= GMAP= OUT= EXTRA= MIN_DP=11 MIN_GQ=30 QUANT=0.05
+while [ $# -gt 0 ]; do
+    case $1 in
+        --genotyped) GENO=$2; shift 2 ;;
+        --chrom) CHROM=$2; shift 2 ;;
+        --eagle-ref) EAGLE_REF=$2; shift 2 ;;
+        --genetic-map) GMAP=$2; shift 2 ;;
+        --out) OUT=$2; shift 2 ;;
+        --extra) EXTRA=$2; shift 2 ;;
+        --min-dp) MIN_DP=$2; shift 2 ;;
+        --min-gq) MIN_GQ=$2; shift 2 ;;
+        --qual-quantile) QUANT=$2; shift 2 ;;
+        *) die "unknown argument $1" ;;
+    esac
+done
+[ -n "$GENO" ] && [ -n "$CHROM" ] && [ -n "$EAGLE_REF" ] && [ -n "$GMAP" ] && [ -n "$OUT" ] \
+    || die "needs --genotyped, --chrom, --eagle-ref, --genetic-map and --out"
+for t in bcftools bgzip tabix eagle; do command -v $t > /dev/null || die "$t not found on PATH"; done
+panel=${EAGLE_REF//\{chrom\}/$CHROM}
+[ -f "$panel" ] || die "Eagle reference panel $panel not found"
+
+W=$(mktemp -d "${TMPDIR:-/tmp}/scantk-phase.XXXXXX")
+trap 'rm -rf "${W:?}"' EXIT
+
+bcftools view -r "$CHROM" --trim-alt-alleles --include '(TYPE="snp" | TYPE="indel") & N_ALT=1 & GT != "mis"' \
+    "$GENO" | bcftools view --include 'ALT != "."' -Ob -o "$W/analyzable.bcf"
+for mt in snp indel; do
+    bcftools view -Ou --trim-alt-alleles --include "TYPE=\"$mt\"" "$W/analyzable.bcf" \
+        | bcftools annotate -Ou --remove '^FORMAT/GT,^FORMAT/AD,^FORMAT/DP,^FORMAT/GQ,INFO' \
+        | bcftools view --include "ALT != \".\" & FORMAT/GT != \"mis\" & FORMAT/GT != \"ref\" & FORMAT/DP >= $MIN_DP" \
+            -Ob -o "$W/$mt.bcf"
+    # R's quantile(), type 7, printed with 7 significant digits by cat(): see scantk-bulk.
+    cut=$(bcftools query -f '%QUAL\n' "$W/$mt.bcf" | sort -g | awk -v p="$QUANT" '
+        { x[++n] = $1 + 0 }
+        END { if (n == 0) { print "Inf"; exit }
+              index_ = 1 + (n - 1) * p; lo = int(index_); hi = (index_ > lo) ? lo + 1 : lo
+              q = x[lo]
+              if (index_ > lo && x[hi] != q) { h = index_ - lo; q = (1 - h) * q + h * x[hi] }
+              printf "%.7g\n", q }')
+    echo "$mt QUAL cutoff $cut" >> "$W/filters.log"
+    bcftools filter -Ov -o "$W/$mt.qual.vcf" --include "FORMAT/GQ >= $MIN_GQ & QUAL >= $cut" "$W/$mt.bcf"
+done
+parts=("$W/snp.qual.vcf" "$W/indel.qual.vcf")
+if [ -n "$EXTRA" ] && [ -s "$EXTRA" ]; then
+    # the extra sites, genotype 0/1, under the same header; sites already filtered in are left out
+    bcftools query -f '%CHROM\t%POS\t%REF\t%ALT\n' "$W/snp.qual.vcf" "$W/indel.qual.vcf" | sort -u > "$W/have"
+    (bcftools view -h "$W/snp.qual.vcf"
+     sort -k2,2n "$EXTRA" | awk -F'\t' 'NR == FNR { have[$0] = 1; next }
+         !($0 in have) { printf "%s\t%s\t.\t%s\t%s\t.\t.\t.\tGT\t0/1\n", $1, $2, $3, $4 }' "$W/have" -) > "$W/extra.vcf"
+    parts+=("$W/extra.vcf")
+    echo "extra sites: $(grep -vc '^#' "$W/extra.vcf" || true)" >> "$W/filters.log"
+fi
+(bcftools concat "${parts[@]}" | bcftools sort \
+    | bcftools norm --multiallelics +both --do-not-normalize -Oz -o "$W/for_phasing.vcf.gz") > "$W/prepare.log" 2>&1
+tabix -p vcf "$W/for_phasing.vcf.gz"
+eagle --vcfTarget "$W/for_phasing.vcf.gz" --vcfRef "$panel" --geneticMapFile "$GMAP" \
+    --vcfOutFormat v --outPrefix "$W/phased" > "$W/eagle.log" 2>&1 \
+    || { tail -20 "$W/eagle.log" >&2; die "eagle failed on $CHROM"; }
+(printf '#chr\tpos\trefnt\taltnt\tphasedgt\n'
+ bcftools query -f '%CHROM\t%POS\t%REF\t%ALT[\t%GT]\n' "$W/phased.vcf") | bgzip -c > "$OUT.part"
+mv "$OUT.part" "$OUT"
+tabix -f -s 1 -b 2 -e 2 -S 1 "$OUT"
+echo "scantk-phase: $CHROM: $(($(gzip -dc "$OUT" | wc -l) - 1)) phased sites; $(tr '\n' ';' < "$W/filters.log")" >&2
