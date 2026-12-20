@@ -61,6 +61,7 @@ int parse_sample(rec_t *r)
     r->parsed_sample = 1;
     r->gt = NULL;
     r->ad_n = r->ad1_n = 0;
+    r->dp = r->dp1 = -1;
     char *keys = r->f[8], *vals = r->f[9];
     char *nl = strchr(vals, '\n');
     if (nl) *nl = '\0';
@@ -71,6 +72,8 @@ int parse_sample(rec_t *r)
         if (strcmp(keys, "GT") == 0) r->gt = vals;
         else if (strcmp(keys, "AD") == 0) r->ad_n = parse_ints(vals, r->ad, MAX_ALT + 1);
         else if (strcmp(keys, "AD_MMQ1") == 0) r->ad1_n = parse_ints(vals, r->ad1, MAX_ALT + 1);
+        else if (strcmp(keys, "DP") == 0) r->dp = (*vals >= '0' && *vals <= '9') ? atoi(vals) : -1;
+        else if (strcmp(keys, "DP_MMQ1") == 0) r->dp1 = (*vals >= '0' && *vals <= '9') ? atoi(vals) : -1;
         keys = kc ? kc + 1 : NULL;
         vals = vc ? vc + 1 : NULL;
     }

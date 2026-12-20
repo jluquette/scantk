@@ -22,6 +22,7 @@ typedef struct {
     char *gt;
     int ad[MAX_ALT + 1], ad_n;
     int ad1[MAX_ALT + 1], ad1_n;   /* AD_MMQ1 */
+    int dp, dp1;                   /* DP, DP_MMQ1; -1 if absent */
     char altbuf[1024];
 } rec_t;
 

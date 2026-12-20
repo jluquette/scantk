@@ -6,6 +6,12 @@
  *   reads.cram(.crai), manifest.json   the cell's reads, exactly as scantk crev make keeps them
  *   hc/NAME(.tbi)                      each GVCF given, as it is (NAME: its file name)
  *   evidence.tsv.gz(.tbi)              the pileup evidence table (below)
+ *   stats/noise.tsv.gz                 background: <NON_REF> reads at reference-block positions
+ *   stats/germline.tsv.gz              background: the cell at the bulk's variant sites (--bulk)
+ *
+ * The background tables (pack_bg.h) are counted while the GVCFs are read, genome-wide, so that
+ * collate's region jobs need no minimum region size to learn what noise and germline variants
+ * look like in each cell. With --bulk, noise leaves out positions near the bulk's variant sites.
  *
  * The evidence table holds the alleles the cell's reads show that its GVCF does not name.
  * Per-cell hc does not always make an allele from a cell's alt reads; they then only count
@@ -46,6 +52,7 @@
 
 #include "crev_build.h"
 #include "gvcf_pile.h"
+#include "pack_bg.h"
 #include "tools.h"
 
 #define TOOL "pack"
@@ -80,6 +87,11 @@ typedef struct {
     BGZF *ev; char *ev_path;
     long long n_pos, n_rows, n_snv, n_indel, n_in_gvcf;
     const char **gvcf_paths; int ngvcf;
+    /* background tables */
+    const char *ref_path;
+    char **bulks; int nbulk;
+    bgacc_t bg;
+    char *noise_path, *germ_path;
 } pack_t;
 
 static void usage(FILE *f)
@@ -96,6 +108,9 @@ static void usage(FILE *f)
         "  -o, --output FILE        the CREV file to write; written whole, then renamed into place\n"
         "  -@, --threads INT        threads: GVCF readers, and htslib's for the reads [0: one reader]\n"
         "  -s, --scheme NAME        base qualities in the CREV: K (unchanged), W0 or W (see crev make) [K]\n"
+        "  -b, --bulk FILE          the individual's bulk CREV (scantk bulk); repeatable. For the\n"
+        "                           background tables: noise leaves out positions near the bulks'\n"
+        "                           variant sites, and the germline table counts the cell at them\n"
         "      --pileup-min-alt INT positions with at least this many <NON_REF> reads are piled up,\n"
         "                           and alleles with at least this many reads are kept [2]\n"
         "      --partial            do not require whole chromosomes (for tests)\n");
@@ -132,6 +147,12 @@ static int scan_job(pack_t *P, job_t *j)
     long long expect = 1, prevpos = -1;
     kstring_t prev = {0};
     int ret = 0;
+    bgscan_t bs; bgacc_t acc;
+    memset(&bs, 0, sizeof bs);
+    bs.chrom = j->chrom;
+    if (bg_acc_init(&acc) < 0 || !(bs.fai = fai_load(P->ref_path))) { tool_err(TOOL, "cannot start the background tables"); bg_acc_free(&acc); return -1; }
+    if (P->nbulk && bg_load_bulk(TOOL, P->bulks, P->nbulk, j->chrom, &bs.S) < 0) { bg_scan_free(&bs); bg_acc_free(&acc); return -1; }
+    acc.n_bulk_sites = (long long)bs.S.n;
     for (int k = 0; k < j->nparts && ret == 0; k++) {
         gvcf_t g;
         if (gvcf_open(&g, TOOL, j->parts[k].path, j->chrom, 0) < 0) { gvcf_close(&g); ret = -1; break; }
@@ -145,11 +166,12 @@ static int scan_job(pack_t *P, job_t *j)
                 ret = -1; break;
             }
             expect = x->pos + 1;
+            parse_sample(x);
+            if (bg_record(&bs, &acc, x) < 0) { ret = -1; break; }
             if (!(x->n_alt == 1 && x->nonref == 0)) {   /* a call: remember its alleles for pos+1 */
                 prev.l = 0; ksprintf(&prev, "%s\t%s", x->f[3], x->f[4]); prevpos = x->pos;
                 continue;
             }
-            parse_sample(x);
             if (x->ad_n >= 2 && x->ad[1] >= P->pmin) {
                 trigs_t *T = &j->T;
                 if (T->n == T->m) {
@@ -175,6 +197,8 @@ static int scan_job(pack_t *P, job_t *j)
         ret = -1;
     }
     free(prev.s);
+    if (ret == 0) { pthread_mutex_lock(&P->mu); bg_acc_add(&P->bg, &acc); pthread_mutex_unlock(&P->mu); }
+    bg_acc_free(&acc); bg_scan_free(&bs);
     return ret;
 }
 
@@ -345,7 +369,14 @@ static int on_done(void *ctx, const sam_hdr_t *hdr, kstring_t *m)
         kputc(']', m);
     }
     ksprintf(m, "}, \"evidence\": {\"member\": \"evidence.tsv.gz\", \"positions\": %lld, \"rows\": %lld, \"snv\": %lld, "
-             "\"indel\": %lld, \"left_out_in_gvcf\": %lld}},\n", P->n_pos, P->n_rows, P->n_snv, P->n_indel, P->n_in_gvcf);
+             "\"indel\": %lld, \"left_out_in_gvcf\": %lld}", P->n_pos, P->n_rows, P->n_snv, P->n_indel, P->n_in_gvcf);
+    if (bg_write(TOOL, &P->bg, P->noise_path, P->nbulk ? P->germ_path : NULL) < 0) return -1;
+    ksprintf(m, ", \"background\": {\"noise\": \"stats/noise.tsv.gz\", \"germline\": %s, \"bulks\": [",
+             P->nbulk ? "\"stats/germline.tsv.gz\"" : "null");
+    for (int i = 0; i < P->nbulk; i++) ksprintf(m, "%s\"%s\"", i ? ", " : "", base_name(P->bulks[i]));
+    ksprintf(m, "], \"exclusion_bp\": %d, \"reference_block_positions\": %lld, \"excluded_near_bulk_sites\": %lld, "
+             "\"no_context\": %lld, \"bulk_sites\": %lld, \"germline_sites\": %lld, \"germline_unresolved\": %lld, " BG_BINS_JSON "}},\n",
+             P->nbulk ? BG_EXCLUDE_BP : 0, P->bg.n_block, P->bg.n_excluded, P->bg.n_noctx, P->bg.n_bulk_sites, P->bg.n_germ, P->bg.n_germ_unresolved);
     return 0;
 }
 
@@ -356,6 +387,8 @@ static int add_members(void *ctx, crev_zip *z)
     int ret = 0;
     ksprintf(&a, "%s.tbi", P->ev_path);
     if (crev_zip_add_file(z, "evidence.tsv.gz", P->ev_path) < 0 || crev_zip_add_file(z, "evidence.tsv.gz.tbi", a.s) < 0) ret = -1;
+    if (ret == 0 && crev_zip_add_file(z, "stats/noise.tsv.gz", P->noise_path) < 0) ret = -1;
+    if (ret == 0 && P->nbulk && crev_zip_add_file(z, "stats/germline.tsv.gz", P->germ_path) < 0) ret = -1;
     for (int i = 0; i < P->ngvcf && ret == 0; i++) {
         a.l = 0; b.l = 0;
         ksprintf(&a, "hc/%s", base_name(P->gvcf_paths[i]));
@@ -370,12 +403,12 @@ static int add_members(void *ctx, crev_zip *z)
 
 int pack_main(int argc, char **argv)
 {
-    enum { OPT_PMIN = 1, OPT_PARTIAL };
+    enum { OPT_PMIN = 1, OPT_PARTIAL };   /* -b: --bulk */
     static const struct option lopts[] = {
         {"reference", required_argument, NULL, 'T'}, {"gvcf", required_argument, NULL, 'g'},
         {"output", required_argument, NULL, 'o'}, {"threads", required_argument, NULL, '@'},
         {"scheme", required_argument, NULL, 's'}, {"pileup-min-alt", required_argument, NULL, OPT_PMIN},
-        {"partial", no_argument, NULL, OPT_PARTIAL}, {"help", no_argument, NULL, 'h'}, {NULL, 0, NULL, 0}
+        {"partial", no_argument, NULL, OPT_PARTIAL}, {"bulk", required_argument, NULL, 'b'}, {"help", no_argument, NULL, 'h'}, {NULL, 0, NULL, 0}
     };
     const char *ref = NULL, *out = NULL;
     int threads = 0, scheme = 0, c;
@@ -383,10 +416,12 @@ int pack_main(int argc, char **argv)
     memset(&P, 0, sizeof P);
     P.pmin = 2;
     P.gvcf_paths = calloc((size_t)argc, sizeof *P.gvcf_paths);
-    while ((c = getopt_long(argc, argv, "T:g:o:@:s:h", lopts, NULL)) >= 0) {
+    P.bulks = calloc((size_t)argc, sizeof *P.bulks);
+    while ((c = getopt_long(argc, argv, "T:g:o:@:s:b:h", lopts, NULL)) >= 0) {
         switch (c) {
         case 'T': ref = optarg; break;
         case 'g': P.gvcf_paths[P.ngvcf++] = optarg; break;
+        case 'b': P.bulks[P.nbulk++] = optarg; break;
         case 'o': out = optarg; break;
         case '@': threads = atoi(optarg); break;
         case 's':
@@ -397,11 +432,11 @@ int pack_main(int argc, char **argv)
             break;
         case OPT_PMIN: P.pmin = atoi(optarg); if (P.pmin < 1) { tool_err(TOOL, "--pileup-min-alt must be at least 1"); return 2; } break;
         case OPT_PARTIAL: P.partial = 1; break;
-        case 'h': usage(stdout); free(P.gvcf_paths); return 0;
-        default: usage(stderr); free(P.gvcf_paths); return 2;
+        case 'h': usage(stdout); free(P.gvcf_paths); free(P.bulks); return 0;
+        default: usage(stderr); free(P.gvcf_paths); free(P.bulks); return 2;
         }
     }
-    if (!ref || !out || !P.ngvcf || optind != argc - 1) { usage(stderr); free(P.gvcf_paths); return 2; }
+    if (!ref || !out || !P.ngvcf || optind != argc - 1) { usage(stderr); free(P.gvcf_paths); free(P.bulks); return 2; }
     const char *in = argv[optind];
     int ret = 1, nworkers = threads > 0 ? threads : 1, started = 0;
     pthread_t *th = NULL;
@@ -474,6 +509,14 @@ int pack_main(int argc, char **argv)
         for (int k = 0; k < P.nj; k++) qsort(P.J[k].parts, (size_t)P.J[k].nparts, sizeof *P.J[k].parts, part_cmp);
     }
     if (!(P.fai = fai_load(ref))) { tool_err(TOOL, "cannot load the index of %s", ref); goto done; }
+    P.ref_path = ref;
+    if (bg_acc_init(&P.bg) < 0) { tool_err(TOOL, "out of memory"); goto done; }
+    {
+        kstring_t t = {0};
+        ksprintf(&t, "%s.tmp.noise.tsv.gz", out); P.noise_path = t.s;
+        t.s = NULL; t.l = t.m = 0;
+        ksprintf(&t, "%s.tmp.germline.tsv.gz", out); P.germ_path = t.s;
+    }
     ksprintf(&evp, "%s.tmp.evidence.tsv.gz", out);
     P.ev_path = evp.s;
     if (!(P.ev = bgzf_open(P.ev_path, "w"))) { tool_err(TOOL, "cannot create %s", P.ev_path); goto done; }
@@ -516,6 +559,10 @@ int pack_main(int argc, char **argv)
         }
         free(j->T.v); free(j->pv); free(j->parts); free(j->chrom);
     }
+    if (P.noise_path) unlink(P.noise_path);
+    if (P.germ_path) unlink(P.germ_path);
+    free(P.noise_path); free(P.germ_path); free(P.bulks);
+    bg_acc_free(&P.bg);
     if (th) { pthread_mutex_destroy(&P.mu); pthread_cond_destroy(&P.cv); }
     free(th); free(P.J); free(P.tid2job); free(P.gvcf_paths); free(evp.s);
     if (P.fai) fai_destroy(P.fai);
