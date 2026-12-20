@@ -1300,3 +1300,32 @@ Test: Gonzalez-Pena bulk, 22:20-30 Mb, from the existing bulk GVCF: 34 s (Genoty
 Eagle, CREV add), 10,699 phased hSNPs; QUAL cutoffs SNV 122.64, indel 69.25. Comparison with the
 pipeline's phasing (joint QUAL, so the set will differ) waits for the P8 full SCAN2 run on these
 samples. The bulk CREV for chr22 (K scheme) took 9 s to make, 112 MB.
+
+### P3: pass 1 tables from the GVCFs, not a new pass over the reads (2026-12-19, decided while Joe was away)
+The per-base GVCF that hc already writes has, at every position, HC's own counts: the allele's
+AD where HC called it, and AD[REF] / AD[<NON_REF>] (reads with any other base) elsewhere, from the
+reads HC keeps (MAPQ 60, base quality 10), in active regions and out of them. That is D2's
+"HC's AD in active regions, pileup counts with HC read filters elsewhere". So pass 1 needs no
+extra Java pass: `scantk hc-sites` (C) merge-joins the cell's and the bulk's GVCFs by position
+(exactly one record per position in BP_RESOLUTION) with the bulk's phased table.
+
+Check on Lodato 4643 neuron3 (t4643_tiny_scantk_modern, 22:30-32.5 Mb), training hSNPs:
+GVCF counts = legacy joint-HC counts at 700/918 (76%); combine's rescored counts = legacy at
+742/916 (81%); GVCF = combine at 840/922. Differences are a read or two. Good enough for a
+high-sensitivity first pass that combine refines.
+
+Rows: every phased hSNP (all of them, D2) and every allele the cell's GVCF calls with >= 1 alt
+read. Columns: chr pos dbsnp refnt altnt muttype sc.gt scref scalt sc.allele bulk.gt bref balt
+balt.lowmq (bulk AD_MMQ1) bulk.allele bulk.indel.near (largest bulk indel alt count within 10 bp:
+Joe's concern about indel naming between cell and bulk) phased.gt training.site. Sub-allele
+counts: sc.allele / bulk.allele = 0 when <NON_REF> stood in for the allele.
+PTA C2 22:20-30 Mb: 14 s, 16 MB; 10,699 hSNP rows + 10,732 cell alleles.
+
+CIGAR counts: count-cigars (C) at the rows. The bulk's counts at hSNPs are the same for every cell,
+so `scantk bulk` stores them (bulk/CHROM.cigars.tsv.gz); a cell then needs the bulk's reads only at
+its own alleles (a few thousand sites, 0.65 ms each from the bulk CREV), not a second HC (D1).
+Any CREV member opens in htslib as crev:F!/M##idx##crev:F!/M.tbi.
+
+Data note for Joe: the Gonzalez-Pena bulk is single-end; SCAN2's count_cigars.py (and ours) counts
+only paired reads, so the bulk's CIGAR counts are all 0 for that bulk, in full SCAN2 too.
+Not in pass 1 yet: mutsig channels (only the MDA indel artifact test uses them) and panel columns.

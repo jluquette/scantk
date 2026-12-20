@@ -19,6 +19,8 @@
 #        hc/CHROM.g.vcf.gz(.tbi)            the GVCF
 #        bulk/CHROM.genotyped.vcf.gz(.tbi)  GenotypeGVCFs' output
 #        bulk/CHROM.phased.tsv.gz(.tbi)     chr pos refnt altnt phasedgt (as phase_info.tab.gz)
+#        bulk/CHROM.cigars.tsv.gz(.tbi)     the bulk's CIGAR counts at those hSNPs (count-cigars),
+#                                           the same for every cell (not with --gvcf alone: needs -I)
 #
 # Whole chromosomes are the unit: the AB model is fit per chromosome, and phasing and the QUAL
 # cutoff are chromosome-wide, so splitting a chromosome changes the results. A sub-chromosome
@@ -127,12 +129,20 @@ for L in "${CHROMS[@]}"; do
      bcftools query -f '%CHROM\t%POS\t%REF\t%ALT[\t%GT]\n' "$W/phased.vcf") | bgzip -c > "$W/phased.tsv.gz"
     tabix -s 1 -b 2 -e 2 -S 1 "$W/phased.tsv.gz"
     tabix -f -p vcf "$W/genotyped.vcf.gz" 2> /dev/null || true
+    cig=()
+    if [ -n "$BAM" ]; then
+        "$SCANTK" count-cigars -T "$REF" "$BAM" "$W/phased.tsv.gz" "$W/cigars.tsv"
+        bgzip -c "$W/cigars.tsv" > "$W/cigars.tsv.gz"
+        tabix -s 1 -b 2 -e 2 -S 1 "$W/cigars.tsv.gz"
+        cig=("bulk/$tag.cigars.tsv.gz=$W/cigars.tsv.gz" "bulk/$tag.cigars.tsv.gz.tbi=$W/cigars.tsv.gz.tbi")
+    fi
 
     # 5. Into the bulk's CREV.
     "$SCANTK" crev add --wait "$WAIT" "$CREV" \
         "hc/$tag.g.vcf.gz=$W/g.vcf.gz" "hc/$tag.g.vcf.gz.tbi=$W/g.vcf.gz.tbi" \
         "bulk/$tag.genotyped.vcf.gz=$W/genotyped.vcf.gz" "bulk/$tag.genotyped.vcf.gz.tbi=$W/genotyped.vcf.gz.tbi" \
-        "bulk/$tag.phased.tsv.gz=$W/phased.tsv.gz" "bulk/$tag.phased.tsv.gz.tbi=$W/phased.tsv.gz.tbi"
+        "bulk/$tag.phased.tsv.gz=$W/phased.tsv.gz" "bulk/$tag.phased.tsv.gz.tbi=$W/phased.tsv.gz.tbi" \
+        ${cig[@]+"${cig[@]}"}
     n=$(($(gzip -dc "$W/phased.tsv.gz" | wc -l) - 1))
     echo "scantk bulk: $L: $n phased hSNPs; $(cat "$W/filters.log" | tr '\n' ';') added to $CREV" >&2
     if [ -n "$KEEP" ]; then mkdir -p "$KEEP/$tag" && cp -R "$W"/. "$KEEP/$tag/"; fi

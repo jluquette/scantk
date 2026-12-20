@@ -9,6 +9,7 @@
 #   scantk crev url FILE.crev       print the crev: URL htslib programs read
 #   scantk crev htspath             print an HTS_PATH that loads the crev: plugin
 #   scantk count-cigars ...         SCAN2's count_cigars.py, reading CREVs too
+#   scantk hc-sites ...             pass 1 of rough calling: the cell's site table from the GVCFs
 #   scantk gatk TOOL ARGS...        any GATK tool, reading crev: inputs too
 #   scantk version
 #   scantk help
@@ -120,9 +121,9 @@ case $cmd in
                 echo "$ROOT/build:${HTS_PATH:-}" ;;
             *) die "usage: scantk crev make|info|add|recover|url|htspath ..." ;;
         esac ;;
-    count-cigars)
+    count-cigars|hc-sites)
         [ -x "$ROOT/build/scantk-tools" ] || die "$ROOT/build/scantk-tools not built: run 'make' in $ROOT"
-        exec "$ROOT/build/scantk-tools" count-cigars "$@" ;;
+        exec "$ROOT/build/scantk-tools" "$cmd" "$@" ;;
     gatk)  # any GATK tool, with scantk's jar on the class path so it reads crev: inputs
         [ $# -ge 1 ] || die "usage: scantk gatk TOOL [--java-options \"...\"] ARGS..."
         tool=$1; shift
