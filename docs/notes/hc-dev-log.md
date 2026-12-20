@@ -1725,3 +1725,25 @@ panel, so call_mutations' rule (max unique.cells <= 2) suppresses all indels. co
 + bulk with alt reads is kept as run.unique.cells (not a panel; for later). Whole chr22 (p8test/w22d/v2): SNV calls
 unchanged (C2 29, C1 2); indels 10 -> 0 for C2, 0 for C1, as fixed SCAN2; indel burden rows ncalls 0, burden NA/0/0
 (SCAN2: NaN/0/0).
+
+## C-a and bulk rescoring (2026-12-20)
+
+Goal set by Joe: match old SCAN2 output as closely as possible with a pipeline that scales to 1000s of cells;
+improvements over SCAN2 are tabled (Feature requests: "Improve assembly evidence at questionable loci").
+
+C-a (p8test/ca; GATK 4.6.2 jar now kept in /Users/jluquette/claude/envs/gatk-4.6.2.0, env-scan2orig's copy was
+purged). At the 6 sites where SCAN2's bulk had alt reads and ours had none: GATK on the bulk alone calls nothing;
+the bulk alone forced to the cell alleles (--alleles) gives exactly the joint (bulk+C2+C1) bulk AD, which equals
+the baseline's. At 22:24930919 the raw bulk BAM has no T base; GATK's 3 alt reads end in the 20-T run just
+before the site (two with a soft-clipped T, one with no base there).
+
+Rescoring (p8test/brescore): GATK on the bulk alone, forced to every C2/C1 catalog allele in 22:20-30 Mb, at
+MAPQ 60 (bref/balt/bulk.gt) and MAPQ 1 (balt.lowmq); bulk columns and tests recomputed as hc_score.c.
+- Agreement of "bulk has alt reads" with SCAN2 at SCAN2 bulk 0/0 sites, pileup -> rescored: C2 SNV 98.25 -> 98.46%,
+  C2 indel 75.4 -> 88.8%, C1 SNV 99.74 -> 99.48%, C1 indel 89.8 -> 96.0%. Taking the larger of the two counts is
+  worse for indels. The rest is joint calling with the cells' haplotypes (bulk-alone forcing misses some
+  single alt reads next to other variants, which the pileup and SCAN2 both count).
+- Calls (whole chr22, 20-30 Mb patched): C2 loses exactly 22:24930919 (SCAN2 rejects it), nothing else changes;
+  C1 unchanged. Rescoring only indels changes no calls (indels are suppressed without a panel).
+- Cost: 34 CPU-min per 10 Mb for both passes, under 0.9 GB per 1 Mb job. With -L windows of +-150 bp around the
+  catalog sites (0.25 Mb of 1 Mb), the counts are identical at all 1,251 sites and CPU drops 35 s -> 23 s.
