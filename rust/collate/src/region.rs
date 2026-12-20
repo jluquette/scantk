@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use crate::block::{Block, NA};
-use crate::ffi::{self, indexed_url, zip_list, zip_read, BgzfWriter, Fasta, Tbx, ZipWriter, R, TARGETED_COLS};
+use crate::ffi::{self, depth_read, indexed_url, member_url, zip_list, zip_read, BgzfWriter, Fasta, Tbx, ZipWriter, R, TARGETED_COLS};
 use crate::gvcf::{self, is_real, normalize, Key};
 use crate::json::J;
 use crate::noise::{self, Model};
@@ -60,7 +60,9 @@ pub struct Opts {
     pub calibrate: Option<(u32, String)>,
 }
 
-struct Sample { path: String, role: &'static str, name: String, gvcfs: Vec<String>, evidence: Option<String>, size: u64, manifest_sha: String }
+struct Sample { path: String, role: &'static str, name: String, gvcfs: Vec<String>, evidence: Option<String>, size: u64, manifest_sha: String,
+                /// contigs with a depth track (depth/CHROM.u16.gz, made by crev make and pack); None: no tracks
+                depth: Option<HashSet<String>> }
 
 #[derive(Clone, Copy)]
 struct Counts { dp: u32, dp1: u32, refc: u32, alt: u32, ref1: u32, alt1: u32 }
@@ -89,7 +91,11 @@ fn open_sample(path: &str, role: &'static str) -> R<Sample> {
     }
     let size = std::fs::metadata(path).map_err(|e| format!("{}: {}", path, e))?.len();
     let manifest_sha = sha256::hex(&zip_read(path, "manifest.json")?);
-    Ok(Sample { path: path.into(), role, name, gvcfs, evidence, size, manifest_sha })
+    let tracks: HashSet<String> = members.iter()
+        .filter_map(|m| m.strip_prefix("depth/").and_then(|c| c.strip_suffix(".u16.gz")))
+        .filter(|c| have.contains(format!("depth/{}.u16.gz.gzi", c).as_str())).map(|c| c.to_string()).collect();
+    let depth = if tracks.is_empty() { None } else { Some(tracks) };
+    Ok(Sample { path: path.into(), role, name, gvcfs, evidence, size, manifest_sha, depth })
 }
 
 /// The reference around the region: base(pos) for pos in [beg, beg + len).
@@ -139,21 +145,36 @@ const CHUNK: usize = 1 << 16;
 /// Pass 1: the alleles a sample's GVCF calls in the region, with their counts, and its evidence
 /// rows; for a cell, its part of the screen's sums.
 /// The depth profile (for burdens, as r-scan2's digest_depth_profile): a bulk's pass 1 records its
-/// DP at every position of the region (bulks summed); a cell's pass 1 then tallies (cell DP, bulk DP),
-/// each clamped to DP_CLAMP, over the region's positions. A position without a record has DP 0.
+/// depth at every position of the region (bulks summed); a cell's pass 1 then tallies (cell depth,
+/// bulk depth), each clamped to DP_CLAMP, over the region's positions. The depth is the CREV's depth
+/// track (SCAN2's samtools depth rules; a contig without a track has depth 0) when every sample has
+/// tracks (`tracks`), else GVCF DP (a position without a record has DP 0).
 pub const DP_CLAMP: u32 = 500;
 pub enum DepthMode<'a> { Record(&'a Mutex<Vec<u16>>), Tally(&'a [u16]), Off }
 pub type DepthHist = HashMap<(u16, u16), u64>;
 
 /// `q` is the region plus the position after it: an indel's test takes the larger of the tests at
 /// its anchor and the next position, so a region's last site needs the next region's first position.
-fn pass1(s: &Sample, reg: &Region, q: &Region, seq: &Seq, model: Option<&Model>, screen: &Mutex<Screen>, dm: DepthMode)
+fn pass1(s: &Sample, reg: &Region, q: &Region, seq: &Seq, model: Option<&Model>, screen: &Mutex<Screen>, dm: DepthMode, tracks: bool)
          -> R<(HashMap<Key, Counts>, HashMap<Key, (u32, u32)>, Vec<(u32, u32)>, Option<DepthHist>)> {
     let rlen = (reg.end - reg.start + 1) as usize;
     let mut rec: Vec<u16> = if matches!(dm, DepthMode::Record(_)) { vec![0; rlen] } else { vec![] };
     let mut hist: DepthHist = HashMap::new();
     let mut seen_b = vec![0u64; DP_CLAMP as usize + 1];
     let clamp = |d: u32| d.min(DP_CLAMP) as u16;
+    let track: Option<Vec<u16>> = if tracks && !matches!(dm, DepthMode::Off) {
+        Some(match &s.depth {
+            Some(c) if c.contains(&reg.chrom) => depth_read(&member_url(&s.path, &format!("depth/{}.u16.gz", reg.chrom)), reg.start, reg.end)?,
+            _ => vec![0; rlen],
+        })
+    } else { None };
+    if let Some(t) = &track {
+        match dm {
+            DepthMode::Record(_) => for (x, y) in rec.iter_mut().zip(t) { *x = clamp(*y as u32); },
+            DepthMode::Tally(b) => for (c, bd) in t.iter().zip(b) { *hist.entry((clamp(*c as u32), *bd)).or_insert(0) += 1; },
+            DepthMode::Off => {}
+        }
+    }
     let mut named = HashMap::new();
     let mut spans = Vec::new();   // every called allele's span, also of those outside the region
     let mut fc = (Vec::new(), 0, 0);
@@ -169,7 +190,7 @@ fn pass1(s: &Sample, reg: &Region, q: &Region, seq: &Seq, model: Option<&Model>,
         let mut t = Tbx::open(&indexed_url(&s.path, g))?;
         if !t.query(&q.query())? { continue; }
         while let Some(line) = t.next()? {
-            if !matches!(dm, DepthMode::Off) {
+            if track.is_none() && !matches!(dm, DepthMode::Off) {
                 if let Some(x) = quick(line, &mut fc) {
                     if reg.has(x.pos) {
                         let off = (x.pos - reg.start) as usize;
@@ -221,6 +242,7 @@ fn pass1(s: &Sample, reg: &Region, q: &Region, seq: &Seq, model: Option<&Model>,
             for (x, y) in g.iter_mut().zip(&rec) { *x = (*x as u32 + *y as u32).min(DP_CLAMP) as u16; }
             None
         }
+        DepthMode::Tally(_) if track.is_some() => Some(hist),
         DepthMode::Tally(b) => {
             // positions without a record in the cell: cell DP 0
             let mut tot = vec![0u64; DP_CLAMP as usize + 1];
@@ -347,15 +369,16 @@ pub fn run(o: &Opts) -> R<()> {
     let rlen = (q.end - q.start + 1) as usize;
     let screen = Mutex::new(Screen { start: reg.start, k: vec![0; rlen], mu: vec![0.0; rlen] });
     // bulks first: their depths at every position, for the cells' depth profiles
+    let tracks = samples.iter().all(|s| s.depth.is_some());
     let bulk_dp = Mutex::new(vec![0u16; (reg.end - reg.start + 1) as usize]);
     let bi: Vec<usize> = (0..samples.len()).filter(|&i| samples[i].role == "bulk").collect();
     let ci: Vec<usize> = (0..samples.len()).filter(|&i| samples[i].role != "bulk").collect();
     let pb: Vec<_> = par_map(bi.len(), o.threads, |j| pass1(&samples[bi[j]], &reg, &q, &seq, models[bi[j]].as_ref(), &screen,
-        DepthMode::Record(&bulk_dp))).into_iter().collect::<R<Vec<_>>>()?;
+        DepthMode::Record(&bulk_dp), tracks)).into_iter().collect::<R<Vec<_>>>()?;
     let bulk_dp = bulk_dp.into_inner().unwrap();
     let has_bulk = !bi.is_empty();
     let pc: Vec<_> = par_map(ci.len(), o.threads, |j| pass1(&samples[ci[j]], &reg, &q, &seq, models[ci[j]].as_ref(), &screen,
-        if has_bulk { DepthMode::Tally(&bulk_dp) } else { DepthMode::Off })).into_iter().collect::<R<Vec<_>>>()?;
+        if has_bulk { DepthMode::Tally(&bulk_dp) } else { DepthMode::Off }, tracks)).into_iter().collect::<R<Vec<_>>>()?;
     let mut slots: Vec<Option<_>> = (0..samples.len()).map(|_| None).collect();
     for (j, x) in pb.into_iter().enumerate() { slots[bi[j]] = Some(x); }
     for (j, x) in pc.into_iter().enumerate() { slots[ci[j]] = Some(x); }
@@ -573,7 +596,8 @@ pub fn run(o: &Opts) -> R<()> {
                 ("cigars", J::s("cig_*: scantk count-cigars' rules at every catalog site, every sample")), ("indel_reassembly", J::Null), ("panel", J::Null),
                 ("nearmiss", J::obj(vec![("rows", J::n(nearmiss.len() as u64))])),
                 ("bulk_nonref", J::s("bulk alt and alt1 at alleles the bulk's GVCF does not name: at least its <NON_REF> reads there")),
-                ("depth_profile", J::s("depth/CELL.tsv.gz: positions by (cell DP, bulk DP), GVCF DP, clamped at 500; bulks summed")),
+                ("depth_profile", J::s(if tracks { "depth/CELL.tsv.gz: positions by (cell depth, bulk depth), from the CREVs' depth tracks (samtools depth -a --min-MQ 60 --excl-flags UNMAP,SECONDARY,QCFAIL,DUP,SUPPLEMENTARY), clamped at 500; bulks summed" }
+                    else { "depth/CELL.tsv.gz: positions by (cell DP, bulk DP), GVCF DP (a CREV has no depth tracks), clamped at 500; bulks summed" })),
             ])),
         ]).write();
 

@@ -1682,3 +1682,23 @@ bulk CREV reused: 43 jobs, 1,260 s wall at --joblimit 4 (8 cores busy with the 8
 the hand-run ones (body) and the site catalog equals c2cells/whole.collate. Calls: C1 31 SNVs + 1 indel, C2 2 SNVs,
 C7 none (candidates lower than r10's only because of D-n). Fix found: the target rule must sit in the Snakefile
 (as the classic pipeline's call_mutations rule); in the included file Snakemake took the bulk CREV rule as default.
+
+## D-o: exact depth profiles from the reads (2026-12-20, Joe: "calculate the exact depth in pack")
+
+Every CREV now carries per-position depth tracks, counted in crev_build's one pass over the reads (so
+both `crev make`, used for the bulk, and `pack`, for cells, write them): members `depth/CHROM.u16.gz`
+(+ `.gzi`), uint16 little-endian per position from 1 (clamped at 65535), BGZF, seekable by position
+with bgzf_useek. Rules = SCAN2's depth profile: `samtools depth -a --min-MQ 60 --excl-flags
+UNMAP,SECONDARY,QCFAIL,DUP,SUPPLEMENTARY` (M/=/X bases; deletions and skips not counted; overlapping
+mates counted twice, as samtools depth without -s). Manifest key `depth` (rules, reads counted, contigs).
+Decisions: raw u16 rather than delta coding (delta saved only 16%: 9.8 vs 8.2 MB for C2 chr22) because
+raw allows random access; tracks are always written (cost ~1 s per chr22 cell; ~10 MB per chr22 PTA
+cell, about 0.6 GB per genome); collate uses the tracks only when every sample's CREV has them, else
+GVCF DP as before (older CREVs), and says which in the region manifest's depth_profile note.
+
+Checks: the C2 (PTA), C1 (MDA) and bulk (single-end) tracks equal `samtools depth` (samtools 1.25) at all
+51,304,566 chr22 positions. Whole chr22 rerun (p8test/w22d, bulk CREV given the track with crev add): the
+(cell depth, bulk depth) tables are identical to p8base's SCAN2 depth tables for both cells (0 of
+251,001 cells differ; GVCF DP differed in 14,035 / 15,266). Calls unchanged; C2 callable bp q1 and q2-3
+now equal SCAN2's exactly. pack wall time 34 s / 28 s (was ~30 s). tests/collate/check_depth.sh now
+recounts from BAMs with samtools depth (GVCF inputs still use DP); hc_sites.sh uses it: PASS.

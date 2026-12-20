@@ -188,7 +188,7 @@ if [ -x "$ROOT/build/scantk-collate" ]; then
         || { cat clt.log; fail "collate region (all targeted)"; }
     "$ROOT/tests/collate/check_targeted.sh" whole.collate allt.collate ref.fa "$cname=pack.crev" "$bname=bulk.crev" > clttgt.log \
         || { cat clttgt.log; fail "collate: targeted or CIGAR counts disagree with count-cigars or the evidence"; }
-    "$ROOT/tests/collate/check_depth.sh" whole.collate mini 1 $LEN "$cname=cell.g.vcf.gz" bulk.g.vcf.gz > cltdp.log \
+    "$ROOT/tests/collate/check_depth.sh" whole.collate mini 1 $LEN "$cname=cell.bam" bulk.bam > cltdp.log \
         || { cat cltdp.log; fail "collate: the depth profile disagrees with a recount"; }
     clt gather -o mini.json whole.collate 2> gather.log || { cat gather.log; fail "collate gather"; }
     clt view --check whole.collate > /dev/null || fail "collate view --check after gather"

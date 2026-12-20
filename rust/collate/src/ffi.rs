@@ -13,6 +13,7 @@ extern "C" {
     fn sk_bgzf_write(fp: *mut c_void, data: *const c_void, n: usize) -> c_int;
     fn sk_bgzf_read(fp: *mut c_void, data: *mut c_void, n: usize) -> c_long;
     fn sk_bgzf_close(fp: *mut c_void) -> c_int;
+    fn sk_depth_read(url: *const c_char, beg1: c_long, n: usize, out: *mut u16) -> c_int;
     fn sk_zip_list(path: *const c_char) -> *mut c_char;
     fn sk_zip_read(path: *const c_char, member: *const c_char, len: *mut usize) -> *mut c_void;
     fn sk_zip_create(path: *const c_char) -> *mut c_void;
@@ -105,6 +106,16 @@ impl BgzfWriter {
     }
 }
 impl Drop for BgzfWriter { fn drop(&mut self) { if !self.fp.is_null() { unsafe { sk_bgzf_close(self.fp) }; } } }
+
+/// A depth track (scantk's depth/CHROM.u16.gz with its .gzi): positions start..=end (1-based).
+pub fn depth_read(url: &str, start: u32, end: u32) -> R<Vec<u16>> {
+    let n = (end - start + 1) as usize;
+    let mut v = vec![0u16; n];
+    if unsafe { sk_depth_read(cs(url)?.as_ptr(), start as c_long, n, v.as_mut_ptr()) } != 0 {
+        return Err(format!("{}: cannot read positions {}-{} of the depth track", url, start, end));
+    }
+    Ok(v)
+}
 
 /// The whole decompressed contents of a BGZF file or crev: member.
 pub fn bgzf_read_all(path: &str) -> R<Vec<u8>> {

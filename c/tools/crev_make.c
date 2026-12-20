@@ -43,6 +43,7 @@
 
 #include "../crev/zipwrite.h"
 #include "crev_build.h"
+#include "depth_track.h"
 #include "tools.h"
 
 static void usage(FILE *f)
@@ -250,6 +251,8 @@ int crev_build(const crev_build_t *o)
     long long n[N_COUNTS] = {0};
     htsThreadPool pool = {NULL, 0};
     refcache rc = {NULL, -1, NULL, 0};
+    dtrack_t dt;
+    dtrack_init(&dt, T, out);
     if (sch != SCHEME_K && !(rc.fai = fai_load(ref))) {
         tool_err(T, "cannot load the index of reference %s", ref); return 1;
     }
@@ -272,6 +275,7 @@ int crev_build(const crev_build_t *o)
     while ((r = sam_read1(fin, hdr, b)) >= 0) {
         n[N_INPUT]++;
         if (o->on_read && o->on_read(o->ctx, hdr, b) < 0) goto done;
+        if (dtrack_read(&dt, hdr, b) < 0) goto done;
         uint16_t f = b->core.flag;
         int drop = (f & BAM_FUNMAP) ? N_UNMAPPED : (f & BAM_FSECONDARY) ? N_SECONDARY
                  : (f & BAM_FQCFAIL) ? N_QCFAIL : (f & BAM_FDUP) ? N_DUP
@@ -308,6 +312,8 @@ int crev_build(const crev_build_t *o)
     }
     if (r < -1) { tool_err(T, "error reading %s (record %lld)", in, n[N_INPUT] + 1); goto done; }
     if (o->on_done && o->on_done(o->ctx, hdr, &manifest_extra) < 0) goto done;
+    if (dtrack_finish(&dt) < 0) goto done;
+    dtrack_manifest(&dt, &manifest_extra);
     if (sam_close(fout) < 0) { fout = NULL; tool_err(T, "cannot finish %s", tmp_cram.s); goto done; }
     fout = NULL;
     if (sam_index_build3(tmp_cram.s, tmp_crai.s, 0, threads) < 0) {
@@ -354,6 +360,7 @@ int crev_build(const crev_build_t *o)
     if (!z) { tool_err(T, "cannot create %s: %s", tmp_out.s, strerror(errno)); goto done; }
     if (crev_zip_add_bytes(z, "manifest.json", manifest.s, manifest.l) < 0 ||
         (o->add_members && o->add_members(o->ctx, z) < 0) ||
+        dtrack_add_members(&dt, z) < 0 ||
         crev_zip_add_file(z, "reads.cram.crai", tmp_crai.s) < 0 ||
         crev_zip_add_file(z, "reads.cram", tmp_cram.s) < 0) {
         tool_err(T, "cannot write %s: %s", tmp_out.s, strerror(errno));
@@ -372,6 +379,7 @@ int crev_build(const crev_build_t *o)
     if (hdr) sam_hdr_destroy(hdr);
     bam_destroy1(b);
     bam_destroy1(g);
+    dtrack_free(&dt);
     if (pool.pool) hts_tpool_destroy(pool.pool);
     if (rc.fai) fai_destroy(rc.fai);
     free(rc.seq);

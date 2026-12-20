@@ -4,6 +4,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -81,6 +82,30 @@ int sk_bgzf_write(void *fp, const void *data, size_t n) { return bgzf_write((BGZ
 /* Reads up to n bytes: the count, 0 at the end, -1 on error. */
 long sk_bgzf_read(void *fp, void *data, size_t n) { return (long)bgzf_read((BGZF *)fp, data, n); }
 int sk_bgzf_close(void *fp) { return bgzf_close((BGZF *)fp); }
+
+/* A depth track (scantk's depth/CHROM.u16.gz, see c/tools/depth_track.h): the depths at positions
+ * beg1 .. beg1 + n - 1 (1-based) into out. 0, or -1 if it cannot be read or is too short. */
+int sk_depth_read(const char *url, long beg1, size_t n, uint16_t *out)
+{
+    BGZF *fp = bgzf_open(url, "r");
+    if (!fp) return -1;
+    int ret = -1;
+    if (bgzf_index_load(fp, url, ".gzi") == 0 && bgzf_useek(fp, (off_t)(beg1 - 1) * 2, SEEK_SET) == 0) {
+        size_t want = 2 * n, got = 0;
+        uint8_t *b = (uint8_t *)out;
+        while (got < want) {
+            ssize_t k = bgzf_read(fp, b + got, want - got);
+            if (k <= 0) break;
+            got += (size_t)k;
+        }
+        if (got == want) {
+            for (size_t i = 0; i < n; i++) out[i] = (uint16_t)(b[2 * i] | (b[2 * i + 1] << 8));
+            ret = 0;
+        }
+    }
+    bgzf_close(fp);
+    return ret;
+}
 
 /* Member names of a CREV/zip file, joined with newlines; newly allocated, NULL with errno set on failure. */
 char *sk_zip_list(const char *path)
