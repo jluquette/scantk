@@ -1702,3 +1702,18 @@ Checks: the C2 (PTA), C1 (MDA) and bulk (single-end) tracks equal `samtools dept
 251,001 cells differ; GVCF DP differed in 14,035 / 15,266). Calls unchanged; C2 callable bp q1 and q2-3
 now equal SCAN2's exactly. pack wall time 34 s / 28 s (was ~30 s). tests/collate/check_depth.sh now
 recounts from BAMs with samtools depth (GVCF inputs still use DP); hc_sites.sh uses it: PASS.
+
+## Experiments A and B (2026-12-20; plan doc tab "Expts: Dec 20")
+
+A: p8base2 = p8base with count_cigars.py fixed for single-end reads (copy with times kept, scripts copied with
+times kept, only count_cigars.py new; bulk cigars.tab.gz removed and rebuilt with --forcerun, --rerun-triggers
+mtime): 14 jobs (bulk CIGAR count, pregenotype, excess CIGAR scores, call_mutations, summary), ~2 min. GATK, phasing,
+depth and AB model reused. Needed the scan2-pipe env first on PATH (count_cigars.py uses `/usr/bin/env python`).
+The call_mutations_benchmarks job fails (collect_benchmarks.sh cannot read scan.yaml's analysis with the
+damaged env); timing only, skipped. Bulk CIGAR rows with counts: 63,351 of 63,362 (was 0). Fixed SCAN2: C2 23 SNV
+(was 7), C1 1 SNV (was 0), no indels.
+B (p8base2/compare_B.R, B_differences.tsv): C2 ours 39 (29 SNV, 10 indel) vs 23, 21 shared; C1 2 vs 1, 1 shared.
+Causes: all 10 indels pass only in ours because SCAN2 sets unique.cells 0 without a panel and so suppresses all
+indels, while our refine-genome counts the run's cells + bulk (decision for Joe); 7 SNVs are the FDR prior (same
+lysis pv/beta, na differs up to 7x, all near the 1% cut); 1 SNV + 5 indels need bulk reassembly (C4); 2 SNVs are the
+CIGAR HS cut; 1 C1 SNV has 5 cell alt reads in our GVCF vs 2 in SCAN2's joint calling.
