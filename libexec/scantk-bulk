@@ -18,6 +18,8 @@
 #   5. Adds to the bulk's CREV (scantk crev add):
 #        hc/CHROM.g.vcf.gz(.tbi)            the GVCF
 #        bulk/CHROM.genotyped.vcf.gz(.tbi)  GenotypeGVCFs' output
+#        bulk/CHROM.forced.vcf.gz(.tbi)     its non-reference sites, without genotypes: scantk hc
+#                                           --bulk BULK.crev forces them into each cell's calling
 #        bulk/CHROM.phased.tsv.gz(.tbi)     chr pos refnt altnt phasedgt (as phase_info.tab.gz)
 #        bulk/CHROM.cigars.tsv.gz(.tbi)     the bulk's CIGAR counts at those hSNPs (count-cigars),
 #                                           the same for every cell (not with --gvcf alone: needs -I)
@@ -91,6 +93,10 @@ for L in "${CHROMS[@]}"; do
         -O "$W/genotyped.vcf.gz" > "$W/genotype.log" 2>&1 \
         || { tail -20 "$W/genotype.log" >&2; die "GenotypeGVCFs failed on $L"; }
 
+    # 2b. The bulk's non-reference sites, forced into each cell's calling (scantk hc --bulk).
+    bcftools view --include 'GT="alt"' "$W/genotyped.vcf.gz" | bcftools view --drop-genotypes -Oz -o "$W/forced.vcf.gz"
+    tabix -p vcf "$W/forced.vcf.gz"
+
     # 3. The pipeline's filters (select_analyzable_sites, phasing_prepare_bulk,
     #    phasing_prepare_filter_by_qual).
     bcftools view --trim-alt-alleles --include '(TYPE="snp" | TYPE="indel") & N_ALT=1 & GT != "mis"' \
@@ -141,6 +147,7 @@ for L in "${CHROMS[@]}"; do
     "$SCANTK" crev add --wait "$WAIT" "$CREV" \
         "hc/$tag.g.vcf.gz=$W/g.vcf.gz" "hc/$tag.g.vcf.gz.tbi=$W/g.vcf.gz.tbi" \
         "bulk/$tag.genotyped.vcf.gz=$W/genotyped.vcf.gz" "bulk/$tag.genotyped.vcf.gz.tbi=$W/genotyped.vcf.gz.tbi" \
+        "bulk/$tag.forced.vcf.gz=$W/forced.vcf.gz" "bulk/$tag.forced.vcf.gz.tbi=$W/forced.vcf.gz.tbi" \
         "bulk/$tag.phased.tsv.gz=$W/phased.tsv.gz" "bulk/$tag.phased.tsv.gz.tbi=$W/phased.tsv.gz.tbi" \
         ${cig[@]+"${cig[@]}"}
     n=$(($(gzip -dc "$W/phased.tsv.gz" | wc -l) - 1))

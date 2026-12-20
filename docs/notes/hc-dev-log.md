@@ -1434,3 +1434,9 @@ Non-reference calls: C2 360 new vs 339 lost; MDA 263 new vs 223 lost; equal shar
 (~1/3, nearly all scalt >= 2), median 2-3 alt reads, none SCAN2 filter-pass in either set. Forcing
 re-assembles the neighbourhood and shuffles low-evidence calls without a net gain or loss; no SCAN2
 call is affected. Decision: force all bulk non-reference sites; no narrowing.
+Forcing wired in (task 2): scantk bulk adds bulk/CHROM.forced.vcf.gz(.tbi) (GT="alt" records of
+GenotypeGVCFs' output, genotypes dropped); scantk hc --bulk BULK.crev (repeatable) extracts those
+members for the -L chromosomes (unzip: conda's bcftools does not load the crev: plugin), merges them
+(bcftools concat -a -D) and passes the union to --alleles. 10 Mb check (PTA C2, 22:20-30 Mb): --bulk and
+--bulk twice are byte-identical (non-## lines) to the manual --alleles run with the genotyped file;
+277 s wall each. tests/hc/hc_sites.sh checks the same on the mini chromosome, plus --bulk without -L.

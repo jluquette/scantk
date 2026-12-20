@@ -79,6 +79,23 @@ bgzip -c bulk_cigars.tsv > bulk_cigars.tsv.gz && tabix -s 1 -b 2 -e 2 -S 1 bulk_
 "$ROOT/bin/scantk" crev add bulk.crev hc/mini.g.vcf.gz=bulk.g.vcf.gz hc/mini.g.vcf.gz.tbi=bulk.g.vcf.gz.tbi \
     bulk/mini.phased.tsv.gz=phased.tsv.gz bulk/mini.phased.tsv.gz.tbi=phased.tsv.gz.tbi \
     bulk/mini.cigars.tsv.gz=bulk_cigars.tsv.gz bulk/mini.cigars.tsv.gz.tbi=bulk_cigars.tsv.gz.tbi
+# scantk hc --bulk: the bulk's non-reference sites (as scantk bulk writes them) forced into the cell
+"$ROOT/bin/scantk" gatk GenotypeGVCFs --java-options "-Xmx1g" -R ref.fa -V bulk.g.vcf.gz -O bulk.geno.vcf.gz > geno.log 2>&1 \
+    || { tail -20 geno.log >&2; fail "GenotypeGVCFs on the bulk"; }
+bcftools view --include 'GT="alt"' bulk.geno.vcf.gz | bcftools view --drop-genotypes -Oz -o forced.vcf.gz && tabix -p vcf forced.vcf.gz
+"$ROOT/bin/scantk" crev add bulk.crev bulk/mini.forced.vcf.gz=forced.vcf.gz bulk/mini.forced.vcf.gz.tbi=forced.vcf.gz.tbi
+hc forced_bulk cell.bam -L mini --bulk bulk.crev &
+hc forced_two cell.bam -L mini --bulk bulk.crev --bulk bulk.crev &
+hc forced_manual cell.bam -L mini --alleles forced.vcf.gz &
+wait
+for fv in forced_bulk forced_two; do
+    cmp -s <(gzip -dc $fv.g.vcf.gz | grep -v '^##') <(gzip -dc forced_manual.g.vcf.gz | grep -v '^##') \
+        || fail "scantk hc $fv differs from --alleles with the same sites"
+done
+cmp -s <(gzip -dc forced_bulk.g.vcf.gz | grep -v '^#') <(gzip -dc cell.g.vcf.gz | grep -v '^#') \
+    && fail "forcing the bulk's sites changed nothing (expected new alleles)"
+if "$ROOT/bin/scantk" hc -R ref.fa -I cell.bam --bulk bulk.crev -O x.g.vcf.gz > nol.log 2>&1; then fail "--bulk without -L accepted"; fi
+grep -q "needs -L" nol.log || { cat nol.log; fail "--bulk without -L: wrong message"; }
 cp cell.crev cell2.crev
 nreads() { HTS_PATH=$("$ROOT/bin/scantk" crev htspath) samtools view -c -T ref.fa \
      "crev:$PWD/$1!/reads.cram##idx##crev:$PWD/$1!/reads.cram.crai" 2> /dev/null || echo 0; }

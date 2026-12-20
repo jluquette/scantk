@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # scantk: command dispatcher.
 #
-#   scantk hc [--java-options "..."] <HaplotypeCaller-style arguments>
+#   scantk hc [--java-options "..."] [--bulk BULK.crev ...] <HaplotypeCaller-style arguments>
 #   scantk combine --gvcf G [--cell-reads crev:...] ...  joint phase of two-phase calling
 #   scantk bulk -R REF -I BULK.bam --crev BULK.crev -L CHROM ...  bulk GVCF + phasing (see --help)
 #   scantk rough -R REF --cell C.crev --bulk B.crev -L CHROM --gvcf G  rough calls for a cell (see --help)
@@ -95,6 +95,51 @@ run_java() {  # run_java <main class> <tool> args...
         -cp "$HC_JAR${SCANTK_EXTRA_CP:+:$SCANTK_EXTRA_CP}:$gj" "$main" "$@"
 }
 
+# scantk hc [--bulk BULK.crev ...] ARGS: --bulk (repeatable) forces the bulk's non-reference
+# sites into this sample's calling: the union of every bulk's bulk/CHROM.forced.vcf.gz (written by
+# scantk bulk) for the chromosomes named by -L goes to HaplotypeCaller's --alleles, so each site is
+# active and its alleles are assembled and scored even where this sample's own reads would not
+# trigger it. Needs -L, bcftools and tabix.
+hc_main() {
+    local bulks=() args=() ivals=() a
+    while [ $# -gt 0 ]; do
+        case $1 in
+            --bulk) [ $# -ge 2 ] || die "--bulk needs a value"; bulks+=("$2"); shift 2 ;;
+            *) case $1 in -L|--intervals) [ $# -ge 2 ] && ivals+=("$2") ;; esac
+               args+=("$1"); shift ;;
+        esac
+    done
+    if [ ${#bulks[@]} -eq 0 ]; then
+        run_java io.github.jluquette.scantk.hc.ScantkMain ScantkHC ${args[@]+"${args[@]}"}
+    fi
+    for a in ${args[@]+"${args[@]}"}; do [ "$a" != --alleles ] || die "--bulk and --alleles cannot be combined"; done
+    [ ${#ivals[@]} -gt 0 ] || die "--bulk needs -L (the chromosomes whose bulk sites are forced)"
+    for t in bcftools tabix; do command -v $t > /dev/null || die "--bulk needs $t on PATH"; done
+    local chroms=() L c
+    for L in "${ivals[@]}"; do
+        [ ! -f "$L" ] || die "--bulk needs -L CHROM or CHROM:START-END, not an interval file ($L)"
+        c=$(printf '%s\n' "$L" | sed -E 's/:[0-9,]+(-[0-9,]+)?$//')
+        case " ${chroms[*]-} " in *" $c "*) ;; *) chroms+=("$c") ;; esac
+    done
+    # The members are extracted (the CREV is a zip): bcftools builds may not load the crev: plugin.
+    local W; W=$(mktemp -d "${TMPDIR:-/tmp}/scantk-hc.XXXXXX")
+    local parts=() b i=0
+    for b in "${bulks[@]}"; do
+        [ -f "$b" ] || { rm -rf "$W"; die "bulk CREV $b not found"; }
+        for c in "${chroms[@]}"; do
+            i=$((i + 1))
+            unzip -p "$b" "bulk/$c.forced.vcf.gz" > "$W/$i.vcf.gz" 2> /dev/null && [ -s "$W/$i.vcf.gz" ] \
+                || { rm -rf "$W"; die "$b has no bulk/$c.forced.vcf.gz (the bulk's sites, written by scantk bulk)"; }
+            tabix -p vcf "$W/$i.vcf.gz"; parts+=("$W/$i.vcf.gz")
+        done
+    done
+    bcftools concat -a -D -Oz -o "$W/forced.vcf.gz" "${parts[@]}" 2> "$W/concat.log" \
+        || { cat "$W/concat.log" >&2; rm -rf "$W"; die "could not merge the bulks' forced sites"; }
+    tabix -p vcf "$W/forced.vcf.gz"
+    local st=0
+    (run_java io.github.jluquette.scantk.hc.ScantkMain ScantkHC ${args[@]+"${args[@]}"} --alleles "$W/forced.vcf.gz") || st=$?
+    rm -rf "$W"; exit $st
+}
 cmd=${1:-help}; [ $# -gt 0 ] && shift
 case $cmd in
     combine)
@@ -104,7 +149,7 @@ case $cmd in
     rough)  # rough calling for one cell and chromosome, after hc: tables, scores, into its CREV
         exec "$ROOT/libexec/scantk-rough" "$@" ;;
     hc)
-        run_java io.github.jluquette.scantk.hc.ScantkMain ScantkHC "$@" ;;
+        hc_main "$@" ;;
     crev)
         sub=${1:-}; [ $# -gt 0 ] && shift
         case $sub in
