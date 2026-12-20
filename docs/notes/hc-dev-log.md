@@ -1456,3 +1456,11 @@ next to an hSNP (hc-sites piles up only away from hSNPs); 4,682 only in hc-sites
 already names in padded form (CTTT>CTT vs CT>C): hc-sites duplicates them (interim rough only; not fixed).
 Tests: tests/hc/hc_sites.sh (pack section), tests/crev/run.sh PASS (run with env-torch's python3:
 env-scan2orig's and env-arm's python stdlib .py files are gone from the scratchpad).
+
+### Rust toolchain (2026-12-20)
+Joe approved Rust for combine's non-GATK parts. Downloads (approved): rustup-init (aarch64-apple-darwin,
+11,461,264 bytes, sha256 217d1f33...67796f8, matches the published .sha256), stable toolchain via rustup
+--profile minimal (rustc/cargo 1.100.1, 469 MB installed in scratchpad/rust), crate libc 0.2.192
+(866,801 bytes, sha256 8cccbe50...ba924308). No other crates: htslib (env-r45, 1.25) and scantk's C
+through hand-written FFI. Check: a Rust program read a 10 Mb per-base GVCF (10M records) via hts_getline
+in 0.46 s.
