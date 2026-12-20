@@ -1671,3 +1671,14 @@ cells for PTA C2 (0.65% of positions moved) and 15,266 for MDA C1 (0.43%); mean 
 8.151 vs 8.174 (C1); bulk mean equal to 0.01; positions with bulk DP >= 11 differ by 0.01%; callable bp per
 quartile within 0.2%. Options for Joe: keep GVCF DP, or have pack count samtools-depth-identical depth in its
 single pass over the reads (it already reads every read) and store it in the CREV for collate to use.
+
+## --pipeline three_step under Snakemake (2026-12-20)
+
+New pipeline Python environment, built with miniforge (Joe: miniforge, never micromamba; environments in
+/Users/jluquette/claude so the /tmp purge cannot delete them): /Users/jluquette/claude/envs/scan2-pipe (see its
+README). Java and GATK for scantk hc come from env-jdk-arm and the GATK 4.7.0.0 jar, as the 83-cell jobs.
+p8test/pipe3: `scan2 config --pipeline three_step --three-step-test-region 22:20000001-30000000`, 10 PTA cells,
+bulk CREV reused: 43 jobs, 1,260 s wall at --joblimit 4 (8 cores busy with the 83-cell jobs). All 10 GVCFs equal
+the hand-run ones (body) and the site catalog equals c2cells/whole.collate. Calls: C1 31 SNVs + 1 indel, C2 2 SNVs,
+C7 none (candidates lower than r10's only because of D-n). Fix found: the target rule must sit in the Snakefile
+(as the classic pipeline's call_mutations rule); in the included file Snakemake took the bulk CREV rule as default.
