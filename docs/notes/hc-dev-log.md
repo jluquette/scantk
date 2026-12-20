@@ -1326,6 +1326,8 @@ so `scantk bulk` stores them (bulk/CHROM.cigars.tsv.gz); a cell then needs the b
 its own alleles (a few thousand sites, 0.65 ms each from the bulk CREV), not a second HC (D1).
 Any CREV member opens in htslib as crev:F!/M##idx##crev:F!/M.tbi.
 
-Data note for Joe: the Gonzalez-Pena bulk is single-end; SCAN2's count_cigars.py (and ours) counts
-only paired reads, so the bulk's CIGAR counts are all 0 for that bulk, in full SCAN2 too.
+The Gonzalez-Pena bulk is single-end, and SCAN2's count_cigars.py (and ours) counted only paired
+reads, so its CIGAR counts were all 0. Joe: not intended. Fixed in both scantk count-cigars and
+scwga-pipeline's count_cigars.py (they stay identical): single-end reads count too. Paired samples
+are unchanged (tests identical); that bulk now has mean dp.cigars 29 at its hSNPs.
 Not in pass 1 yet: mutsig channels (only the MDA indel artifact test uses them) and panel columns.

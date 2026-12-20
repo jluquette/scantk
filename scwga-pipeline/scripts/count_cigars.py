@@ -42,7 +42,9 @@ with open(args.output_txt, 'w') as outfile:
             dp = 0
             reads = samfile.fetch(chrom, pos, pos+1)
             for r in reads:
-                if r.mapping_quality >= 60 and r.is_paired and \
+                # Paired and single-end reads alike (SCAN2 required is_paired, which left
+                # single-end samples with no CIGAR counts at all).
+                if r.mapping_quality >= 60 and \
                     not r.is_duplicate and not r.is_qcfail and \
                     not r.is_secondary and not r.is_supplementary:
                     # e.g., 30M1I -> [(CMATCH,30), (CINS,1), ...]

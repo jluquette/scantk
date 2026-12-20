@@ -127,7 +127,9 @@ int count_cigars_main(int argc, char **argv)
         int rr;
         while ((rr = sam_itr_next(sf, itr, b)) >= 0) {
             uint16_t f = b->core.flag;
-            if (b->core.qual < 60 || !(f & BAM_FPAIRED) ||
+            /* Paired and single-end reads alike: SCAN2's count_cigars.py required
+             * is_paired, which left single-end samples with no counts at all. */
+            if (b->core.qual < 60 ||
                 (f & (BAM_FDUP | BAM_FQCFAIL | BAM_FSECONDARY | BAM_FSUPPLEMENTARY)))
                 continue;
             const uint32_t *cig = bam_get_cigar(b);
