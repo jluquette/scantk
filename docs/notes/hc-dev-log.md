@@ -1632,3 +1632,31 @@ cell. Outputs: three_step/calls/CELL.{calls,burden,summary}.tsv and CELL.rda. A 
   deleted this way**: scantk work is pushed; primary data is in /Users/jluquette/claude.
 - D-m. Instead of the Snakemake test, every rule's command was run by hand on the same data (r10 above:
   10 cells, 10 Mb) and on whole chr22 (below). Snakemake parsing of the new file is untested.
+
+## Whole chr22 vs the SCAN2 baseline, same cells (2026-12-20, Joe away)
+
+p8test/w22: PTA C2 + MDA C1 + bulk, all of chr22, from the BAMs: hc 1,242 s (C2) and 591 s (C1),
+1.9 GB; pack 33 s and 28 s; six 10 Mb collate regions 75 s; gather 21 s; refine 41 s and 21 s;
+refine-genome 10 s and 4 s. Compared with p8base's scan2_object.rda (`p8test/w22/compare.R`):
+- Callable bp per depth quartile within 0.2% of SCAN2's (GVCF depth profile, D-h, is fine).
+- Training sites: 96% shared (26,592 vs 26,934 SNVs).
+- C2 SNV passes: 29 ours vs 7 SCAN2, 5 shared. Of SCAN2's other two, one has FDR 0.082 for us
+  (prior na 1.71 vs 0.10 at AF 0.5, DP 10: on a whole chromosome our larger candidate pool does raise
+  the artifact prior, correcting the 10 Mb note above) and one is not in our table (no cell row).
+- **The baseline has a bug that explains 23 of our 24 extra SNV passes**: p8base ran from the
+  work/scantk-run checkout, whose count_cigars.py still requires r.is_paired; the Gonzalez-Pena bulk BAM
+  is single-end, so all 63,361 bulk CIGAR rows are 0 and SCAN2's CIGAR tests are NA at 55% of its
+  candidates (they can never pass). scantk-p2's count_cigars.py has the fix. A fair baseline needs a
+  rerun with the fixed script (needs the pipeline's Python environment, D-l).
+- **Fixed here (D-n): bulk alt at alleles the bulk's GVCF does not name.** Region jobs took the bulk's
+  alt from the targeted pileup (0 where reads show an insertion as mismatches at read starts) and left
+  MAPQ 1 alt NA in reference blocks with <NON_REF> reads at MAPQ < 60 only (hc-score's lowmq test passes
+  NA). Now: a reference block's NA alt1 comes from the pileup (any sample), and the bulk's alt and alt1
+  at unnamed alleles are at least its <NON_REF> reads there (conservative: with max bulk alt 0 it only
+  removes candidates). C2 indel candidates 8,430 -> 6,047, indel passes 22 -> 10; SNV candidates
+  13,212 -> 12,522.
+- Left: 5 extra passes (4 indels, 1 SNV) where SCAN2's joint HaplotypeCaller assigns bulk reads to the
+  allele by reassembly but the bulk's reads show nothing at that position (e.g. 22:24930919 G>T: no T in
+  any bulk read; SCAN2 bulk alt 3). Only C4-style reassembly of the bulk at catalog sites can see these.
+  Recommend C4 (or a bulk reassembly pass at candidate sites) before trusting indel calls.
+- Indel sensitivity/burdens: NA on chr22 alone (< 100 resampled germline indels), as in SCAN2.

@@ -493,6 +493,20 @@ pub fn run(o: &Opts) -> R<()> {
                 } else if v[6] == SRC_EVIDENCE {
                     // the evidence table has MAPQ 60 counts only; MAPQ >= 1 from the same pileup rules
                     v[4] = t[4]; v[5] = t[5];
+                } else if v[6] == SRC_GVCF && v[5] == NA && t[5] != NA {
+                    // a reference block with <NON_REF> reads at MAPQ >= 1 only: those from the pileup
+                    v[5] = t[5];
+                }
+                if s.role == "bulk" && !all_targeted && !named.contains_key(k) {
+                    // The bulk's alt counts at an allele its GVCF does not name are at least its
+                    // <NON_REF> reads there: the pileup misses reads that HaplotypeCaller would realign
+                    // to the allele (an insertion shown as mismatches at read starts). Conservative:
+                    // with max bulk alt 0 this only removes candidates.
+                    if let Some(pi) = info.get(&k.pos) {
+                        let up = |x: u32, nr: u32| if nr == NA || nr == 0 { x } else if x == NA { nr } else { x.max(nr) };
+                        v[3] = up(v[3], pi.nonref);
+                        v[5] = up(v[5], pi.nonref1);
+                    }
                 }
                 for (col, x) in c.iter_mut().zip(v) { col.push(x); }
                 for (q, x) in t[6..].iter().enumerate() { c[7 + q].push(*x); }
@@ -558,6 +572,7 @@ pub fn run(o: &Opts) -> R<()> {
                 ("targeted_counts", J::s("src 3: the sample's reads where its GVCF and evidence leave the allele's count NA (scantk pack's pileup rules); evidence rows get MAPQ >= 1 counts from it")),
                 ("cigars", J::s("cig_*: scantk count-cigars' rules at every catalog site, every sample")), ("indel_reassembly", J::Null), ("panel", J::Null),
                 ("nearmiss", J::obj(vec![("rows", J::n(nearmiss.len() as u64))])),
+                ("bulk_nonref", J::s("bulk alt and alt1 at alleles the bulk's GVCF does not name: at least its <NON_REF> reads there")),
                 ("depth_profile", J::s("depth/CELL.tsv.gz: positions by (cell DP, bulk DP), GVCF DP, clamped at 500; bulks summed")),
             ])),
         ]).write();
