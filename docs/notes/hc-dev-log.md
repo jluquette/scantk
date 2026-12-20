@@ -1427,3 +1427,10 @@ Indel hSNPs (5,123 phased; 3,266 shared with SCAN2 training), plain / forced:
 | MDA C1 | 2,825 / 4,353 | 70 / 5 | 2,284 / 2,941 | 2,563 / 3,071 |
 Indels gain more than SNVs: forced assembly fixes allele representation, so counts move toward
 SCAN2's joint calls (MDA C1 alt agreement 78% -> 94%). Joe: no population-panel forcing; bulk only.
+Extra calls away from forced sites (task 1). Forced vs plain call records at the same pos/ref/alt/GT:
+PTA C2 2,929 new, 564 lost; MDA C1 752 new, 283 lost. Of the new ones, 2,569 (C2) / 489 (MDA) are
+0/0 records that name an alt allele (evidence that would otherwise sit in <NON_REF>): harmless.
+Non-reference calls: C2 360 new vs 339 lost; MDA 263 new vs 223 lost; equal shares in the SCAN2 table
+(~1/3, nearly all scalt >= 2), median 2-3 alt reads, none SCAN2 filter-pass in either set. Forcing
+re-assembles the neighbourhood and shuffles low-evidence calls without a net gain or loss; no SCAN2
+call is affected. Decision: force all bulk non-reference sites; no narrowing.
