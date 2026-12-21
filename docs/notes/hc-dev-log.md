@@ -1776,3 +1776,6 @@ Cost, bulk + 10 PTA cells (pipe3's CREVs), 22:20-30 Mb as ten 1 Mb jobs (p8test/
 CPU-s for the 10 Mb. So 3.7x the samples cost 21x the reassembly CPU (775 -> 16,700 s): superlinear. Naive
 genome scale for 10 cells: ~1,350 CPU-h. The same 10 Mb as one job (p8test/r10) runs on one core for hours:
 pipeline regions for reassembly must be small (or combine threaded).
+- The single 10 Mb job (p8test/r10): 13,895 CPU-s (3.9 CPU-h), 3.5 GB, 25,145 records (ten 1 Mb jobs: 16,699
+  CPU-s, 25,141 records; the split costs ~20% more: padding at the cuts, JVM starts, and 13 busy processes on
+  12 cores for part of the run).
