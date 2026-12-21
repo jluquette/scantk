@@ -1957,3 +1957,17 @@ Of the time in 17+ haplotype regions: homopolymer >= 8 72%, STR >= 12 bp 8%, nei
 regions are less often homopolymers (median longest run 7): a separate kind to look at. Ten example
 regions (top time per context) for the brainstorm: p8test/iap/prof/jfr/high_hap_examples.tsv
 (scratchpad); per-region read/haplotype counts in m22.diag.tsv, m24.diag.tsv there.
+
+### Alleles per cell in high-haplotype regions; classic SCAN2 is biallelic-only (2026-12-21)
+
+Classic SCAN2 (parklab/SCAN2 f0c8f3f, snakefile.call_mutations select_analyzable_sites): bcftools view
+--trim-alt-alleles --include '(TYPE="snp" | TYPE="indel") & N_ALT=1 & bulk GT != mis'. Tested with
+bcftools 1.25: N_ALT is evaluated before trimming, so a joint record with 2+ ALTs is dropped even if
+only one ALT appears in any genotype. Our collate/refine have no such rule: in s1 (10 Mb) 12.3% of
+catalog positions carry 2+ alleles (1 of 191 calls is at one). A north-star gap to raise with Joe.
+Per-cell GVCFs record alleles, not haplotype counts. Alleles per cell from the cells' GVCF variant
+records in the 2,446 indel-stage regions (m22+m24), cell-regions with a GVCF record holding 2+ ALT
+alleles each with AD >= 2: 0-4 haplotypes 0.1%, 5-16 4.4%, 17-31 23.2%, 32+ 7.4%; 3+ distinct alleles
+with AD >= 2: 0.0%, 3.7%, 15.2%, 12.7%. Of 924 regions with 17+ haplotypes, 53% have at least one
+cell with such a multiallelic record (38% two or more cells); of 1,212 with 0-4, 1.1%.
+Tables: p8test/iap/prof/percell/percell.tsv (scratchpad).
