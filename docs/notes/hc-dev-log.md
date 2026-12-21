@@ -2089,3 +2089,15 @@ With sp1, 503 of them stay at 31+ (56% of all time) and their time is unchanged 
 save 35%. Per-record and per-region medians move a lot because they are dominated by the many cheap regions.
 Time also scales sublinearly with haplotypes: log-log fit time ~ haps^0.38 x read_bases^0.75. Indel stage is ~45%
 of collate CPU (rescore, candidates, pileup, genotype unaffected).
+
+## 2026-12-21: example region and 10 heavy regions under both pruning rules (sp1,one2)
+
+Figures and scripts: p8test/iap/multi/regfig/ (dump.sh, prep.py, graph2.py, fig2.R; ex_base.png, ex_pruned.png,
+heavy_<start>.png). Events now come from the scored haplotypes' CIGARs (exact); graph nodes are all placed by position.
+- 22:22069826 example: 144 paths / 20 scored haplotypes -> 4 paths / 2 haplotypes (ref + the ATTT>A deletion).
+- 10 slowest regions still at 31+ assembled haplotypes under sp1 (re-dumped with sp1,one2; all still 28-36 scored):
+  114 events; 83 are noise (no bulk read, no cell >= 20% VAF): median 7 reads over 4 cells, best-cell VAF 3.4%,
+  76% in >= 3 cells. A new profile, not caught by either rule: several reads in most cells at low VAF, none in bulk.
+  The top ones are 1 bp homopolymer indels (A11, A12, T8, G7, T16; up to 70 reads over 10 cells) - PTA stutter-like -
+  and SNVs next to short repeats. 22 of 32 homopolymer indels and 58 of 72 non-repeat SNVs are noise by this rule.
+  22:24427207 has no real event at all (16 noise events, 13,006 paths).
