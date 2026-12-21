@@ -63,7 +63,7 @@ pub struct Opts {
     pub alpha_screen: f64, pub alpha_gain: f64, pub alpha_near: f64,
     pub calibrate: Option<(u32, String)>,
     /// C4: joint reassembly (scantk combine) with every sample; its java options
-    pub reassembly: bool, pub combine_java: String, pub dbsnp: Option<String>,
+    pub reassembly: String, pub combine_java: String, pub dbsnp: Option<String>, pub events_dir: Option<String>,
 }
 
 struct Sample { path: String, role: &'static str, name: String, gvcfs: Vec<String>, evidence: Option<String>, size: u64, manifest_sha: String,
@@ -478,12 +478,14 @@ pub fn run(o: &Opts) -> R<()> {
     }
     // C4: joint reassembly with every sample (scantk combine); alleles only it finds join the catalog
     let rdir = format!("{}.reassembly.d", o.out);
-    let rea = if o.reassembly {
+    let rea = if o.reassembly != "none" {
         let _ = std::fs::remove_dir_all(&rdir);
         std::fs::create_dir_all(&rdir).map_err(|e| format!("{}: {}", rdir, e))?;
         let inputs: Vec<reassembly::Input> = samples.iter().map(|s| reassembly::Input { name: &s.name, crev: &s.path, gvcfs: &s.gvcfs }).collect();
+        let always: Vec<String> = samples.iter().filter(|s| s.role == "bulk").map(|s| s.name.clone()).collect();
         let r = reassembly::run(&reassembly::Cfg { java_options: o.combine_java.clone(), pad: 1000,
-            dbsnp: o.dbsnp.clone().ok_or("--reassembly all needs --dbsnp (scantk combine's rescoring)")? }, &o.reference, &reg.chrom,
+            dbsnp: o.dbsnp.clone().ok_or("--reassembly needs --dbsnp (scantk combine's rescoring)")?,
+            mode: o.reassembly.clone(), events_dir: o.events_dir.clone(), always }, &o.reference, &reg.chrom,
                                 reg.start, reg.end, clen, &inputs, &rdir, o.threads);
         if r.is_err() { let _ = std::fs::remove_dir_all(&rdir); }
         let r = r?;
@@ -622,7 +624,7 @@ pub fn run(o: &Opts) -> R<()> {
                 ("targeted_counts", J::s("src 3: the sample's reads where its GVCF and evidence leave the allele's count NA (scantk pack's pileup rules); evidence rows get MAPQ >= 1 counts from it")),
                 ("cigars", J::s("cig_*: scantk count-cigars' rules at every catalog site, every sample")), ("reassembly", match &rea {
                     Some(r) => J::obj(vec![
-                        ("what", J::s("src 4, gt: scantk combine (GATK HaplotypeCaller engine) over the region, every sample in reassembly and PairHMM (no IAP pruning); AD at MAPQ 60, AD_MMQ1 at MAPQ >= 1; gt 1 0/0, 2 het, 3 hom alt")),
+                        ("what", J::s("src 4, gt: scantk combine (GATK HaplotypeCaller engine) over the region; AD at MAPQ 60, AD_MMQ1 at MAPQ >= 1; gt 1 0/0, 2 het, 3 hom alt")), ("mode", J::s(&o.reassembly)),
                         ("command", J::s(&r.command)), ("records", J::n(r.records as u64)), ("seconds", J::Num(r.seconds)),
                         ("log", J::s("reassembly/combine.log"))]),
                     None => J::Null }), ("panel", J::Null),
@@ -647,7 +649,7 @@ pub fn run(o: &Opts) -> R<()> {
         std::fs::rename(&part, &o.out).map_err(|e| format!("{}: {}", o.out, e))
     })();
     let _ = std::fs::remove_dir_all(&tmp);
-    let _ = std::fs::remove_dir_all(&rdir);
+    if std::env::var_os("SCANTK_COLLATE_KEEP").is_none() { let _ = std::fs::remove_dir_all(&rdir); }   // debugging: keep combine's files
     if res.is_err() { let _ = std::fs::remove_file(format!("{}.part", o.out)); }
     res?;
     if let Some((_, path)) = &o.calibrate {

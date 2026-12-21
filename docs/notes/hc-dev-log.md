@@ -1779,3 +1779,38 @@ pipeline regions for reassembly must be small (or combine threaded).
 - The single 10 Mb job (p8test/r10): 13,895 CPU-s (3.9 CPU-h), 3.5 GB, 25,145 records (ten 1 Mb jobs: 16,699
   CPU-s, 25,141 records; the split costs ~20% more: padding at the cuts, JVM starts, and 13 busy processes on
   12 cores for part of the run).
+
+## IAP first tests: maxc, default and H2 inside collate (2026-12-20)
+
+Gonzalez-Pena bulk + PTA C1-C10 (pipe3's CREVs), 22:20-30 Mb as ten 1 Mb collate jobs (p8test/iap; scheduler
+slots = 12 minus running chr22 jobs, at least 4). New: `collate region --reassembly maxc|default|h2` and
+`--indel-events-dir` (indel events per sample for combine's screen; made from each CREV's reads.cram with
+p8test/iap/events.awk, identical to the Dec 18 files); combine `--always-sample NAME` (never screened, read
+gate off for it, never dropped by --screen-ref-gq) and FORMAT SCR on --screen-ref-gq genotypes, which
+collate ignores (the cell keeps its other counts). maxc/default add --max-haplotypes 32
+--skip-identical-haplotypes; h2 = default + --screen-ref-gq 20 + --always-sample for the bulks.
+SCANTK_COLLATE_KEEP=1 keeps combine's files (debugging).
+
+| set | CPU (10 Mb) | peak RSS |
+|---|---|---|
+| all (everyone, baseline), 10 cells | 16,699 s (4.64 h) | 2.8 GB |
+| maxc, 10 | 5,088 s (1.41 h) | 2.9 GB |
+| default, 10 | 3,463 s (0.96 h) | 2.9 GB |
+| h2, 10 | 3,515 s (0.98 h) | 3.3 GB |
+| default, 5 | 1,636 s | 2.2 GB |
+| h2, 5 | 1,736 s | 2.9 GB |
+
+Counts vs the 10-cell baseline (SNV / indel): candidate sites (cell alt >= 2, bulk alt 0), cell ref+alt
+equal: maxc 96.1 / 88.8%, default 92.6 / 88.3%. Germline hets, cell alt equal: maxc 87.9 / 92.7%,
+default 78.7 / 92.5%. Bulk alt>0 equal: maxc 99.97 / 99.56%, default 99.67 / 99.46%. h2 vs default:
+cells 99.98% equal (SNV), bulk alt>0 99.84%; no gain.
+
+Bug found (combine rescoring with the read gate off: --no-read-gate, so maxc, or --always-sample): at
+22:22554091 (every sample 1/1; C2's GVCF also has a 2-read G), the bulk rescored alone comes out
+0/0 AD 1,0 DP 1 and C1 a no-call; without the gate-off rescoring both are 1/1 (0,18 / 0,9). Not the
+haplotype cap or --screen-ref-gq (checked). Repro: p8test/iap/dbg (h2 command with/without
+--always-sample, or with --no-read-gate). So h2's bulk numbers are not yet a test of the idea.
+
+Calls (refine-genome on 10 Mb) churn: default vs baseline differ at 101 of ~185 calls, 40 of them with
+identical counts in both runs (the 10 Mb fit moves). Calls on 10 Mb are a weak measure here; counts are
+the measure until runs cover a chromosome.

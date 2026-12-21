@@ -1,9 +1,13 @@
 //! Joint reassembly in collate region (C4): `scantk combine` (ScantkCombine, GATK's
 //! HaplotypeCaller engine) over the region, with every sample's GVCF and reads.
 //!
-//! For now every sample, the bulk included, takes part in reassembly and PairHMM everywhere in
-//! the region (no IAP pruning): the maximum baseline, as SCAN2's joint HaplotypeCaller, to work
-//! backward from. Its per-sample AD (MAPQ 60) and AD_MMQ1 (MAPQ >= 1) replace the region job's
+//! Modes (--reassembly): all = every sample, the bulk included, takes part in reassembly and PairHMM
+//! everywhere in the region (no IAP pruning): the maximum baseline, as SCAN2's joint HaplotypeCaller,
+//! to work backward from. maxc and default = combine's presets (with --max-haplotypes 32
+//! --skip-identical-haplotypes), as profiled on 2026-12-18. h2 = default, the bulk never screened
+//! (always assembles and is rescored at every union allele its GVCF lacks), and cells confidently
+//! reference over a reassembly region (--screen-ref-gq 20) not scored by PairHMM: their genotypes are
+//! flagged SCR and keep the region job's other counts. Its per-sample AD (MAPQ 60) and AD_MMQ1 (MAPQ >= 1) replace the region job's
 //! other counts at the alleles it reports; alleles only it finds join the catalog.
 //!
 //! combine reads GVCFs as plain files, so each sample's GVCF records for the region (padded) are
@@ -18,7 +22,28 @@ use crate::gvcf::{self, Key};
 use crate::region::par_map;
 
 /// What combine is run with.
-pub struct Cfg { pub java_options: String, pub pad: u32, pub dbsnp: String }
+pub struct Cfg { pub java_options: String, pub pad: u32, pub dbsnp: String, pub mode: String,
+                 /// DIR/NAME.events.tsv per sample (indel events, for combine's assembly screen)
+                 pub events_dir: Option<String>,
+                 /// samples never screened (h2: the bulks)
+                 pub always: Vec<String> }
+
+pub const MODES: [&str; 4] = ["all", "maxc", "default", "h2"];
+
+/// combine's settings for a mode.
+fn mode_args(cfg: &Cfg) -> R<Vec<String>> {
+    let cap = ["--max-haplotypes", "32", "--skip-identical-haplotypes"];
+    let mut a: Vec<&str> = match cfg.mode.as_str() {
+        "all" => EVERYONE.to_vec(),
+        "maxc" => [&["--gatk-accuracy", "max"][..], &cap[..]].concat(),
+        "default" => cap.to_vec(),
+        "h2" => [&cap[..], &["--screen-ref-gq", "20"][..]].concat(),
+        x => return Err(format!("--reassembly: all, maxc, default, h2 or none, not {}", x)),
+    };
+    let mut out: Vec<String> = a.drain(..).map(String::from).collect();
+    if cfg.mode == "h2" { for s in &cfg.always { out.extend(["--always-sample".into(), s.clone()]); } }
+    Ok(out)
+}
 
 /// A sample as combine sees it: name, CREV path, GVCF members (hc/*.g.vcf.gz).
 pub struct Input<'a> { pub name: &'a str, pub crev: &'a str, pub gvcfs: &'a [String] }
@@ -88,9 +113,14 @@ pub fn run(cfg: &Cfg, reference: &str, chrom: &str, start: u32, end: u32, clen: 
     let mut args: Vec<String> = vec!["combine".into(), "--java-options".into(), cfg.java_options.clone()];
     for (inp, s) in inputs.iter().zip(&slices) {
         args.extend(["--gvcf".into(), s.clone(), "--cell-reads".into(), member_url(inp.crev, "reads.cram")]);
+        if let Some(d) = &cfg.events_dir {
+            let e = format!("{}/{}.events.tsv", d, inp.name);
+            if !std::path::Path::new(&e).exists() { return Err(format!("{}: not found (--indel-events-dir)", e)); }
+            args.extend(["--indel-events".into(), e]);
+        }
     }
     args.extend(["--mmq", "60", "--low-mmq", "1"].iter().map(|x| x.to_string()));
-    args.extend(EVERYONE.iter().map(|x| x.to_string()));
+    args.extend(mode_args(cfg)?);
     args.extend(["--hc-args".into(), HC_ARGS.into(), "--dbsnp".into(), cfg.dbsnp.clone(), "-L".into(), format!("{}:{}-{}", chrom, start, end),
                  "-R".into(), reference.into(), "-O".into(), vcf.clone()]);
     let exe = scantk()?;
@@ -123,7 +153,7 @@ pub fn run(cfg: &Cfg, reference: &str, chrom: &str, start: u32, end: u32, clen: 
         records += 1;
         let fmt: Vec<&str> = f[8].split(':').collect();
         let idx = |k: &str| fmt.iter().position(|x| *x == k);
-        let (iad, iad1, idp, idp1, igt) = (idx("AD"), idx("AD_MMQ1"), idx("DP"), idx("DP_MMQ1"), idx("GT"));
+        let (iad, iad1, idp, idp1, igt, iscr) = (idx("AD"), idx("AD_MMQ1"), idx("DP"), idx("DP_MMQ1"), idx("GT"), idx("SCR"));
         for (ai, alt) in f[4].split(',').enumerate() {
             if !gvcf::is_real(alt) { continue; }
             let key = gvcf::normalize(pos, f[3], alt);
@@ -134,7 +164,7 @@ pub fn run(cfg: &Cfg, reference: &str, chrom: &str, start: u32, end: u32, clen: 
                 let ad: Vec<&str> = get(iad).split(',').collect();
                 let ad1: Vec<&str> = get(iad1).split(',').collect();
                 let (r, a) = (ad.first().map_or(NA, |x| num(x)), ad.get(ai + 1).map_or(NA, |x| num(x)));
-                if r == NA || a == NA { continue; }
+                if r == NA || a == NA || get(iscr) == "1" { continue; }   // SCR: not scored; other counts stay
                 let (r1, a1) = (ad1.first().map_or(NA, |x| num(x)), ad1.get(ai + 1).map_or(NA, |x| num(x)));
                 v[k] = Some([num(get(idp)), num(get(idp1)), r, a, r1, a1, gt_code(get(igt), ai + 1)]);
             }

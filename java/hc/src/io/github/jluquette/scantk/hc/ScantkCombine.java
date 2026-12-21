@@ -244,6 +244,15 @@ public final class ScantkCombine extends GATKTool {
                     + "at every record there is assembled but not genotyped by PairHMM; it gets 0/0 from its GVCF "
                     + "reference record in the region's calls. 0: off", optional = true)
     public int screenRefGq = 0;
+
+    @Argument(fullName = "always-sample",
+              doc = "A sample (e.g. the bulk) that is never screened: it assembles every joint-reassembly region, is "
+                    + "rescored at every union allele its GVCF lacks (no read gate), and is never dropped by "
+                    + "--screen-ref-gq. May be given more than once", optional = true)
+    public List<String> alwaysSamples = new ArrayList<>();
+
+    /** FORMAT flag on a genotype that --screen-ref-gq took from the GVCF reference record (not scored by PairHMM). */
+    static final String SCREENED = "SCR";
     private long screenedCellRegions = 0, cellRegions = 0;
 
     @Argument(fullName = "diagnostics", doc = "Write per-region, per-cell read and haplotype counts of joint "
@@ -1056,7 +1065,7 @@ public final class ScantkCombine extends GATKTool {
             for (final Map.Entry<Integer, TreeSet<String>> e : w.union.entrySet()) {
                 final int p = e.getKey();
                 final String lr = w.refs.get(p);
-                if (e.getValue().stream().anyMatch(a -> !holds(c, p, lr, a) && (noReadGate || c.support(p, lr, a) > 0))) {
+                if (e.getValue().stream().anyMatch(a -> !holds(c, p, lr, a) && (noReadGate || alwaysSamples.contains(c.sample) || c.support(p, lr, a) > 0))) {
                     c.lack.add(p);
                 }
             }
@@ -1293,6 +1302,7 @@ public final class ScantkCombine extends GATKTool {
                 for (int i = 0; i < w.indelIntervals.size(); i++) {
                     if (w.indelIntervals.get(i).overlaps(region.getPaddedSpan())) {
                         keep.addAll(w.screen.get(i));
+                        keep.addAll(alwaysSamples);
                     }
                 }
                 ScantkAssemblyScreen.set(r -> keep.contains(ReadUtils.getSampleName(r, h)));
@@ -1304,7 +1314,7 @@ public final class ScantkCombine extends GATKTool {
             if (screenRefGq > 0 && !patchMode()) {
                 for (final Cell c : cells) {
                     cellRegions++;
-                    if (confidentRef(cursors.get(c.sample), region.getSpan())) {
+                    if (!alwaysSamples.contains(c.sample) && confidentRef(cursors.get(c.sample), region.getSpan())) {
                         screened.put(c.sample, c);
                     }
                 }
@@ -1404,7 +1414,7 @@ public final class ScantkCombine extends GATKTool {
                 ad[0] = r.getAD()[0];
             }
             final GenotypeBuilder gb = new GenotypeBuilder(g.getSampleName(), Collections.nCopies(2, vc.getReference()))
-                    .DP(r.hasDP() ? r.getDP() : ad[0]).GQ(r.hasGQ() ? r.getGQ() : p[1]).AD(ad).PL(pl);
+                    .DP(r.hasDP() ? r.getDP() : ad[0]).GQ(r.hasGQ() ? r.getGQ() : p[1]).AD(ad).PL(pl).attribute(SCREENED, 1);
             if (lowMmq != null && r.hasExtendedAttribute(org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkLowMq.adKey(lowMmq))) {
                 final List<Integer> ad1 = new ArrayList<>(Collections.nCopies(nAlt + 1, 0));
                 ad1.set(0, ints(r.getExtendedAttribute(org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkLowMq.adKey(lowMmq)))[0]);
@@ -1727,6 +1737,10 @@ public final class ScantkCombine extends GATKTool {
                     "scantk combine: non-reference haplotypes assembled in the joint-reassembly region of this call"));
             lines.add(new htsjdk.variant.vcf.VCFInfoHeaderLine(HAPCAP, 0, htsjdk.variant.vcf.VCFHeaderLineType.Flag,
                     "scantk combine: the joint-reassembly region of this call reached --max-haplotypes"));
+        }
+        if (screenRefGq > 0) {
+            lines.add(new htsjdk.variant.vcf.VCFFormatHeaderLine(SCREENED, 1, htsjdk.variant.vcf.VCFHeaderLineType.Integer,
+                    "scantk combine: 1 if --screen-ref-gq took this genotype from the GVCF reference record (not scored)"));
         }
         VariantContextWriter writer = createVCFWriter(outputFile);
         writer = engine.setupVCFWriter(lines, keepCombined, dbsnp, writer);

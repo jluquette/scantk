@@ -29,15 +29,19 @@ more cells show non-reference reads than their noise tables (scantk pack) allow.
   --alpha-near P         ... at or below which a position not gained is kept as a near miss [1e-4]\n\
   --alpha-screen P       the conservative Poisson screen before the exact test [1e-3]\n\
   --calibrate N:FILE     also test every Nth position (away from bulk sites) and write the p-values\n\
-  --reassembly all|none  joint reassembly (scantk combine) over the region: all = every sample takes\n\
-                         part in reassembly and PairHMM (no pruning); its counts replace the others [all]\n\
+  --reassembly MODE      joint reassembly (scantk combine) over the region; its counts replace the\n\
+                         others: all = every sample in reassembly and PairHMM everywhere (no pruning);\n\
+                         maxc, default = combine's presets with --max-haplotypes 32 and skip-identical;\n\
+                         h2 = default, bulks never screened, confidently reference cells not scored;\n\
+                         none = no reassembly [all]\n\
+  --indel-events-dir D   D/NAME.events.tsv per sample: indel events for combine's assembly screen\n\
   --combine-java-options S  java options for scantk combine [-Xmx4g]\n\
   --dbsnp FILE           dbSNP VCF for scantk combine (needed with --reassembly all)\n\
 view: prints a region file as text, or checks it (see scantk collate view --help).";
 
 fn region_main(args: &[String]) -> ffi::R<()> {
     let mut o = region::Opts { region: String::new(), out: String::new(), reference: String::new(), bulks: vec![], cells: vec![], threads: 1,
-                               alpha_screen: 1e-3, alpha_gain: 1e-6, alpha_near: 1e-4, calibrate: None, reassembly: true, combine_java: "-Xmx4g".into(), dbsnp: None,
+                               alpha_screen: 1e-3, alpha_gain: 1e-6, alpha_near: 1e-4, calibrate: None, reassembly: "all".into(), events_dir: None, combine_java: "-Xmx4g".into(), dbsnp: None,
                                command: std::iter::once("scantk collate region".to_string()).chain(args.iter().cloned()).collect::<Vec<_>>().join(" ") };
     let mut i = 0;
     let val = |i: &mut usize| -> ffi::R<String> { *i += 1; args.get(*i).cloned().ok_or_else(|| format!("{} needs a value", args[*i - 1])) };
@@ -55,7 +59,12 @@ fn region_main(args: &[String]) -> ffi::R<()> {
                 let (a, b) = v.split_once(':').ok_or("--calibrate: expected N:FILE")?;
                 o.calibrate = Some((a.parse().map_err(|_| "--calibrate: N is not a number")?, b.to_string()));
             }
-            "--reassembly" => o.reassembly = match val(&mut i)?.as_str() { "all" => true, "none" => false, x => return Err(format!("--reassembly: all or none, not {}", x)) },
+            "--reassembly" => {
+                let m = val(&mut i)?;
+                if m != "none" && !reassembly::MODES.contains(&m.as_str()) { return Err(format!("--reassembly: all, maxc, default, h2 or none, not {}", m)); }
+                o.reassembly = m;
+            }
+            "--indel-events-dir" => o.events_dir = Some(val(&mut i)?),
             "--combine-java-options" => o.combine_java = val(&mut i)?,
             "--dbsnp" => o.dbsnp = Some(val(&mut i)?),
             "-@" | "--threads" => o.threads = val(&mut i)?.parse().map_err(|_| "--threads: not a number")?,
