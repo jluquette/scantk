@@ -2101,3 +2101,19 @@ heavy_<start>.png). Events now come from the scored haplotypes' CIGARs (exact); 
   The top ones are 1 bp homopolymer indels (A11, A12, T8, G7, T16; up to 70 reads over 10 cells) - PTA stutter-like -
   and SNVs next to short repeats. 22 of 32 homopolymer indels and 58 of 72 non-repeat SNVs are noise by this rule.
   22:24427207 has no real event at all (16 noise events, 13,006 paths).
+
+## 2026-12-21: per-cell VAF branch pruning (vaf, <= 10%)
+
+New rule in ScantkSamplesPlusOne (SCANTK_SP1_RULES=vaf, SCANTK_SP1_MAX_VAF default 0.10): prune a non-reference chain
+with no exempt-sample (bulk) read when every sample's VAF <= 10%, VAF = chain reads / (chain reads + that sample's reads
+on the competing edges at the branch point). Same-batch runs, both pieces (8 jobs at once, so absolute times run high):
+
+| run | indel stage s | collate CPU s | at cap | median haps | cell candidates equal | candidates lost | calls changed | records (multi) |
+|---|---|---|---|---|---|---|---|---|
+| base4 | 334 | 632 | 54.5% | 31 | - | - | - | 5418 (336) |
+| vaf <= 10% | 278 (-17%) | 553 (-12.5%) | 30.5% | 15 | 96.69% | 0 | 0 | 5427 (337) |
+| sp1+one2 | 267 (-20%) | 547 (-13%) | | | | | | |
+| sp1+one2+vaf | 230 (-31%) | 546 (-14%) | 10.3% | 5 | 93.79% | 19 | 2 (ref counts only) | 5313 (294) |
+
+The VAF rule alone is the gentlest so far: no candidate rows lost, no call position changed, 1 record with QUAL >= 100
+lost (24160856 T>G, 119.8). Collate CPU differences between the pruned runs are within the ~5% noise.
