@@ -2051,3 +2051,17 @@ cap 54.5% -> 38.3% (median 31 -> 17); 11,424 of 49,091 tracked chains pruned. Ou
 lost, 17 gained, 83 allele changes; multiallelic 336 -> 304); cell candidate rows equal 95.50%, bulk GT 99.96%; one call
 position changes only another cell's ref count. Some real-looking cell counts move (C6 22532477 CAAAAA 12 -> 2).
 Over-pruning caveat applies (OPEN entry above).
+
+## 2026-12-21: what still fills the haplotype cap after samples+1 pruning
+
+Survey dumps rerun with SCANTK_SP1=1 (output identical to the sp1 collate run). Events per joint-stage region profiled by
+per-sample reads favouring them (pair-HMM, >= 0.2 log10), best per-cell VAF (alt / (alt + ref-favouring reads)), and
+reference repeat context (scripts: p8test/iap/multi/survey/evreads2.py, cap.R).
+- Regions at the cap: 750 -> 492; their share of joint-stage time 79.4% -> 64.7%. Median events per cap region 8 -> 7.
+- 3,706 events in the remaining cap regions: 72% have no bulk read and no cell with VAF >= 20%.
+  Largest groups: non-repeat SNVs seen in one cell with 2 reads at < 10% VAF (684), and homopolymer (>= 6) indels with
+  3+ reads in some cell at 10-35% VAF (460 of 651) - stutter-like. Long homopolymers dominate the repeat events.
+- If those low-VAF, no-bulk events were absent, 446 of 492 cap regions would keep <= 4 events (rough: below the cap).
+Open questions before any rule: per-cell VAF in the graph would need ref depth from the parallel reference chain;
+PTA allelic imbalance can make true hets low-VAF in a cell (the AB model's job), so a VAF rule must be checked against
+calls and the AB model. Over-pruning caveat applies.
