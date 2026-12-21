@@ -1986,3 +1986,32 @@ Joint 17+ regions (922 with a cell record): per cell median 3 own haplotypes (38
 largest single cell per region median 7 vs joint median 31; 44.5% of regions have a cell with >= 10.
 So many haplotypes do arise within single cells there, but the joint count is mostly the union.
 Tables: p8test/iap/prof/percell/nhap_regions.tsv, new GVCFs in percell/hc (scratchpad).
+
+### OPEN: over-pruning in very large datasets (2026-12-21)
+
+Classic SCAN2 drops joint records with N_ALT >= 2. The chance a position collects a second allele
+somewhere grows with cell count: at 1000s of cells nearly every homopolymer position would be dropped,
+far more than in the 10-50-cell runs SCAN2 was built on. Any pruning that predicts or copies this rule
+(especially from the cohort-wide GVCF allele union) needs a guard against over-pruning at scale.
+Joe: keep resurfacing this until it is addressed. Per-cell evidence is preferred over union-based rules.
+
+### Predicting multiallelic loci before the indel stage (2026-12-21)
+
+Goal (Joe): classic SCAN2 drops joint records with N_ALT >= 2; can we predict them early, skip the
+compute, and leave nearby sites unchanged? Data: s1, bulk + PTA C1-C10, 22:22-23 and 22:24-25 Mb.
+Label = combine.vcf record at the catalog position (kept with SCANTK_COLLATE_KEEP): 9,408 positions;
+335 multi (321 indels), 5,065 biallelic, 4,008 with no joint record (QUAL < 30). 0 of 49 calls multi.
+Predictors (recall / precision / biallelic positions wrongly flagged / calls flagged):
+GVCF union 2+ alleles AD>=2 97.6 / 36 / 412 / 0; a cell record 2+ ALT 78 / 37 / 344 / 0;
+2+ such cells 60 / 48 / 194 / 0; hp>=8|STR>=12 97 / 13 / 1,024 / 3; cell SCANTK_HC_NHAP>=5 75 / 6.5 / 1,997 / 4.
+Indel-stage time (m22/m24 diagnostics): regions where every position is multi 4.3%; regions with any
+multi position 24.5%; 17-31-haplotype regions are 59% of time and only 215 of 680 contain a multi position.
+Experiment: combine --exclude-positions (new, experimental) drops every union allele at listed positions
+before the intervals/rescoring. Collate CPU (user, both pieces): base 580 s, oracle (the 335 true multi)
+538 s (-7%), union predictor (907 positions) 485 s (-16%). Runs are deterministic (base == earlier run).
+Counts at NON-excluded positions vs base: oracle cell candidates 99.19% equal, bulk gt 100%, 0 of 50 call
+positions changed; union predictor 98.52%, bulk gt 99.98%, 2 call positions with ref-count changes of 1
+(alt unchanged); changes concentrate within 300 bp of excluded positions (SNV 97.7% equal there).
+The union predictor also removes 412 positions that classic SCAN2 keeps (biallelic joint records).
+Conclusion: the multiallelic lever is small (<= ~7% of collate CPU with a perfect predictor); the
+expensive high-haplotype regions mostly end in biallelic records. Over-pruning at scale applies here too.

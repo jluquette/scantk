@@ -164,6 +164,12 @@ public final class ScantkCombine extends GATKTool {
     @Argument(fullName = "no-rescore", doc = "Skip rescoring", optional = true)
     public boolean noRescore = false;
 
+    @Argument(fullName = "exclude-positions", doc = "Experimental: file of CONTIG<TAB>POS lines; every candidate allele "
+              + "at these positions is dropped before the indel intervals and rescoring (status excluded)", optional = true)
+    public String excludePositions = null;
+    private java.util.Set<Integer> excluded = null;
+    private long excludedAlleles = 0;
+
     @Argument(fullName = "no-indel", doc = "Skip the indel intervals", optional = true)
     public boolean noIndel = false;
 
@@ -1171,6 +1177,25 @@ public final class ScantkCombine extends GATKTool {
         }
     }
 
+    /** --exclude-positions (one contig per run, as collate calls combine) */
+    private boolean excludedAt(final int p) {
+        if (excluded == null) {
+            excluded = new HashSet<>();
+            try {
+                for (final String l : java.nio.file.Files.readAllLines(java.nio.file.Paths.get(excludePositions))) {
+                    final String[] f = l.trim().split("\\s+");
+                    if (f.length >= 2 && !f[0].startsWith("#")) {
+                        excluded.add(Integer.parseInt(f[1]));
+                    }
+                }
+            } catch (final java.io.IOException ex) {
+                throw new UserException.CouldNotReadInputFile(excludePositions, ex);
+            }
+            logger.info("--exclude-positions: " + excluded.size() + " positions");
+        }
+        return excluded.contains(p);
+    }
+
     // ---- stage 3: allele filter, lacking positions, indel intervals and their screens
     private int[] filter(final Work w, final List<Cell> cells) {
         int before = 0, after = 0;
@@ -1181,6 +1206,14 @@ public final class ScantkCombine extends GATKTool {
             before += e.getValue().size();
             e.getValue().removeIf(a -> {
                 final Stat st = locusMetrics == null ? null : stat(w, cells, p, lr, a);
+                if (excludePositions != null && excludedAt(p)) {
+                    excludedAlleles++;
+                    w.dropped.computeIfAbsent(p, k -> new HashSet<>()).add(a);
+                    if (st != null) {
+                        st.status = "excluded";
+                    }
+                    return true;
+                }
                 if (minCellAltReads > 0) {
                     boolean bulkHolds = false;
                     int most = 0;
@@ -2361,6 +2394,9 @@ public final class ScantkCombine extends GATKTool {
                 logger.info("scantk combine: rescored records patched in: "
                         + cells.stream().mapToInt(c -> c.override.size()).sum() + "; single-cell scorings against pooled haplotypes "
                         + replayed + " (padded-span mismatches " + ScantkHaplotypeReuse.misses() + ")");
+            }
+            if (excludePositions != null) {
+                logger.info("scantk combine: --exclude-positions dropped " + excludedAlleles + " union alleles");
             }
             if (minCellAltReads > 0) {
                 logger.info(String.format("scantk combine: --min-cell-alt-reads %d dropped %d union alleles", minCellAltReads, locusDropped));
