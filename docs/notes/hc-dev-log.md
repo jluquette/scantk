@@ -2015,3 +2015,18 @@ positions changed; union predictor 98.52%, bulk gt 99.98%, 2 call positions with
 The union predictor also removes 412 positions that classic SCAN2 keeps (biallelic joint records).
 Conclusion: the multiallelic lever is small (<= ~7% of collate CPU with a perfect predictor); the
 expensive high-haplotype regions mostly end in biallelic records. Over-pruning at scale applies here too.
+
+### High-haplotype example: the graph behind "31 haplotypes" (2026-12-21)
+
+NativePairHMM: debug dump (SCANTK_DUMP_PREFIX + SCANTK_DUMP_POS; SCANTK_DUMP_GRAPH copies GATK's
+--graph-output per haplotype set, as GATK overwrites it per region). Example 22:22069826-22069930 (s1
+combine, bulk + C1-C10, -L 22:22069780-22069980 reproduces the region: 31 haplotypes, 65 events).
+The seq graph has 8 events: one real (3 bp deletion in a T8 homopolymer, k-mer support 191; VCF
+22069876 ATTT>A QUAL 3765; reads alt/ref 105/112 in all 11 samples) and 7 single-base side branches,
+each on a k-mer edge of support 1 (2-6 alt-informative reads in 1-5 samples: sequencing errors).
+144 source-sink paths; --max-haplotypes 32 keeps 32; trimmed to the pair-HMM window they collapse to
+20 distinct haplotypes. Almost no read has a unique best haplotype (1 of 496): reads tie across all
+haplotypes that differ only outside them. So the haplotype count is combinatorial (2^branches) from
+low-support error branches, which will grow with cell count; pruning (min k-mer support / adaptive
+pruning by sample count) is the lever rather than multiallelic prediction. Figure and scripts:
+p8test/iap/multi/fig2 (graph.py, reads.py, fig.R, assembly_example.png).
