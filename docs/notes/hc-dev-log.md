@@ -1814,3 +1814,15 @@ haplotype cap or --screen-ref-gq (checked). Repro: p8test/iap/dbg (h2 command wi
 Calls (refine-genome on 10 Mb) churn: default vs baseline differ at 101 of ~185 calls, 40 of them with
 identical counts in both runs (the 10 Mb fit moves). Calls on 10 Mb are a weak measure here; counts are
 the measure until runs cover a chromosome.
+
+### Cause of the rescoring bug (2026-12-20)
+
+Not lost reads: combine's rescoring runs HC with `--min-pruning 1000000` (no assembly, E4b's choice for
+speed), so its only haplotypes are the reference with one forced allele inserted at a time. At
+22:22554091 the bulk is hom-alt at 7 germline SNVs within 160 bp (22553987, 22554027, 22554040, 22554070,
+22554091, 22554112, 22554151; earlier misread as a PTA artifact cluster); no haplotype carries them
+together, so all 76 reads are uninformative (AD 1,0, DP 1). Plain GATK 4.6.2 on the bulk BAM with the same
+--alleles: 0,18 (right); adding --min-pruning 1000000: 1,0 DP 1 (the bug, reproduced). All 7 alleles were
+already forced, so forcing more cannot fix it; the sample's own multi-variant haplotypes need assembly.
+Hits every rescoring near the sample's other variants: always with the read gate off (maxc, h2's bulk),
+less often with it on (default).
