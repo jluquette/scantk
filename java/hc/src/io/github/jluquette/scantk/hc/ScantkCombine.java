@@ -269,7 +269,7 @@ public final class ScantkCombine extends GATKTool {
 
     @Argument(fullName = "min-cell-alt-reads",
               doc = "Drop a union allele from everything (rescoring, indel intervals, output) unless some cell other than "
-                    + "the --always-sample samples has at least this many alt reads for it (pileup or GVCF AD), or an "
+                    + "the --always-sample samples has at least this many alt reads for it (its GVCF AD if its GVCF calls the allele, else its pileup), or an "
                     + "--always-sample sample's GVCF holds it. 0: off", optional = true)
     public int minCellAltReads = 0;
     private long locusDropped = 0, droppedSitesSkipped = 0;
@@ -1181,7 +1181,9 @@ public final class ScantkCombine extends GATKTool {
                         if (alwaysSamples.contains(c.sample)) {
                             bulkHolds |= holds(c, p, lr, a);
                         } else {
-                            most = Math.max(most, Math.max(c.support(p, lr, a), adFor(c, p, lr, a)));
+                            // a cell whose GVCF calls the allele counts its GVCF AD (HaplotypeCaller's, as
+                            // collate's final counts); others their pileup (rescoring has not run yet)
+                            most = Math.max(most, holds(c, p, lr, a) ? adFor(c, p, lr, a) : c.support(p, lr, a));
                         }
                     }
                     if (!bulkHolds && most < minCellAltReads) {

@@ -1902,3 +1902,14 @@ MAPQ, collate's final count is MAPQ 60, so combine still rescores them. Kept row
 unfiltered run. Against everyone-assembles on the two pieces: 0 of 47 calls and 12 of 18,394
 candidate rows fall on dropped sites; 11 dropped sites had 2-3 cell alt reads there (4 of them with
 bulk alt > 0). Refine was not rerun: on 2 Mb its model fits are not comparable to the 10 Mb baseline.
+
+### combine's 1-read check counts GVCF AD where the GVCF calls the allele (2026-12-21)
+
+combine's --min-cell-alt-reads took max(pileup, GVCF AD) per cell, so 643 alleles with a raw pileup
+of 2+ but HaplotypeCaller AD < 2 were rescored and then dropped by collate. Now a cell whose GVCF calls
+the allele counts its GVCF AD; others their pileup (Joe approved). s1 on m22+m24: combine drops 1,028
+alleles (was 425); rescore 30.5 -> 29.4 s and 53.7 -> 47.2 s; CPU 218/262 -> 222/260 s (the indel
+stage dominates). Not output-identical: different alleles in a shared assembly change its haplotypes.
+One site leaves the region file (22:22794122 A>T); 166 rows at 36 positions change counts (75 cell alt,
+3 bulk alt). Against everyone-assembles: bulk-alt sites missed 29 both; SNV candidates ref+alt equal
+91.99 -> 92.00%, indel 89.76 -> 89.65%, indel germline het alt equal 94.98 -> 94.85%.
