@@ -1826,3 +1826,52 @@ together, so all 76 reads are uninformative (AD 1,0, DP 1). Plain GATK 4.6.2 on 
 already forced, so forcing more cannot fix it; the sample's own multi-variant haplotypes need assembly.
 Hits every rescoring near the sample's other variants: always with the read gate off (maxc, h2's bulk),
 less often with it on (default).
+
+## Shared-assembly rescoring (s0, s1, s2), 2026-12-21
+
+Exp 1-3 (`--rescore-assembly pooled`, collate e1-e3) ran one assembly per rescored sample and region:
+with the bulk and 4 lacking cells in a region, 5 assemblies of nearly the same reads. Exp 1 over
+22:20-30 Mb (bulk + 10 PTA) cut bulk-alt sites missed against everyone-assembles from 203 (default) to
+128 (maxc 57), cell counts unchanged, but cost 6-8x default's CPU, more than everyone-assembles. Exp 2-3
+were stopped part way.
+
+New `--rescore-assembly shared` (collate `--reassembly s0|s1|s2`), designed with Joe:
+- (a) regions: positions some sample lacks, outside indel intervals, +-25 bp, merged, cut into
+  assembly regions with every position active. A cell lacks an allele when its GVCF has no record
+  of it but its reads show it; the bulk (`--always-sample`) lacks every union allele its GVCF lacks.
+- (b) one assembly per region: the bulk plus, for each allele lacked there, the top K finders (cells
+  whose GVCF holds it, by GVCF AD, then PL[0]); lacking cells do not take part. Recorded with
+  ScantkHaplotypeReuse, not genotyped. --max-num-haplotypes-in-population 32 (GATK applies it per
+  k-mer graph, so a region can end with more; the indel stage is the same).
+- (c) each lacking sample (bulk and lacking cells; finders only where they lack) scored with its own
+  reads against the recorded haplotypes, forced union alleles added, BP_RESOLUTION.
+- `--min-cell-alt-reads 2`: a union allele no cell supports with 2+ alt reads (pileup or GVCF AD) is
+  dropped from rescoring, indel intervals and combine's output, unless the bulk's GVCF holds it.
+  Check on 22:20-30 Mb against everyone-assembles: drops 6,572 of 76,770 alleles, 0 of 182 calls, 39 of
+  51,752 candidates; without the bulk exemption it would drop 295 of 9,749 bulk het sites (Joe: exempt).
+  collate still lists dropped sites from the GVCF union and pileup: dropping them there is not done yet.
+- `--locus-metrics FILE` (collate stores it as reassembly/locus_metrics.tsv): one row per union
+  allele: status, activity counts (GVCF cells, alt-read cells, max/sum cell alt reads, bulk GVCF/alt/
+  depth, lacking cells), the region (loci, participants, finders, assembly reads, haplotypes, cap,
+  ms), scoring (samples, reads, ms) and the bulk's counts after rescoring.
+
+22:22554091 window: s0-s2 give the bulk 0/18 (right), whole window 17 s (default 29 s, e1 70 s).
+
+Pieces 22:22-23 Mb and 22:24-25 Mb, bulk + 10 PTA, against everyone-assembles (3,966 bulk-alt sites
+at loci where some cell has 2+ alt reads):
+
+| | bulk-alt sites missed (1 read) | SNV cand. ref+alt equal | CPU m22 / m24 (s) |
+|---|---|---|---|
+| default | 78 (40) | 91.87% | 302 / 347 |
+| e1 | 41 (27) | 91.90% | 2156 / 2524 |
+| s0 | 44 (28) | 91.81% | 351 / 409 |
+| s1 | 26 (15) | 91.95% | 355 / 429 |
+| s2 | 26 (15) | 91.95% | 371 / 432 |
+| maxc | 14 (9) | 95.58% | 436 / 538 |
+| all (baseline) | 0 | - | 1423 / 1721 |
+
+s1 costs 1.18-1.24x default's CPU, below maxc, and misses a third of default's bulk evidence. s2 = s1:
+K=2 adds 0.13 finders per region (most alleles have one GVCF holder). Metrics (s1, both pieces): 3,110
+regions, 2.24 participants, 155 assembly reads, median 3 haplotypes (9.4% at the cap), 2.67 scored
+samples per region; assembly 37 s and scoring 74 s of the 333 s rescore stage: the rest is per-sample
+engine setup and per-region read queries, the next thing to cut.

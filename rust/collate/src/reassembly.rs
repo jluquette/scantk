@@ -30,7 +30,7 @@ pub struct Cfg { pub java_options: String, pub pad: u32, pub dbsnp: String, pub 
                  /// samples never screened (h2: the bulks)
                  pub always: Vec<String> }
 
-pub const MODES: [&str; 7] = ["all", "maxc", "default", "h2", "e1", "e2", "e3"];
+pub const MODES: [&str; 10] = ["all", "maxc", "default", "h2", "e1", "e2", "e3", "s0", "s1", "s2"];
 
 /// combine's settings for a mode.
 fn mode_args(cfg: &Cfg) -> R<Vec<String>> {
@@ -43,10 +43,13 @@ fn mode_args(cfg: &Cfg) -> R<Vec<String>> {
         "e1" => [&cap[..], &["--rescore-assembly", "pooled"][..]].concat(),
         "e2" => [&cap[..], &["--rescore-assembly", "pooled", "--rescore-finders", "1"][..]].concat(),
         "e3" => [&cap[..], &["--rescore-assembly", "pooled", "--rescore-finders", "2"][..]].concat(),
-        x => return Err(format!("--reassembly: all, maxc, default, h2, e1, e2, e3 or none, not {}", x)),
+        // one shared assembly per rescoring region (bulks + K finders), the 1-read locus filter
+        "s0" | "s1" | "s2" => [&cap[..], &["--rescore-assembly", "shared", "--min-cell-alt-reads", "2", "--rescore-finders"][..],
+                               &[&cfg.mode[1..]][..]].concat(),
+        x => return Err(format!("--reassembly: all, maxc, default, h2, e1, e2, e3, s0, s1, s2 or none, not {}", x)),
     };
     let mut out: Vec<String> = a.drain(..).map(String::from).collect();
-    if ["h2", "e1", "e2", "e3"].contains(&cfg.mode.as_str()) { for s in &cfg.always { out.extend(["--always-sample".into(), s.clone()]); } }
+    if ["h2", "e1", "e2", "e3", "s0", "s1", "s2"].contains(&cfg.mode.as_str()) { for s in &cfg.always { out.extend(["--always-sample".into(), s.clone()]); } }
     Ok(out)
 }
 
@@ -57,7 +60,7 @@ pub struct Input<'a> { pub name: &'a str, pub crev: &'a str, pub gvcfs: &'a [Str
 /// alt for the allele; NA otherwise). NA where combine gives no value.
 pub type Counts = HashMap<Key, Vec<Option<[u32; 7]>>>;
 
-pub struct Out { pub counts: Counts, pub records: usize, pub seconds: f64, pub command: String, pub log: String }
+pub struct Out { pub counts: Counts, pub records: usize, pub seconds: f64, pub command: String, pub log: String, pub metrics: String }
 
 /// The settings that let every sample take part (see ScantkCombine's options): the max preset
 /// (--max-haplotypes 128, --skip-identical-haplotypes false, no screen, no read gate, --min-finder-pl
@@ -115,6 +118,7 @@ pub fn run(cfg: &Cfg, reference: &str, chrom: &str, start: u32, end: u32, clen: 
     let slices: Vec<String> = par_map(inputs.len(), threads, |i| slice(&inputs[i], chrom, pb, pe, dir)).into_iter().collect::<R<_>>()?;
     let vcf = format!("{}/combine.vcf", dir);
     let log = format!("{}/combine.log", dir);
+    let metrics = format!("{}/locus_metrics.tsv", dir);
     let mut args: Vec<String> = vec!["combine".into(), "--java-options".into(), cfg.java_options.clone()];
     for (inp, s) in inputs.iter().zip(&slices) {
         args.extend(["--gvcf".into(), s.clone(), "--cell-reads".into(), member_url(inp.crev, "reads.cram")]);
@@ -126,6 +130,7 @@ pub fn run(cfg: &Cfg, reference: &str, chrom: &str, start: u32, end: u32, clen: 
     }
     args.extend(["--mmq", "60", "--low-mmq", "1"].iter().map(|x| x.to_string()));
     args.extend(mode_args(cfg)?);
+    args.extend(["--locus-metrics".into(), metrics.clone()]);
     args.extend(["--hc-args".into(), HC_ARGS.into(), "--dbsnp".into(), cfg.dbsnp.clone(), "-L".into(), format!("{}:{}-{}", chrom, start, end),
                  "-R".into(), reference.into(), "-O".into(), vcf.clone()]);
     let exe = scantk()?;
@@ -176,7 +181,7 @@ pub fn run(cfg: &Cfg, reference: &str, chrom: &str, start: u32, end: u32, clen: 
             counts.insert(key, v);
         }
     }
-    Ok(Out { counts, records, seconds: t0.elapsed().as_secs_f64(), command, log })
+    Ok(Out { counts, records, seconds: t0.elapsed().as_secs_f64(), command, log, metrics })
 }
 
 #[cfg(test)]

@@ -254,15 +254,30 @@ public final class ScantkCombine extends GATKTool {
     @Argument(fullName = "rescore-assembly",
               doc = "Rescoring a cell where its GVCF lacks a union allele: none (its reads scored against the reference "
                     + "with the union alleles inserted one at a time, no assembly) or pooled (assembly from its own reads, "
-                    + "the other cells rescored in the region and --rescore-finders finders; only its own reads scored)",
+                    + "the other cells rescored in the region and --rescore-finders finders; only its own reads scored; "
+                    + "one assembly per rescored cell and region) or shared (one assembly per region from the "
+                    + "--always-sample samples and the --rescore-finders finders, capped by --max-haplotypes; every "
+                    + "sample lacking a locus there is then scored, own reads only, against those haplotypes)",
               optional = true)
     public String rescoreAssembly = "none";
 
     @Argument(fullName = "rescore-finders",
-              doc = "With --rescore-assembly pooled: for each union allele a rescored cell lacks, the K cells holding it "
-                    + "with the most GVCF AD for it also feed assembly (not scored)", optional = true)
+              doc = "With --rescore-assembly pooled or shared: for each union allele a rescored sample lacks, the K cells "
+                    + "holding it with the most GVCF AD for it also feed assembly (not scored)", optional = true)
     public int rescoreFinders = 0;
     private long helperRegions = 0, helperSamples = 0, helperReads = 0, rescoreRegions = 0;
+
+    @Argument(fullName = "min-cell-alt-reads",
+              doc = "Drop a union allele from everything (rescoring, indel intervals, output) unless some cell other than "
+                    + "the --always-sample samples has at least this many alt reads for it (pileup or GVCF AD), or an "
+                    + "--always-sample sample's GVCF holds it. 0: off", optional = true)
+    public int minCellAltReads = 0;
+    private long locusDropped = 0, droppedSitesSkipped = 0;
+
+    @Argument(fullName = "locus-metrics",
+              doc = "Write one row per union allele to this TSV: what activity, assembly and PairHMM scoring used there "
+                    + "(samples, reads, haplotypes, time) and the counts it got", optional = true)
+    public String locusMetrics = null;
 
     /** FORMAT flag on a genotype that --screen-ref-gq took from the GVCF reference record (not scored by PairHMM). */
     static final String SCREENED = "SCR";
@@ -680,6 +695,41 @@ public final class ScantkCombine extends GATKTool {
         }
     }
 
+    /** --locus-metrics: what each stage saw and did at one union allele. */
+    private static final class Stat {
+        final int pos;
+        final String ref, alt;
+        String status = null;
+        int gvcfCells = 0, maxGvcfAd = 0, altCells = 0, maxAlt = 0, sumAlt = 0;
+        String bulk = null;
+        boolean bulkGvcf = false;
+        int bulkAlt = -1, bulkDp = -1;
+
+        Stat(final int pos, final String ref, final String alt) {
+            this.pos = pos;
+            this.ref = ref;
+            this.alt = alt;
+        }
+    }
+
+    /** --rescore-assembly shared: one region, assembled once, then scored per lacking sample. */
+    private static final class Shared {
+        final int id;
+        final SimpleInterval span, padded;
+        final TreeSet<Integer> loci = new TreeSet<>();
+        final Set<String> participants = new LinkedHashSet<>(), finders = new LinkedHashSet<>(), scored = new TreeSet<>();
+        int asmReads = 0, allReads = 0, scoreSamples = 0;
+        long scoreReads = 0, asmNs = 0, scoreNs = 0;
+        ScantkHaplotypeReuse.Region rec = null;
+        boolean fallback = false;
+
+        Shared(final int id, final SimpleInterval span, final SimpleInterval padded) {
+            this.id = id;
+            this.span = span;
+            this.padded = padded;
+        }
+    }
+
     /** What stages 1-3 found in one interval. */
     private static final class Work {
         final SimpleInterval iv;
@@ -690,6 +740,13 @@ public final class ScantkCombine extends GATKTool {
         final List<VariantContext> indelCalls = new ArrayList<>();
         /** --reassembly-genotyping patch: the pooled assembly of each region */
         final List<ScantkHaplotypeReuse.Region> pooled = new ArrayList<>();
+        /** --min-cell-alt-reads: alleles dropped at each position */
+        final Map<Integer, Set<String>> dropped = new HashMap<>();
+        /** --locus-metrics: one row per union allele, in filter order */
+        final List<Stat> stats = new ArrayList<>();
+        /** --rescore-assembly shared: the regions, and the region holding each lacked position */
+        final List<Shared> shared = new ArrayList<>();
+        final Map<Integer, Shared> sharedAt = new HashMap<>();
 
         Work(final SimpleInterval iv) {
             this.iv = iv;
@@ -1055,35 +1112,105 @@ public final class ScantkCombine extends GATKTool {
             final String lr = w.refs.get(p);
             before += e.getValue().size();
             e.getValue().removeIf(a -> {
-                int pl0 = 0;
-                final List<Cell> others = new ArrayList<>();
-                for (final Cell c : cells) {
-                    if (holds(c, p, lr, a)) {
-                        pl0 += c.cands.get(p).pl0;
-                    } else {
-                        others.add(c);
+                final Stat st = locusMetrics == null ? null : stat(w, cells, p, lr, a);
+                if (minCellAltReads > 0) {
+                    boolean bulkHolds = false;
+                    int most = 0;
+                    for (final Cell c : cells) {
+                        if (alwaysSamples.contains(c.sample)) {
+                            bulkHolds |= holds(c, p, lr, a);
+                        } else {
+                            most = Math.max(most, Math.max(c.support(p, lr, a), adFor(c, p, lr, a)));
+                        }
                     }
-                }
-                if (pl0 < minFinderPl && others.stream().noneMatch(c -> c.support(p, lr, a) > 0)) {
-                    return true;
-                }
-                if (minQualBound > 0) {
-                    long bound = pl0;
-                    for (final Cell c : others) {
-                        bound += (long) c.support(p, lr, a) * qualBoundReadPhred;
-                    }
-                    if (bound < minQualBound) {
-                        qualPruned++;
+                    if (!bulkHolds && most < minCellAltReads) {
+                        locusDropped++;
+                        w.dropped.computeIfAbsent(p, k -> new HashSet<>()).add(a);
+                        if (st != null) {
+                            st.status = "dropped_cell_alt_reads";
+                        }
                         return true;
                     }
                 }
-                return false;
+                final boolean drop = filterOut(cells, p, lr, a);
+                if (drop && st != null) {
+                    st.status = "dropped_finder_filter";
+                }
+                return drop;
             });
             after += e.getValue().size();
             if (e.getValue().isEmpty()) {
                 ei.remove();
             }
         }
+        return lackAndIntervals(w, cells, before, after);
+    }
+
+    /** --locus-metrics: the activity counts of union allele a at p, before any filter. */
+    private Stat stat(final Work w, final List<Cell> cells, final int p, final String lr, final String a) {
+        final Stat s = new Stat(p, lr, a);
+        for (final Cell c : cells) {
+            final int sup = c.support(p, lr, a);
+            final boolean h = holds(c, p, lr, a);
+            if (alwaysSamples.contains(c.sample)) {
+                if (s.bulk == null) {
+                    s.bulk = c.sample;
+                    s.bulkGvcf = h;
+                    s.bulkAlt = sup;
+                    int dp = 0;
+                    for (final Map.Entry<String, Integer> x : c.pile.getOrDefault(p, Collections.emptyMap()).entrySet()) {
+                        final char k = x.getKey().charAt(0);
+                        if (k != '+' && k != '-') {
+                            dp += x.getValue();
+                        }
+                    }
+                    s.bulkDp = dp;
+                }
+                continue;
+            }
+            if (h) {
+                s.gvcfCells++;
+                s.maxGvcfAd = Math.max(s.maxGvcfAd, adFor(c, p, lr, a));
+            }
+            if (sup > 0) {
+                s.altCells++;
+                s.maxAlt = Math.max(s.maxAlt, sup);
+                s.sumAlt += sup;
+            }
+        }
+        w.stats.add(s);
+        return s;
+    }
+
+    /** The finder-PL and QUAL-bound allele filters (true: drop a). */
+    private boolean filterOut(final List<Cell> cells, final int p, final String lr, final String a) {
+        int pl0 = 0;
+        final List<Cell> others = new ArrayList<>();
+        for (final Cell c : cells) {
+            if (holds(c, p, lr, a)) {
+                pl0 += c.cands.get(p).pl0;
+            } else {
+                others.add(c);
+            }
+        }
+        if (pl0 < minFinderPl && others.stream().noneMatch(c -> c.support(p, lr, a) > 0)) {
+            return true;
+        }
+        if (minQualBound > 0) {
+            long bound = pl0;
+            for (final Cell c : others) {
+                bound += (long) c.support(p, lr, a) * qualBoundReadPhred;
+            }
+            if (bound < minQualBound) {
+                qualPruned++;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** Stage 3, after the allele filters: each cell's lacking positions, the indel intervals and their screens. */
+    private int[] lackAndIntervals(final Work w, final List<Cell> cells, final int before, final int after) {
         for (final Cell c : cells) {
             for (final Map.Entry<Integer, TreeSet<String>> e : w.union.entrySet()) {
                 final int p = e.getKey();
@@ -1367,6 +1494,265 @@ public final class ScantkCombine extends GATKTool {
         }
     }
 
+    /** --rescore-assembly shared: half-width of the active span around each lacked position before merging. */
+    private static final int SHARED_SPAN_PADDING = 25;
+    private long sharedFallbacks = 0;
+
+    /**
+     * --rescore-assembly shared. (a) Regions: the positions some sample lacks (outside indel intervals),
+     * each widened by SHARED_SPAN_PADDING, merged, cut into assembly regions with every position active.
+     * (b) One assembly per region from the --always-sample samples' reads and, for each allele a sample
+     * lacks there, the --rescore-finders cells holding it with the most GVCF AD; --max-haplotypes caps it.
+     * The haplotypes are recorded, not genotyped. (c) Each sample lacking a position in the region is
+     * scored, its own reads only, against the recorded haplotypes (forced union alleles added as usual).
+     */
+    private void sharedRescore(final List<Work> works, final List<Cell> cells, final ReadsPathDataSource all,
+                               final HcArgs scoreArgs) {
+        final SAMFileHeader h = all.getHeader();
+        final SAMSequenceDictionary dict = getBestAvailableSequenceDictionary();
+        final HcArgs asmArgs = parseHcArgs("--max-num-haplotypes-in-population " + maxHaplotypes);
+        final Set<String> present = cells.stream().map(c -> c.sample).collect(Collectors.toSet());
+        final ReferenceDataSource reference = ScantkEngineAccess.reference(this);
+        final HaplotypeCallerEngine ae = engine(asmArgs, h);
+        try {
+            for (final Work w : works) {
+                final TreeMap<Integer, Set<String>> lackers = new TreeMap<>();
+                for (final Cell c : cells) {
+                    for (final int p : c.lack.subSet(w.iv.getStart(), true, w.iv.getEnd(), true)) {
+                        if (noIndel || !w.insideIndel(p)) {
+                            lackers.computeIfAbsent(p, k -> new TreeSet<>()).add(c.sample);
+                        }
+                    }
+                }
+                if (lackers.isEmpty()) {
+                    continue;
+                }
+                final int clen = dict.getSequence(w.iv.getContig()).getSequenceLength();
+                final List<int[]> spans = new ArrayList<>();
+                for (final int p : lackers.keySet()) {
+                    spans.add(new int[] {p - SHARED_SPAN_PADDING,
+                            Math.min(clen, p + w.refs.get(p).length() - 1 + SHARED_SPAN_PADDING)});
+                }
+                final List<SimpleInterval> ivs = mergeSpans(w.iv.getContig(), spans);
+                final Iterator<AssemblyRegion> it = new ActivitySidecar.RegionIterator(regionReads(asmArgs, all, ivs), ivs, h,
+                        asmArgs.region, ae, null);
+                while (it.hasNext()) {
+                    final AssemblyRegion region = it.next();
+                    final SimpleInterval sp = region.getSpan();
+                    final java.util.NavigableMap<Integer, Set<String>> here = lackers.subMap(sp.getStart(), true, sp.getEnd(), true);
+                    if (here.isEmpty()) {
+                        continue;
+                    }
+                    final Shared s = new Shared(w.shared.size(), sp, region.getPaddedSpan());
+                    for (final String b : alwaysSamples) {
+                        if (present.contains(b)) {
+                            s.participants.add(b);
+                        }
+                    }
+                    for (final Map.Entry<Integer, Set<String>> x : here.entrySet()) {
+                        final int p = x.getKey();
+                        s.loci.add(p);
+                        s.scored.addAll(x.getValue());
+                        w.sharedAt.put(p, s);
+                        if (rescoreFinders <= 0 || w.union.get(p) == null) {
+                            continue;
+                        }
+                        final String lr = w.refs.get(p);
+                        for (final String al : w.union.get(p)) {
+                            final boolean lacked = cells.stream().anyMatch(c -> x.getValue().contains(c.sample) && !holds(c, p, lr, al));
+                            if (!lacked) {
+                                continue;
+                            }
+                            cells.stream().filter(o -> !alwaysSamples.contains(o.sample) && holds(o, p, lr, al))
+                                    .sorted(Comparator.comparingInt((Cell o) -> -adFor(o, p, lr, al)).thenComparingInt(o -> -o.cands.get(p).pl0))
+                                    .limit(rescoreFinders).forEach(o -> {
+                                        s.finders.add(o.sample);
+                                        s.participants.add(o.sample);
+                                    });
+                        }
+                    }
+                    for (final GATKRead r : region.getReads()) {
+                        s.allReads++;
+                        if (s.participants.contains(ReadUtils.getSampleName(r, h))) {
+                            s.asmReads++;
+                        }
+                    }
+                    final List<ScantkHaplotypeReuse.Region> rec = new ArrayList<>();
+                    ScantkAssemblyScreen.set(r -> s.participants.contains(ReadUtils.getSampleName(r, h)));
+                    ScantkHaplotypeReuse.record(rec);
+                    final long t0 = System.nanoTime();
+                    try {
+                        ae.callRegion(region, new FeatureContext(features, region.getPaddedSpan()),
+                                new ReferenceContext(reference, region.getPaddedSpan()));
+                    } finally {
+                        ScantkAssemblyScreen.clear();
+                        ScantkHaplotypeReuse.clear();
+                    }
+                    s.asmNs = System.nanoTime() - t0;
+                    s.rec = rec.isEmpty() ? null : rec.get(rec.size() - 1);
+                    w.shared.add(s);
+                }
+            }
+        } finally {
+            shutdown(ae);
+        }
+        for (final Cell c : cells) {
+            if (works.stream().noneMatch(w -> w.shared.stream().anyMatch(s -> s.scored.contains(c.sample)))) {
+                continue;
+            }
+            final ReadsPathDataSource ds = openReads(Collections.singletonList(new GATKPath(c.reads).toPath()));
+            try {
+                final SAMFileHeader ch = ds.getHeader();
+                final HaplotypeCallerEngine e = engine(scoreArgs, ch);
+                try {
+                    for (final Work w : works) {
+                        for (final Shared s : w.shared) {
+                            if (!s.scored.contains(c.sample)) {
+                                continue;
+                            }
+                            final AssemblyRegion region = s.rec == null ? new AssemblyRegion(s.span, s.padded, true, ch)
+                                    : new AssemblyRegion(s.rec.span, s.rec.paddedSpan, true, ch);
+                            final List<GATKRead> rs = cellReads(ds, region.getPaddedSpan(), scoreArgs, ch);
+                            region.addAll(rs);
+                            s.scoreReads += rs.size();
+                            s.scoreSamples++;
+                            if (s.rec != null) {
+                                ScantkHaplotypeReuse.replay(s.rec);
+                            } else {
+                                s.fallback = true;
+                                sharedFallbacks++;  // nothing recorded: this sample's own reads assemble
+                            }
+                            final long t0 = System.nanoTime();
+                            try {
+                                for (final VariantContext vc : call(e, ds, region)) {
+                                    final int p = vc.getStart();
+                                    if (s.loci.contains(p) && c.lack.contains(p) && !c.override.containsKey(p)) {
+                                        c.override.put(p, vc);
+                                    }
+                                }
+                            } finally {
+                                ScantkHaplotypeReuse.clear();
+                            }
+                            s.scoreNs += System.nanoTime() - t0;
+                        }
+                    }
+                } finally {
+                    shutdown(e);
+                }
+            } finally {
+                closeReads(ds);
+            }
+        }
+        long n = 0, haps = 0, part = 0, fin = 0, scored = 0, asmR = 0, scoreR = 0;
+        for (final Work w : works) {
+            for (final Shared s : w.shared) {
+                n++;
+                haps += s.rec == null ? 0 : s.rec.haplotypes.size();
+                part += s.participants.size();
+                fin += s.finders.size();
+                scored += s.scoreSamples;
+                asmR += s.asmReads;
+                scoreR += s.scoreReads;
+            }
+        }
+        logger.info(String.format("scantk combine: shared rescoring: %d regions; per region: participants %.2f (finders %.2f), "
+                + "assembly reads %.1f, non-reference haplotypes %.2f, scored samples %.2f, scored reads %.1f; "
+                + "regions with nothing recorded %d", n, part / (double) Math.max(1, n), fin / (double) Math.max(1, n),
+                asmR / (double) Math.max(1, n), haps / (double) Math.max(1, n), scored / (double) Math.max(1, n),
+                scoreR / (double) Math.max(1, n), sharedFallbacks));
+    }
+
+    /** The AD of union allele a (at p, longest REF lr) in rescored record vc's genotype: {ref, alt, DP}, or null. */
+    private static int[] adOf(final VariantContext vc, final String lr, final String a) {
+        if (vc == null || vc.getNSamples() == 0 || !vc.getGenotype(0).hasAD()) {
+            return null;
+        }
+        final Genotype g = vc.getGenotype(0);
+        final int[] ad = g.getAD();
+        final String vr = vc.getReference().getBaseString();
+        int alt = 0;
+        for (int i = 1; i < vc.getNAlleles() && i < ad.length; i++) {
+            final String x = vc.getAlleles().get(i).getBaseString();
+            final String xn = lr.length() >= vr.length() ? x + lr.substring(vr.length()) : null;
+            if (a.equals(xn) || (lr.length() < vr.length() && (a + vr.substring(lr.length())).equals(x))) {
+                alt = ad[i];
+            }
+        }
+        return new int[] {ad[0], alt, g.hasDP() ? g.getDP() : -1};
+    }
+
+    /** --locus-metrics: one row per union allele. */
+    private void writeMetrics(final List<Work> works, final List<Cell> cells) {
+        try (java.io.PrintWriter out = new java.io.PrintWriter(locusMetrics)) {
+            out.println(String.join("\t", "contig", "pos", "ref", "alt", "type", "status",
+                    "gvcf_cells", "max_gvcf_ad", "alt_read_cells", "max_cell_alt_reads", "sum_cell_alt_reads",
+                    "bulk", "bulk_gvcf", "bulk_alt_reads", "bulk_depth", "lacking_cells", "bulk_lacking",
+                    "region", "region_start", "region_end", "region_loci",
+                    "asm_samples", "asm_finders", "asm_reads", "region_reads", "asm_haplotypes", "asm_cap", "asm_ms",
+                    "scored_samples", "scored_reads", "score_ms",
+                    "bulk_ref_after", "bulk_alt_after", "bulk_dp_after", "max_lacking_cell_alt_after"));
+            final Map<String, Cell> by = new HashMap<>();
+            cells.forEach(c -> by.put(c.sample, c));
+            for (final Work w : works) {
+                for (final Stat s : w.stats) {
+                    final int p = s.pos;
+                    int lacking = 0, maxAfter = -1;
+                    boolean bulkLacking = false;
+                    for (final Cell c : cells) {
+                        final boolean lacks = c.lack.contains(p) && !holds(c, p, s.ref, s.alt)
+                                && (noReadGate || alwaysSamples.contains(c.sample) || c.support(p, s.ref, s.alt) > 0);
+                        if (!lacks) {
+                            continue;
+                        }
+                        if (alwaysSamples.contains(c.sample)) {
+                            bulkLacking |= c.sample.equals(s.bulk);
+                        } else {
+                            lacking++;
+                            final int[] ad = adOf(c.override.get(p), s.ref, s.alt);
+                            if (ad != null) {
+                                maxAfter = Math.max(maxAfter, ad[1]);
+                            }
+                        }
+                    }
+                    final Shared r = w.sharedAt.get(p);
+                    String status = s.status;
+                    if (status == null) {
+                        status = !noIndel && w.insideIndel(p) ? "indel_interval"
+                                : lacking == 0 && !bulkLacking ? "not_lacked" : r != null ? "rescored" : "lacked_not_rescored";
+                    }
+                    final int[] b = s.bulk == null ? null : adOf(by.get(s.bulk).override.get(p), s.ref, s.alt);
+                    final String na = ".";
+                    final List<Object> row = new ArrayList<>(Arrays.asList(w.iv.getContig(), p, s.ref, s.alt,
+                            s.ref.length() == s.alt.length() ? "snv" : "indel", status,
+                            s.gvcfCells, s.maxGvcfAd, s.altCells, s.maxAlt, s.sumAlt,
+                            s.bulk == null ? na : s.bulk, s.bulk == null ? na : (s.bulkGvcf ? 1 : 0),
+                            s.bulk == null ? na : s.bulkAlt, s.bulk == null ? na : s.bulkDp, lacking, bulkLacking ? 1 : 0));
+                    if (r == null) {
+                        row.addAll(Collections.nCopies(14, na));
+                    } else {
+                        final int nh = r.rec == null ? -1 : r.rec.haplotypes.size();
+                        row.addAll(Arrays.asList(r.id, r.span.getStart(), r.span.getEnd(), r.loci.size(),
+                                r.participants.size(), r.finders.size(), r.asmReads, r.allReads,
+                                nh < 0 ? na : nh, nh < 0 ? na : (nh + 1 >= maxHaplotypes ? 1 : 0),
+                                String.format("%.1f", r.asmNs / 1e6), r.scoreSamples, r.scoreReads,
+                                String.format("%.1f", r.scoreNs / 1e6)));
+                    }
+                    if (b == null) {
+                        row.addAll(Arrays.asList(na, na, na));
+                    } else {
+                        row.add(b[0]);
+                        row.add(b[1]);
+                        row.add(b[2] < 0 ? na : String.valueOf(b[2]));
+                    }
+                    row.add(maxAfter < 0 ? na : maxAfter);
+                    out.println(row.stream().map(String::valueOf).collect(Collectors.joining("\t")));
+                }
+            }
+        } catch (final IOException ex) {
+            throw new UserException.CouldNotCreateOutputFile(locusMetrics, ex);
+        }
+    }
+
     // ---- stage 5: indel intervals, one multi-sample pass with screened assembly
     private void indels(final Work w, final HaplotypeCallerEngine e, final HcArgs a, final ReadsPathDataSource all,
                         final List<Cell> cells) {
@@ -1610,6 +1996,10 @@ public final class ScantkCombine extends GATKTool {
             if (!variant || p < iv.getStart() || (!patchMode() && w.insideIndel(p))) {
                 continue;
             }
+            if (w.dropped.containsKey(p) && !w.union.containsKey(p)) {
+                droppedSitesSkipped++;  // --min-cell-alt-reads dropped every allele here
+                continue;
+            }
             counts[0]++;
             final SimpleInterval loc = new SimpleInterval(iv.getContig(), p, p);
             final VariantContext vc = engine.callRegion(loc, here,
@@ -1806,14 +2196,20 @@ public final class ScantkCombine extends GATKTool {
                 @SuppressWarnings("unchecked")
                 final FeatureInput<VariantContext> alleles = (FeatureInput<VariantContext>)
                         addFeatureInputsAfterInitialization(unionFile.getPath(), "alleles", VariantContext.class, 0);
-                if (!"none".equals(rescoreAssembly) && !"pooled".equals(rescoreAssembly)) {
-                    throw new UserException.BadInput("--rescore-assembly: none or pooled");
+                if (!"none".equals(rescoreAssembly) && !"pooled".equals(rescoreAssembly) && !"shared".equals(rescoreAssembly)) {
+                    throw new UserException.BadInput("--rescore-assembly: none, pooled or shared");
                 }
-                final HcArgs rescoreArgs = parseHcArgs("pooled".equals(rescoreAssembly) ? "--emit-ref-confidence BP_RESOLUTION"
+                final HcArgs rescoreArgs = parseHcArgs("shared".equals(rescoreAssembly)
+                        ? "--emit-ref-confidence BP_RESOLUTION --max-num-haplotypes-in-population " + maxHaplotypes
+                        : "pooled".equals(rescoreAssembly) ? "--emit-ref-confidence BP_RESOLUTION"
                         : "--min-pruning 1000000 --emit-ref-confidence BP_RESOLUTION");
                 rescoreArgs.hc.alleles = alleles;
-                for (final Cell c : cells) {
-                    rescore(works, c, rescoreArgs, cells, all);
+                if ("shared".equals(rescoreAssembly)) {
+                    sharedRescore(works, cells, all, rescoreArgs);
+                } else {
+                    for (final Cell c : cells) {
+                        rescore(works, c, rescoreArgs, cells, all);
+                    }
                 }
                 if ("pooled".equals(rescoreAssembly)) {
                     logger.info(String.format("scantk combine: pooled rescoring: %d regions, %d with helpers; helper samples %d, "
@@ -1824,6 +2220,12 @@ public final class ScantkCombine extends GATKTool {
                 logger.info("scantk combine: rescored records patched in: "
                         + cells.stream().mapToInt(c -> c.override.size()).sum() + "; single-cell scorings against pooled haplotypes "
                         + replayed + " (padded-span mismatches " + ScantkHaplotypeReuse.misses() + ")");
+            }
+            if (minCellAltReads > 0) {
+                logger.info(String.format("scantk combine: --min-cell-alt-reads %d dropped %d union alleles", minCellAltReads, locusDropped));
+            }
+            if (locusMetrics != null) {
+                writeMetrics(works, cells);
             }
             if (!noIndel && !patchMode()) {
                 indelArgs = parseHcArgs("--max-num-haplotypes-in-population " + maxHaplotypes);
@@ -1887,6 +2289,9 @@ public final class ScantkCombine extends GATKTool {
         }
         cells.forEach(c -> c.reader.close());
         logger.info("scantk combine: " + counts[0] + " positions genotyped from GVCF records, " + written + " records written");
+        if (minCellAltReads > 0) {
+            logger.info("scantk combine: sites skipped in genotyping, every allele dropped by --min-cell-alt-reads: " + droppedSitesSkipped);
+        }
         if (lowMmq != null) {
             logger.info("scantk combine: " + org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkLowMq.adKey(lowMmq) + ": " + org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkLowMq.summary()
                     + "; GVCF-genotyped records without (allele mismatch) " + lowMismatch);

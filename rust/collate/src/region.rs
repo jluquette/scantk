@@ -626,7 +626,8 @@ pub fn run(o: &Opts) -> R<()> {
                     Some(r) => J::obj(vec![
                         ("what", J::s("src 4, gt: scantk combine (GATK HaplotypeCaller engine) over the region; AD at MAPQ 60, AD_MMQ1 at MAPQ >= 1; gt 1 0/0, 2 het, 3 hom alt")), ("mode", J::s(&o.reassembly)),
                         ("command", J::s(&r.command)), ("records", J::n(r.records as u64)), ("seconds", J::Num(r.seconds)),
-                        ("log", J::s("reassembly/combine.log"))]),
+                        ("log", J::s("reassembly/combine.log")),
+                        ("locus_metrics", J::s("reassembly/locus_metrics.tsv: one row per union allele, what activity, assembly and PairHMM scoring used and got"))]),
                     None => J::Null }), ("panel", J::Null),
                 ("nearmiss", J::obj(vec![("rows", J::n(nearmiss.len() as u64))])),
                 ("bulk_nonref", J::s("bulk alt and alt1 at alleles the bulk's GVCF does not name: at least its <NON_REF> reads there")),
@@ -641,7 +642,10 @@ pub fn run(o: &Opts) -> R<()> {
         z.add_file("sites.tsv.gz", &format!("{}/sites.tsv.gz", tmp))?;
         for s in &samples { z.add_file(&format!("samples/{}.bin", s.name), &format!("{}/{}.bin", tmp, s.name))?; }
         z.add_file("nearmiss.tsv.gz", &format!("{}/nearmiss.tsv.gz", tmp))?;
-        if let Some(r) = &rea { z.add_file("reassembly/combine.log", &r.log)?; }
+        if let Some(r) = &rea {
+            z.add_file("reassembly/combine.log", &r.log)?;
+            if std::path::Path::new(&r.metrics).exists() { z.add_file("reassembly/locus_metrics.tsv", &r.metrics)?; }
+        }
         for (smp, h) in samples.iter().zip(&depth) {
             if h.is_some() { z.add_file(&format!("depth/{}.tsv.gz", smp.name), &format!("{}/{}.depth.tsv.gz", tmp, smp.name))?; }
         }
