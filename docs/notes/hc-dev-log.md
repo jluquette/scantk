@@ -1971,3 +1971,18 @@ alleles each with AD >= 2: 0-4 haplotypes 0.1%, 5-16 4.4%, 17-31 23.2%, 32+ 7.4%
 with AD >= 2: 0.0%, 3.7%, 15.2%, 12.7%. Of 924 regions with 17+ haplotypes, 53% have at least one
 cell with such a multiallelic record (38% two or more cells); of 1,212 with 0-4, 1.1%.
 Tables: p8test/iap/prof/percell/percell.tsv (scratchpad).
+
+### scantk hc: SCANTK_HC_NHAP on GVCF variant records; haplotypes per cell (2026-12-21)
+
+Joe's Dec 18 request (an INFO tag with assembled haplotypes) went into combine's joint records only
+(SCANTK_NHAP/SCANTK_HAPCAP). scantk hc now writes SCANTK_HC_NHAP (non-reference haplotypes of the
+cell's own region, as the pair-HMM scored them; variant records only; own name so combine's merge never
+mixes it with SCANTK_NHAP). Reran hc (three_step args, -L piece +-10 kb) for C1-C10 on m22/m24: records
+identical to the pipe3 GVCFs apart from the tag (all 10 cells, both pieces).
+Cell variant records with alt AD >= 2, cell haplotypes (median / % >= 5) by joint region class:
+SNV: joint 0-4 1 / 2.3%, 5-16 2 / 21.8%, 17-31 5 / 52.4%, 32+ 7 / 66.7%, outside indel regions 1 / 21.8%;
+indel: 0-4 1 / 3.2%, 5-16 2 / 14.6%, 17-31 3 / 40.7%, 32+ 5 / 55.4%.
+Joint 17+ regions (922 with a cell record): per cell median 3 own haplotypes (38% >= 5, 16.5% >= 10);
+largest single cell per region median 7 vs joint median 31; 44.5% of regions have a cell with >= 10.
+So many haplotypes do arise within single cells there, but the joint count is mostly the union.
+Tables: p8test/iap/prof/percell/nhap_regions.tsv, new GVCFs in percell/hc (scratchpad).

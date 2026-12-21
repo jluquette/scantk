@@ -187,6 +187,9 @@ public final class ScantkHC extends AssemblyRegionWalker {
               optional = true)
     public boolean activityOnly = false;
 
+    /** INFO on a GVCF's variant records: non-reference haplotypes of the region (combine's own tag is SCANTK_NHAP) */
+    static final String HC_NHAP = "SCANTK_HC_NHAP";
+
     @Argument(fullName = "region-log", doc = "E1: write each assembly region to PREFIX.mmqN.regions.tsv",
               optional = true)
     public String regionLog = null;
@@ -405,6 +408,8 @@ public final class ScantkHC extends AssemblyRegionWalker {
             b.writer = b.engine.makeVCFWriter(b.path, dict, createOutputVariantIndex, createOutputVariantMD5,
                     outputSitesOnlyVCFs);
             final Set<htsjdk.variant.vcf.VCFHeaderLine> toolLines = new java.util.LinkedHashSet<>(getDefaultToolVCFHeaderLines());
+            toolLines.add(new htsjdk.variant.vcf.VCFInfoHeaderLine(HC_NHAP, 1, htsjdk.variant.vcf.VCFHeaderLineType.Integer,
+                    "Non-reference haplotypes this sample's own assembly gave the region, as scored by the pair-HMM (variant records only)"));
             if (lowMmq >= 0) {
                 toolLines.addAll(org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkLowMq.headerLines(lowMmq));
                 lowConfig = new org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkLowMq.Config(
@@ -672,7 +677,12 @@ public final class ScantkHC extends AssemblyRegionWalker {
             if (debugRegion != null && region.isActive() && !activityOnly) {
                 debugRegion(b, region, featureContext, referenceContext, calls);
             }
-            calls.forEach(b.writer::add);
+            final int nhap = Math.max(0, NativePairHMM.haplotypeCount - 1);
+            for (final VariantContext vc : calls) {
+                // variant records only: reference blocks stay as GATK writes them
+                final boolean variant = vc.getAlternateAlleles().stream().anyMatch(x -> !x.isNonRefAllele());
+                b.writer.add(variant ? new htsjdk.variant.variantcontext.VariantContextBuilder(vc).attribute(HC_NHAP, nhap).make() : vc);
+            }
             if (b.regionLog != null) {
                 b.regionLog.println(region.getContig() + "\t" + region.getStart() + "\t" + region.getEnd()
                         + "\t" + region.isActive() + "\t" + b.pulled[0] + "\t" + region.getReads().size()
