@@ -1939,3 +1939,21 @@ stage vs combine --no-indel (s1 rescoring covers them), against everyone-assembl
 rows alt equal 98.23% vs 95.65% (closer in 69 rows vs 18); all cell rows 97.11% vs 92.01%. Indel
 alleles: candidates alt equal 98.56% vs 94.61% (113 vs 10). The joint indel stage materially corrects
 nearby SNVs and indels. Without it combine takes ~104 s vs ~151 s per piece (rescore grows to 77/113 s).
+
+### High-haplotype regions vs repeat context (2026-12-21, Joe away)
+
+Joe suspects 17-32 haplotype regions are mostly artifacts, often in homopolymers, and may be worth
+masking; next brainstorm looks at examples. Reference context of the 2,446 indel-stage regions (s1,
+m22+m24; longest homopolymer, longest 2-4 bp STR in the region span):
+
+| haplotypes | regions | homopolymer >= 8 | hp >= 8 or STR >= 12 bp |
+|---|---|---|---|
+| 0-4 | 1,212 | 8.8% | 10.8% |
+| 5-16 | 310 | 57.7% | 64.8% |
+| 17-31 | 680 | 79.7% | 87.2% |
+| 32+ | 244 | 46.3% | 49.2% |
+
+Of the time in 17+ haplotype regions: homopolymer >= 8 72%, STR >= 12 bp 8%, neither 20%. The 32+
+regions are less often homopolymers (median longest run 7): a separate kind to look at. Ten example
+regions (top time per context) for the brainstorm: p8test/iap/prof/jfr/high_hap_examples.tsv
+(scratchpad); per-region read/haplotype counts in m22.diag.tsv, m24.diag.tsv there.
