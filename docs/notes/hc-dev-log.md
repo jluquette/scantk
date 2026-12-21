@@ -2030,3 +2030,24 @@ haplotypes that differ only outside them. So the haplotype count is combinatoria
 low-support error branches, which will grow with cell count; pruning (min k-mer support / adaptive
 pruning by sample count) is the lever rather than multiallelic prediction. Figure and scripts:
 p8test/iap/multi/fig2 (graph.py, reads.py, fig.R, assembly_example.png).
+
+## 2026-12-21: samples+1 noise branches (measurements)
+
+Joe noticed that the 7 noise edges in the 22:22069826 example each have one more alt read than samples.
+Survey of 1,507 dumped indel-stage regions (pieces 22, 24; joint pair-HMM, read favours an event by >= 0.2 log10):
+- 62% of events with 2-10 alt reads have reads = samples + 1; the extra read is the mate of a counted read in only
+  9.8% of those, otherwise another fragment of the same cell. 2,519 involve >= 2 samples (2,128 in 17+ haplotype regions).
+  Single-cell 2-read events (1,452) look like low-depth somatic candidates and are left alone.
+- Principle (Joe): carrier cells show ~50%/100% alt reads; 1 read per cell across cells is noise, not a clone.
+
+Pileup predictor (BAM, MAPQ 60, BQ >= 10, no dups; total = samples + 1, >= 2 samples, no bulk read):
+recall 73.7%, precision 73.1% against the pair-HMM label; flags 0 calls. Misses mostly SNVs with more pileup reads.
+
+Graph pruning (experimental, SCANTK_SP1=1, SCANTK_SP1_EXEMPT=Bulk_NA12878): shadowed AbstractReadThreadingGraph and
+MultiSampleEdge record per-sample read counts per edge; graphs/ScantkSamplesPlusOne drops non-reference chains with the
+samples+1 profile right after GATK's chain pruning, before haplotypes are listed. Off: output identical (base2 run).
+On, both pieces: indel stage 263 -> 234 s (-11%), collate CPU 559 -> 533 s (-5%); records per region at the 31-haplotype
+cap 54.5% -> 38.3% (median 31 -> 17); 11,424 of 49,091 tracked chains pruned. Output: records 5418 -> 5360 (75 positions
+lost, 17 gained, 83 allele changes; multiallelic 336 -> 304); cell candidate rows equal 95.50%, bulk GT 99.96%; one call
+position changes only another cell's ref count. Some real-looking cell counts move (C6 22532477 CAAAAA 12 -> 2).
+Over-pruning caveat applies (OPEN entry above).

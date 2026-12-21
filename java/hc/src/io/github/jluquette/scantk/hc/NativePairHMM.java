@@ -184,12 +184,26 @@ public final class NativePairHMM extends LoglessPairHMM {
     // Debugging (figures): SCANTK_DUMP_PREFIX and SCANTK_DUMP_POS set -> every pair-HMM call whose reference
     // haplotype spans POS appends to PREFIX.haplotypes.tsv and PREFIX.likelihoods.tsv (log10 per read x haplotype).
     private static final String DUMP_PREFIX = System.getenv("SCANTK_DUMP_PREFIX");
-    private static final int DUMP_POS = System.getenv("SCANTK_DUMP_POS") == null ? -1 : Integer.parseInt(System.getenv("SCANTK_DUMP_POS"));
+    // SCANTK_DUMP_POS: one position, a comma-separated list, or @FILE (one position per line)
+    private static final int[] DUMP_POS = dumpPositions(System.getenv("SCANTK_DUMP_POS"));
+
+    private static int[] dumpPositions(final String v) {
+        if (v == null) {
+            return new int[0];
+        }
+        try {
+            final List<String> items = v.startsWith("@") ? java.nio.file.Files.readAllLines(java.nio.file.Paths.get(v.substring(1)))
+                    : java.util.Arrays.asList(v.split(","));
+            return items.stream().map(String::trim).filter(x -> !x.isEmpty()).mapToInt(Integer::parseInt).sorted().toArray();
+        } catch (final java.io.IOException ex) {
+            throw new RuntimeException(ex);
+        }
+    }
     private static int dumpCall = 0;
     private static long dumpLastFingerprint = 0;
 
     private static synchronized void dump(final LikelihoodMatrix<GATKRead, Haplotype> lk, final List<Haplotype> alleles) {
-        if (DUMP_PREFIX == null || DUMP_POS < 0) {
+        if (DUMP_PREFIX == null || DUMP_POS.length == 0) {
             return;
         }
         Haplotype ref = null;
@@ -198,10 +212,16 @@ public final class NativePairHMM extends LoglessPairHMM {
                 ref = h;
             }
         }
-        if (ref == null || ref.getGenomeLocation() == null || DUMP_POS < ref.getGenomeLocation().getStart()
-                || DUMP_POS > ref.getGenomeLocation().getEnd()) {
+        if (ref == null || ref.getGenomeLocation() == null) {
             return;
         }
+        final int lo = ref.getGenomeLocation().getStart(), hi = ref.getGenomeLocation().getEnd();
+        int k = java.util.Arrays.binarySearch(DUMP_POS, lo);
+        k = k >= 0 ? k : -k - 1;
+        if (k >= DUMP_POS.length || DUMP_POS[k] > hi) {
+            return;
+        }
+        final int matched = DUMP_POS[k];
         final int call = ++dumpCall;
         // the assembly graph GATK wrote for this region (--graph-output, overwritten per region): keep a copy per haplotype set
         final String graph = System.getenv("SCANTK_DUMP_GRAPH");
@@ -213,7 +233,14 @@ public final class NativePairHMM extends LoglessPairHMM {
                 throw new RuntimeException(ex);
             }
         }
+        final boolean newSet = haplotypeFingerprint != dumpLastFingerprint;
         dumpLastFingerprint = haplotypeFingerprint;
+        try (java.io.PrintWriter cw = new java.io.PrintWriter(new java.io.FileWriter(DUMP_PREFIX + ".calls.tsv", true))) {
+            cw.println(call + "\t" + matched + "\t" + ref.getGenomeLocation() + "\t" + alleles.size() + "\t" + lk.evidenceCount()
+                    + "\t" + Long.toHexString(haplotypeFingerprint) + "\t" + (newSet ? 1 : 0));
+        } catch (final java.io.IOException ex) {
+            throw new RuntimeException(ex);
+        }
         try (java.io.PrintWriter hw = new java.io.PrintWriter(new java.io.FileWriter(DUMP_PREFIX + ".haplotypes.tsv", true));
              java.io.PrintWriter lw = new java.io.PrintWriter(new java.io.FileWriter(DUMP_PREFIX + ".likelihoods.tsv", true))) {
             for (int a = 0; a < alleles.size(); a++) {

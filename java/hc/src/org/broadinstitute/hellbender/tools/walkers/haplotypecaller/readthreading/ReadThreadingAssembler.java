@@ -2,6 +2,7 @@
  * SCANTK: copy of GATK 4.7.0.0's ReadThreadingAssembler (BSD 3-Clause, Broad Institute),
  * shadowed on scantk's classpath, with one change marked SCANTK in runLocalAssembly:
  * assembly uses only the reads ScantkAssemblyScreen keeps. With no screen set it is unchanged.
+ * Also (SCANTK, off unless SCANTK_SP1=1): samples+1 chain pruning after GATK's chain pruning.
  */
 package org.broadinstitute.hellbender.tools.walkers.haplotypecaller.readthreading;
 
@@ -682,6 +683,7 @@ public final class ReadThreadingAssembler {
         // and unnecessarily abort assembly
         if (pruneBeforeCycleCounting) {
             chainPruner.pruneLowWeightChains(rtgraph);
+            org.broadinstitute.hellbender.tools.walkers.haplotypecaller.graphs.ScantkSamplesPlusOne.apply(rtgraph); // SCANTK (off by default)
         }
 
         // sanity check: make sure there are no cycles in the graph, unless we are in experimental mode
@@ -707,6 +709,7 @@ public final class ReadThreadingAssembler {
     private AssemblyResult getAssemblyResult(final AbstractReadThreadingGraph rtgraph, final SmithWatermanAligner aligner, final SWParameters danglingEndSWParameters, final DotFilePrinter dotFilePrinter) {
         if (!pruneBeforeCycleCounting) {
             chainPruner.pruneLowWeightChains(rtgraph);
+            org.broadinstitute.hellbender.tools.walkers.haplotypecaller.graphs.ScantkSamplesPlusOne.apply(rtgraph); // SCANTK (off by default)
         }
 
         dotFilePrinter.saveGraphIfDebugEnabled(rtgraph, "chain_pruned_readthreading_graph");
