@@ -131,6 +131,8 @@ pub fn run(cfg: &Cfg, reference: &str, chrom: &str, start: u32, end: u32, clen: 
     args.extend(["--mmq", "60", "--low-mmq", "1"].iter().map(|x| x.to_string()));
     args.extend(mode_args(cfg)?);
     args.extend(["--locus-metrics".into(), metrics.clone()]);
+    // debugging: SCANTK_COMBINE_EXTRA, whitespace-separated, appended to combine's arguments
+    if let Ok(x) = std::env::var("SCANTK_COMBINE_EXTRA") { args.extend(x.split_whitespace().map(String::from)); }
     args.extend(["--hc-args".into(), HC_ARGS.into(), "--dbsnp".into(), cfg.dbsnp.clone(), "-L".into(), format!("{}:{}-{}", chrom, start, end),
                  "-R".into(), reference.into(), "-O".into(), vcf.clone()]);
     let exe = scantk()?;

@@ -1913,3 +1913,14 @@ stage dominates). Not output-identical: different alleles in a shared assembly c
 One site leaves the region file (22:22794122 A>T); 166 rows at 36 positions change counts (75 cell alt,
 3 bulk alt). Against everyone-assembles: bulk-alt sites missed 29 both; SNV candidates ref+alt equal
 91.99 -> 92.00%, indel 89.76 -> 89.65%, indel germline het alt equal 94.98 -> 94.85%.
+
+### Profile of combine's joint indel stage (s1, m22+m24, 2026-12-21)
+
+Java Flight Recorder (JDK 17, settings=profile), main-thread samples: indel stage 66-69% of combine,
+rescoring 17-23%, genotyping 4-6%. Inside the indel stage: pair-HMM (our NativePairHMM) 69-72%, CRAM
+reading ~9%, assembly ~9%, Smith-Waterman (Java) ~6%, genotyping ~2%, activity profile <1%.
+Per-region counts (combine --diagnostics, via the new SCANTK_COMBINE_EXTRA debug hook in collate):
+2,446 regions, 193 s; region time tracks read bases x haplotype bases (r = 0.87). Regions with a
+haplotype record (1,431) score all 11 samples; the screen (8.1 of 11 samples) only limits assembly.
+Regions with 17+ haplotypes: 38% of regions, 87% of the time (32+: 10% of regions, 28%). Reads
+overlapping no haplotype event: 56% of reads, 21% of pair-HMM work. Top 10% of regions: 42% of time.
