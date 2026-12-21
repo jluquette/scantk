@@ -1,6 +1,6 @@
 /*
  * SCANTK: copy of GATK 4.7.0.0's MultiSampleEdge (BSD 3-Clause, Broad Institute), shadowed on
- * scantk's classpath, adding per-sample counts (marked SCANTK) for ScantkSamplesPlusOne.
+ * scantk's classpath, adding per-sample counts (marked SCANTK) for ScantkBranchPrune.
  */
 package org.broadinstitute.hellbender.tools.walkers.haplotypecaller.graphs;
 
@@ -94,7 +94,7 @@ public final class MultiSampleEdge extends BaseEdge {
         return currentSingleSampleMultiplicity;
     }
 
-    // SCANTK: per-sample counts, filled only when ScantkSamplesPlusOne is enabled (null otherwise)
+    // SCANTK: per-sample counts, filled only when ScantkBranchPrune is enabled (null otherwise)
     private java.util.Map<String, Integer> scantkPerSample = null;
 
     public void scantkRecordSample(final String sample) {

@@ -1,40 +1,43 @@
 /*
- * SCANTK (experimental, off unless SCANTK_SP1=1): prunes non-reference assembly-graph chains whose
- * read support has the "samples + 1" profile: reads spread over >= SCANTK_SP1_MIN_SAMPLES samples
- * (default 2), one read per sample except one sample with two, and no read from an exempt sample
- * (SCANTK_SP1_EXEMPT, comma list, e.g. the bulk). Per-sample support of a chain = the most reads that
- * sample puts on any one edge of the chain. Runs in ReadThreadingAssembler next to GATK's chain pruning,
- * i.e. before haplotypes are listed and scored. Chains with edges lacking per-sample data are kept.
- * SCANTK_SP1_RULES (comma list, default "sp1"): sp1 = the samples+1 rule above; one2 = reads from exactly one
- * non-exempt sample, exactly 2 reads; vaf = no exempt-sample read and every sample's VAF <= SCANTK_SP1_MAX_VAF
- * (default 0.10), VAF = chain reads / (chain reads + the sample's reads on the competing edges at the chain's start
- * vertex, or at its end vertex when the start has none). Chains without competing per-sample data are kept.
+ * SCANTK (experimental, off unless SCANTK_PRUNE=1): prunes non-reference assembly-graph chains whose per-sample read
+ * support looks like noise, right after GATK's chain pruning (before haplotypes are listed and scored).
+ * Per-sample support of a chain = the most reads that sample puts on any one edge of the chain. A chain with any read
+ * from an exempt sample (SCANTK_PRUNE_EXEMPT, comma list, e.g. the bulk) is never pruned. Rules (SCANTK_PRUNE_RULES,
+ * comma list; default all three):
+ *   scatter  - reads spread over >= SCANTK_PRUNE_MIN_SAMPLES samples (default 2), one per sample plus one extra read
+ *              (total = samples + 1)
+ *   lonepair - exactly 2 reads, both from one sample
+ *   lowvaf   - every sample's VAF <= SCANTK_PRUNE_MAX_VAF (default 0.10); VAF = chain reads / (chain reads + that
+ *              sample's reads on the competing edges at the chain's start vertex, or at its end vertex when the start
+ *              has none). Chains without competing per-sample data are kept.
+ * Chains with edges lacking per-sample data are kept.
  */
 package org.broadinstitute.hellbender.tools.walkers.haplotypecaller.graphs;
 
 import java.util.*;
 import java.util.concurrent.atomic.AtomicLong;
 
-public final class ScantkSamplesPlusOne<V extends BaseVertex, E extends BaseEdge> extends ChainPruner<V, E> {
-    private static final boolean ENABLED = "1".equals(System.getenv("SCANTK_SP1"));
+public final class ScantkBranchPrune<V extends BaseVertex, E extends BaseEdge> extends ChainPruner<V, E> {
+    private static final boolean ENABLED = "1".equals(System.getenv("SCANTK_PRUNE"));
     private static final Set<String> EXEMPT = new HashSet<>();
     private static final int MIN_SAMPLES;
-    private static final boolean RULE_SP1, RULE_ONE2, RULE_VAF;
+    private static final boolean RULE_SCATTER, RULE_LONEPAIR, RULE_LOWVAF;
     private static final double MAX_VAF;
     private static final AtomicLong GRAPHS = new AtomicLong(), CHAINS = new AtomicLong(), PRUNED = new AtomicLong();
     static {
-        final String ex = System.getenv("SCANTK_SP1_EXEMPT");
+        final String ex = System.getenv("SCANTK_PRUNE_EXEMPT");
         if (ex != null) for (final String s : ex.split(",")) if (!s.isEmpty()) EXEMPT.add(s);
-        final String m = System.getenv("SCANTK_SP1_MIN_SAMPLES");
+        final String m = System.getenv("SCANTK_PRUNE_MIN_SAMPLES");
         MIN_SAMPLES = m == null ? 2 : Integer.parseInt(m);
-        final String ru = System.getenv("SCANTK_SP1_RULES");
-        final List<String> rules = Arrays.asList((ru == null ? "sp1" : ru).split(","));
-        RULE_SP1 = rules.contains("sp1"); RULE_ONE2 = rules.contains("one2"); RULE_VAF = rules.contains("vaf");
-        final String mv = System.getenv("SCANTK_SP1_MAX_VAF");
+        final String ru = System.getenv("SCANTK_PRUNE_RULES");
+        final List<String> rules = Arrays.asList((ru == null ? "scatter,lonepair,lowvaf" : ru).split(","));
+        RULE_SCATTER = rules.contains("scatter"); RULE_LONEPAIR = rules.contains("lonepair"); RULE_LOWVAF = rules.contains("lowvaf");
+        for (final String r : rules) if (!Arrays.asList("scatter", "lonepair", "lowvaf").contains(r)) throw new IllegalArgumentException("SCANTK_PRUNE_RULES: unknown rule " + r);
+        final String mv = System.getenv("SCANTK_PRUNE_MAX_VAF");
         MAX_VAF = mv == null ? 0.10 : Double.parseDouble(mv);
         if (ENABLED) Runtime.getRuntime().addShutdownHook(new Thread(() -> System.err.println(
-                "SCANTK_SP1: graphs " + GRAPHS + ", non-ref chains with per-sample data " + CHAINS + ", pruned " + PRUNED
-                + " (rules sp1=" + RULE_SP1 + " one2=" + RULE_ONE2 + " vaf<=" + (RULE_VAF ? String.valueOf(MAX_VAF) : "off") + ", exempt " + EXEMPT + ", min samples " + MIN_SAMPLES + ")")));
+                "SCANTK_PRUNE: graphs " + GRAPHS + ", non-ref chains with per-sample data " + CHAINS + ", pruned " + PRUNED
+                + " (scatter=" + RULE_SCATTER + " lonepair=" + RULE_LONEPAIR + " lowvaf<=" + (RULE_LOWVAF ? String.valueOf(MAX_VAF) : "off") + ", exempt " + EXEMPT + ", min samples " + MIN_SAMPLES + ")")));
     }
 
     public static boolean enabled() { return ENABLED; }
@@ -43,7 +46,7 @@ public final class ScantkSamplesPlusOne<V extends BaseVertex, E extends BaseEdge
     public static <V extends BaseVertex, E extends BaseEdge> void apply(final BaseGraph<V, E> graph) {
         if (!ENABLED) return;
         GRAPHS.incrementAndGet();
-        new ScantkSamplesPlusOne<V, E>().pruneLowWeightChains(graph);
+        new ScantkBranchPrune<V, E>().pruneLowWeightChains(graph);
     }
 
     /** Every sample's reads on the chain are <= MAX_VAF of (chain + competing edges at the branch point). */
@@ -92,10 +95,10 @@ public final class ScantkSamplesPlusOne<V extends BaseVertex, E extends BaseEdge
                 total += x.getValue();
                 if (EXEMPT.contains(x.getKey())) exempt = true;
             }
-            final boolean sp1 = RULE_SP1 && best.size() >= MIN_SAMPLES && total == best.size() + 1;
-            final boolean one2 = RULE_ONE2 && best.size() == 1 && total == 2;
-            final boolean vaf = RULE_VAF && !exempt && !sp1 && !one2 && lowVaf(chain, best);
-            if (!exempt && (sp1 || one2 || vaf)) { out.add(chain); PRUNED.incrementAndGet(); }
+            final boolean scatter = RULE_SCATTER && best.size() >= MIN_SAMPLES && total == best.size() + 1;
+            final boolean lonepair = RULE_LONEPAIR && best.size() == 1 && total == 2;
+            final boolean lowvaf = RULE_LOWVAF && !exempt && !scatter && !lonepair && lowVaf(chain, best);
+            if (!exempt && (scatter || lonepair || lowvaf)) { out.add(chain); PRUNED.incrementAndGet(); }
         }
         return out;
     }

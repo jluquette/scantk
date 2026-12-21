@@ -2117,3 +2117,18 @@ on the competing edges at the branch point). Same-batch runs, both pieces (8 job
 
 The VAF rule alone is the gentlest so far: no candidate rows lost, no call position changed, 1 record with QUAL >= 100
 lost (24160856 T>G, 119.8). Collate CPU differences between the pruned runs are within the ~5% noise.
+
+## 2026-12-21: pruning rules renamed; where collate time goes with them on
+
+ScantkSamplesPlusOne -> ScantkBranchPrune. Switches: SCANTK_PRUNE=1 (on), SCANTK_PRUNE_RULES (default all three),
+SCANTK_PRUNE_EXEMPT, SCANTK_PRUNE_MAX_VAF (0.10), SCANTK_PRUNE_MIN_SAMPLES (2). Rules: scatter (was sp1: one read per
+sample plus one extra, >= 2 samples), lonepair (was one2: exactly 2 reads, one sample), lowvaf (was vaf: every sample
+<= 10% VAF). Renamed build reproduces the sp1,one2,vaf run exactly (combine.vcf diff 0, both pieces).
+
+Time with all three rules (2 jobs only, lightly loaded; both pieces, wall seconds): collate 285.5 s, CPU 401 s.
+- combine indel stage 131.7 (46%), rescore 68.4 (24%: scoring calls 35.1, read queries 7.9, region stream 7.2,
+  ~18 unlabelled), genotype 18.3 (6%), candidates 13.5 (5%), pileup 11.0 (4%), filter 4.3 (2%).
+- outside combine stages: ~20 s JVM start/GVCF output inside reassembly, ~18 s collate's own C work.
+- CPU exceeds wall by ~115 s (JVM GC/JIT threads): ~29% of CPU.
+- Rescore's shared haplotypes dropped 7.1-7.6 -> 1.9-2.3 per region with pruning, but its scoring-call time barely
+  moved (per-call overhead, not haplotype count).

@@ -1,7 +1,7 @@
 /*
  * SCANTK: copy of GATK 4.7.0.0's AbstractReadThreadingGraph (BSD 3-Clause, Broad Institute),
  * shadowed on scantk's classpath, with one change marked SCANTK in buildGraphIfNecessary: when
- * ScantkSamplesPlusOne is enabled, each edge records its per-sample read counts. Otherwise unchanged.
+ * ScantkBranchPrune is enabled, each edge records its per-sample read counts. Otherwise unchanged.
  */
 package org.broadinstitute.hellbender.tools.walkers.haplotypecaller.readthreading;
 
@@ -17,7 +17,7 @@ import org.broadinstitute.hellbender.tools.walkers.haplotypecaller.Kmer;
 import org.broadinstitute.hellbender.tools.walkers.haplotypecaller.graphs.BaseGraph;
 import org.broadinstitute.hellbender.tools.walkers.haplotypecaller.graphs.KmerSearchableGraph;
 import org.broadinstitute.hellbender.tools.walkers.haplotypecaller.graphs.MultiSampleEdge;
-import org.broadinstitute.hellbender.tools.walkers.haplotypecaller.graphs.ScantkSamplesPlusOne;
+import org.broadinstitute.hellbender.tools.walkers.haplotypecaller.graphs.ScantkBranchPrune;
 import org.broadinstitute.hellbender.utils.BaseUtils;
 import org.broadinstitute.hellbender.utils.Utils;
 import org.broadinstitute.hellbender.utils.read.AlignmentUtils;
@@ -351,7 +351,7 @@ public abstract class AbstractReadThreadingGraph extends BaseGraph<MultiDeBruijn
             }
 
             // flush the single sample edge values from the graph
-            final boolean scantkTrack = ScantkSamplesPlusOne.enabled() && !ANONYMOUS_SAMPLE.equals(sampleEntry.getKey());
+            final boolean scantkTrack = ScantkBranchPrune.enabled() && !ANONYMOUS_SAMPLE.equals(sampleEntry.getKey());
             for (final MultiSampleEdge e : edgeSet()) {
                 if (scantkTrack) e.scantkRecordSample(sampleEntry.getKey()); // SCANTK
                 e.flushSingleSampleMultiplicity();
