@@ -893,6 +893,67 @@ public final class ScantkCombine extends GATKTool {
         }
     }
 
+    /**
+     * One sample's reads handed out per region, as cellReads would give them (HaplotypeCaller's
+     * transformer, read filters and downsampler), from one forward query per contig instead of a query
+     * per region: a CRAM query seeks and decodes a whole container for the few reads a region needs.
+     * Spans must not move backwards except onto a new contig or a new pass (that restarts the query).
+     * Each region gets its own copies (HaplotypeCaller may modify a region's reads; padded spans overlap).
+     */
+    private final class ReadCursor {
+        private final ReadsPathDataSource ds;
+        private final HcArgs a;
+        private Iterator<GATKRead> reads = null;
+        private String contig = null;
+        private int floor = 0;
+        private final java.util.ArrayDeque<GATKRead> held = new java.util.ArrayDeque<>();
+        private GATKRead peek = null;
+
+        ReadCursor(final ReadsPathDataSource ds, final HcArgs a) {
+            this.ds = ds;
+            this.a = a;
+        }
+
+        List<GATKRead> overlapping(final SimpleInterval span) {
+            if (reads == null || !span.getContig().equals(contig) || span.getStart() < floor) {
+                final SAMFileHeader h = ds.getHeader();
+                contig = span.getContig();
+                final int len = h.getSequenceDictionary().getSequence(contig).getSequenceLength();
+                Iterator<GATKRead> it = ds.query(new SimpleInterval(contig, span.getStart(), len));
+                it = new ReadTransformingIterator(it, loadTransformer());
+                it = new ReadFilteringIterator(it, hcReadFilter(h));
+                if (a.region.maxReadsPerAlignmentStart > 0) {
+                    it = new ReadsDownsamplingIterator(it, new PositionalDownsampler(a.region.maxReadsPerAlignmentStart, h));
+                }
+                reads = it;
+                held.clear();
+                peek = null;
+            }
+            floor = span.getStart();
+            while (true) {
+                if (peek == null) {
+                    if (!reads.hasNext()) {
+                        break;
+                    }
+                    peek = reads.next();
+                }
+                if (peek.getStart() > span.getEnd()) {
+                    break;
+                }
+                held.add(peek);
+                peek = null;
+            }
+            held.removeIf(r -> r.getEnd() < span.getStart());
+            final List<GATKRead> out = new ArrayList<>();
+            for (final GATKRead r : held) {
+                if (r.getStart() <= span.getEnd()) {
+                    out.add(r.copy());
+                }
+            }
+            return out;
+        }
+    }
+
     private final Map<ReadsPathDataSource, LowCursor> lowCursors = new java.util.IdentityHashMap<>();
 
     private List<GATKRead> lowReads(final ReadsPathDataSource ds, final SimpleInterval padded) {
@@ -1497,6 +1558,10 @@ public final class ScantkCombine extends GATKTool {
     /** --rescore-assembly shared: half-width of the active span around each lacked position before merging. */
     private static final int SHARED_SPAN_PADDING = 25;
     private long sharedFallbacks = 0;
+    /** shared rescoring timers (ns): phase (a) region stream, scoring engine setup, scoring read queries, scoring calls */
+    private long tRegions = 0, tSetup = 0, tQuery = 0, tCall = 0;
+    /** SCANTK_QUERY_PER_REGION=1: the old per-region read queries in shared scoring (for timing and output checks) */
+    private final boolean queryPerRegion = System.getenv("SCANTK_QUERY_PER_REGION") != null;
 
     /**
      * --rescore-assembly shared. (a) Regions: the positions some sample lacks (outside indel intervals),
@@ -1536,8 +1601,14 @@ public final class ScantkCombine extends GATKTool {
                 final List<SimpleInterval> ivs = mergeSpans(w.iv.getContig(), spans);
                 final Iterator<AssemblyRegion> it = new ActivitySidecar.RegionIterator(regionReads(asmArgs, all, ivs), ivs, h,
                         asmArgs.region, ae, null);
-                while (it.hasNext()) {
+                while (true) {
+                    final long tr = System.nanoTime();
+                    if (!it.hasNext()) {
+                        tRegions += System.nanoTime() - tr;
+                        break;
+                    }
                     final AssemblyRegion region = it.next();
+                    tRegions += System.nanoTime() - tr;
                     final SimpleInterval sp = region.getSpan();
                     final java.util.NavigableMap<Integer, Set<String>> here = lackers.subMap(sp.getStart(), true, sp.getEnd(), true);
                     if (here.isEmpty()) {
@@ -1600,10 +1671,13 @@ public final class ScantkCombine extends GATKTool {
             if (works.stream().noneMatch(w -> w.shared.stream().anyMatch(s -> s.scored.contains(c.sample)))) {
                 continue;
             }
+            final long ts = System.nanoTime();
             final ReadsPathDataSource ds = openReads(Collections.singletonList(new GATKPath(c.reads).toPath()));
             try {
                 final SAMFileHeader ch = ds.getHeader();
                 final HaplotypeCallerEngine e = engine(scoreArgs, ch);
+                final ReadCursor cursor = queryPerRegion ? null : new ReadCursor(ds, scoreArgs);
+                tSetup += System.nanoTime() - ts;
                 try {
                     for (final Work w : works) {
                         for (final Shared s : w.shared) {
@@ -1612,8 +1686,11 @@ public final class ScantkCombine extends GATKTool {
                             }
                             final AssemblyRegion region = s.rec == null ? new AssemblyRegion(s.span, s.padded, true, ch)
                                     : new AssemblyRegion(s.rec.span, s.rec.paddedSpan, true, ch);
-                            final List<GATKRead> rs = cellReads(ds, region.getPaddedSpan(), scoreArgs, ch);
+                            final long tq = System.nanoTime();
+                            final List<GATKRead> rs = cursor == null ? cellReads(ds, region.getPaddedSpan(), scoreArgs, ch)
+                                    : cursor.overlapping(region.getPaddedSpan());
                             region.addAll(rs);
+                            tQuery += System.nanoTime() - tq;
                             s.scoreReads += rs.size();
                             s.scoreSamples++;
                             if (s.rec != null) {
@@ -1634,6 +1711,7 @@ public final class ScantkCombine extends GATKTool {
                                 ScantkHaplotypeReuse.clear();
                             }
                             s.scoreNs += System.nanoTime() - t0;
+                            tCall += System.nanoTime() - t0;
                         }
                     }
                 } finally {
@@ -1657,9 +1735,10 @@ public final class ScantkCombine extends GATKTool {
         }
         logger.info(String.format("scantk combine: shared rescoring: %d regions; per region: participants %.2f (finders %.2f), "
                 + "assembly reads %.1f, non-reference haplotypes %.2f, scored samples %.2f, scored reads %.1f; "
-                + "regions with nothing recorded %d", n, part / (double) Math.max(1, n), fin / (double) Math.max(1, n),
+                + "regions with nothing recorded %d; seconds: region stream %.1f, scoring setup %.1f, scoring read queries %.1f, "
+                + "scoring calls %.1f", n, part / (double) Math.max(1, n), fin / (double) Math.max(1, n),
                 asmR / (double) Math.max(1, n), haps / (double) Math.max(1, n), scored / (double) Math.max(1, n),
-                scoreR / (double) Math.max(1, n), sharedFallbacks));
+                scoreR / (double) Math.max(1, n), sharedFallbacks, tRegions / 1e9, tSetup / 1e9, tQuery / 1e9, tCall / 1e9));
     }
 
     /** The AD of union allele a (at p, longest REF lr) in rescored record vc's genotype: {ref, alt, DP}, or null. */

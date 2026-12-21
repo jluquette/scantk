@@ -1875,3 +1875,16 @@ K=2 adds 0.13 finders per region (most alleles have one GVCF holder). Metrics (s
 regions, 2.24 participants, 155 assembly reads, median 3 haplotypes (9.4% at the cap), 2.67 scored
 samples per region; assembly 37 s and scoring 74 s of the 333 s rescore stage: the rest is per-sample
 engine setup and per-region read queries, the next thing to cut.
+
+### Shared scoring reads: one forward stream per sample (2026-12-21)
+
+Timers on s1, 22:22-23 Mb: rescore 86.9 s = scoring read queries 59.6 s (one CRAM query per scored
+sample per region, ~3,700: each seeks and decodes a whole container for ~65 reads), pair-HMM 13.8 s,
+assembly ~10 s, phase (a) region stream 3.2 s (all samples, one forward pass: left as is), engine
+setup 0.1 s. New ReadCursor: one forward query per sample and contig, a held window, each region given
+copies of the reads overlapping its padded span (same transformer, filters, downsampler). Output
+identical on m22 and m24 (all 11 samples' counts; locus metrics apart from times); read queries
+59.6 -> 3.3 s, rescore 86.9 -> 29.9 s. SCANTK_QUERY_PER_REGION=1 restores the old queries.
+
+Same-load timing (two jobs at a time): CPU m22 default 229 s, s1 226 s; m24 default 253 s, s1 269 s.
+s1 now costs about what default does, with a third of default's missed bulk evidence.
