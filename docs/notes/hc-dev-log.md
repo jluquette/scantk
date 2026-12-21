@@ -2081,3 +2081,11 @@ reads (scalt 3..). Same-batch runs (base3, one2, sp1one2 run together; base3 out
 
 The two rules compound (haplotypes multiply over branches). Calls: no alt count changes; one2 moves ref counts of two
 other cells at 22830035. Timing noise between identical runs is ~5%.
+
+## 2026-12-21: why big haplotype drops give small time savings (sp1 survey diag, survey/captime.R)
+
+Region time is concentrated: regions with 31+ assembled haplotypes are 777 of 2,444 but 78% of joint indel-stage time.
+With sp1, 503 of them stay at 31+ (56% of all time) and their time is unchanged (-0.4%); the 274 that fall below 31
+save 35%. Per-record and per-region medians move a lot because they are dominated by the many cheap regions.
+Time also scales sublinearly with haplotypes: log-log fit time ~ haps^0.38 x read_bases^0.75. Indel stage is ~45%
+of collate CPU (rescore, candidates, pileup, genotype unaffected).
