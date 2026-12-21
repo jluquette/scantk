@@ -1924,3 +1924,18 @@ Per-region counts (combine --diagnostics, via the new SCANTK_COMBINE_EXTRA debug
 haplotype record (1,431) score all 11 samples; the screen (8.1 of 11 samples) only limits assembly.
 Regions with 17+ haplotypes: 38% of regions, 87% of the time (32+: 10% of regions, 28%). Reads
 overlapping no haplotype event: 56% of reads, 21% of pair-HMM work. Top 10% of regions: 42% of time.
+
+### Indel-stage read drops and SNVs inside indel intervals (2026-12-21)
+
+New experimental combine `--indel-score-drop nonpart|nooverlap|noindel` (reads removed after assembly,
+before the pair-HMM; counted nowhere). s1, m22/m24, ten runs at once (busy machine): indel stage
+193/199 s with none; nonpart (11% of reads) 182/199; nooverlap (49%) 173/192; noindel (12%) 170/179;
+all three (65%) 147/169. Count rows changed vs none: nonpart 1,239 (108 lose all alt), nooverlap 31
+(0), noindel 6,865 (186 lose all alt: HaplotypeCaller credits reads with no I/D/S op to indels after
+realignment), all 7,385. Read pruning is not the lever: the cost sits in high-haplotype regions where
+reads are informative.
+SNVs inside indel intervals (1,791 of 8,207 SNV alleles; 23% of SNV candidates): with the indel
+stage vs combine --no-indel (s1 rescoring covers them), against everyone-assembles: candidate cell
+rows alt equal 98.23% vs 95.65% (closer in 69 rows vs 18); all cell rows 97.11% vs 92.01%. Indel
+alleles: candidates alt equal 98.56% vs 94.61% (113 vs 10). The joint indel stage materially corrects
+nearby SNVs and indels. Without it combine takes ~104 s vs ~151 s per piece (rescore grows to 77/113 s).

@@ -167,6 +167,13 @@ public final class ScantkCombine extends GATKTool {
     @Argument(fullName = "no-indel", doc = "Skip the indel intervals", optional = true)
     public boolean noIndel = false;
 
+    @Argument(fullName = "indel-score-drop", doc = "Experimental: reads of the joint indel stage left out of the "
+              + "pair-HMM and genotyping after assembly: nonpart (samples the assembly screen left out), nooverlap (reads "
+              + "overlapping no union allele of the region), noindel (reads with no I, D or S CIGAR op whose overlapped "
+              + "union alleles are all indels). Dropped reads count nowhere, DP included", optional = true)
+    public List<String> indelScoreDrop = new ArrayList<>();
+    private long isdReads = 0, isdNonpart = 0, isdNooverlap = 0, isdNoindel = 0;
+
     @Argument(fullName = "no-screen", doc = "Assemble indel intervals from all cells (--gatk-accuracy max)",
               optional = true)
     public Boolean noScreenArg = null;
@@ -1872,6 +1879,7 @@ public final class ScantkCombine extends GATKTool {
         try {
         while (it.hasNext()) {
             final AssemblyRegion region = it.next();
+            Set<String> screenKeep = null;
             if (!noScreen) {
                 final Set<String> keep = new HashSet<>();
                 for (int i = 0; i < w.indelIntervals.size(); i++) {
@@ -1881,7 +1889,10 @@ public final class ScantkCombine extends GATKTool {
                     }
                 }
                 ScantkAssemblyScreen.set(r -> keep.contains(ReadUtils.getSampleName(r, h)));
+                screenKeep = keep;
             }
+            final java.util.function.Predicate<GATKRead> scoreDrop = indelScoreDrop.isEmpty() ? null
+                    : scoreDropPredicate(w, region, screenKeep, h);
             if (patchMode()) {
                 ScantkHaplotypeReuse.record(w.pooled);
             }
@@ -1895,8 +1906,14 @@ public final class ScantkCombine extends GATKTool {
                 }
                 screenedCellRegions += screened.size();
                 if (!screened.isEmpty()) {
-                    ScantkAssemblyScreen.setGenotypingDrop(r -> screened.containsKey(ReadUtils.getSampleName(r, h)));
+                    ScantkAssemblyScreen.setGenotypingDrop(scoreDrop == null
+                            ? r -> screened.containsKey(ReadUtils.getSampleName(r, h))
+                            : r -> screened.containsKey(ReadUtils.getSampleName(r, h)) || scoreDrop.test(r));
+                } else if (scoreDrop != null) {
+                    ScantkAssemblyScreen.setGenotypingDrop(scoreDrop);
                 }
+            } else if (scoreDrop != null) {
+                ScantkAssemblyScreen.setGenotypingDrop(scoreDrop);
             }
             final List<ScantkHaplotypeReuse.Region> seen = new ArrayList<>();
             final List<Object[]> snap = new ArrayList<>();
@@ -2033,6 +2050,49 @@ public final class ScantkCombine extends GATKTool {
             diag.printf("%s\t%d\t%d\t%d\t%d\t%d\t%s\t%d\t%d\t%d\t%d\t%d%n", r.span.getContig(), r.span.getStart(),
                     r.span.getEnd(), r.haplotypes.size(), r.eventSpans.size(), hapBases, e.getKey(), v[0], v[1], v[2], v[3], ns);
         }
+    }
+
+    /** --indel-score-drop: which of a region's reads skip the pair-HMM (counted per rule, first rule that applies). */
+    private java.util.function.Predicate<GATKRead> scoreDropPredicate(final Work w, final AssemblyRegion region,
+                                                                     final Set<String> screenKeep, final SAMFileHeader h) {
+        final boolean nonpart = indelScoreDrop.contains("nonpart"), nooverlap = indelScoreDrop.contains("nooverlap"),
+                noindel = indelScoreDrop.contains("noindel");
+        final SimpleInterval ps = region.getPaddedSpan();
+        final List<int[]> al = new ArrayList<>();   // start, end, 1 if indel
+        for (final Map.Entry<Integer, TreeSet<String>> e : w.union.subMap(ps.getStart() - 200, true, ps.getEnd(), true).entrySet()) {
+            final String lr = w.refs.get(e.getKey());
+            for (final String a : e.getValue()) {
+                final int end = e.getKey() + lr.length() - 1;
+                if (end >= ps.getStart()) {
+                    al.add(new int[] {e.getKey(), end, a.length() != lr.length() ? 1 : 0});
+                }
+            }
+        }
+        return r -> {
+            isdReads++;
+            if (nonpart && screenKeep != null && !screenKeep.contains(ReadUtils.getSampleName(r, h))) {
+                isdNonpart++;
+                return true;
+            }
+            final int s0 = r.getSoftStart(), e0 = r.getSoftEnd();
+            boolean any = false, snv = false;
+            for (final int[] x : al) {
+                if (s0 <= x[1] + 1 && e0 >= x[0] - 1) {
+                    any = true;
+                    snv |= x[2] == 0;
+                }
+            }
+            if (nooverlap && !any) {
+                isdNooverlap++;
+                return true;
+            }
+            if (noindel && any && !snv && r.getCigarElements().stream().noneMatch(c -> c.getOperator() == htsjdk.samtools.CigarOperator.I
+                    || c.getOperator() == htsjdk.samtools.CigarOperator.D || c.getOperator() == htsjdk.samtools.CigarOperator.S)) {
+                isdNoindel++;
+                return true;
+            }
+            return false;
+        };
     }
 
     // ---- stage 6: in-process CombineGVCFs + GenotypeGVCFs
@@ -2388,6 +2448,11 @@ public final class ScantkCombine extends GATKTool {
                 + " reads in its window, " + ActivitySidecar.RegionIterator.maxRegionReads + " in one region");
         logger.info("scantk combine: BAM sequence dictionaries: " + sharedDicts.values().stream().mapToInt(List::size).sum()
                 + " distinct, " + dictsShared + " header copies shared");
+        if (!indelScoreDrop.isEmpty()) {
+            logger.info(String.format("scantk combine: --indel-score-drop %s: %d of %d reads left out of the pair-HMM (nonpart %d, "
+                    + "nooverlap %d, noindel %d)", String.join(",", indelScoreDrop), isdNonpart + isdNooverlap + isdNoindel, isdReads,
+                    isdNonpart, isdNooverlap, isdNoindel));
+        }
         logger.info("scantk combine: seconds by stage " + clock.secs.entrySet().stream()
                 .map(e -> String.format("%s %.1f", e.getKey(), e.getValue())).collect(Collectors.joining(", ")));
     }
