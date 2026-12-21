@@ -2065,3 +2065,19 @@ reference repeat context (scripts: p8test/iap/multi/survey/evreads2.py, cap.R).
 Open questions before any rule: per-cell VAF in the graph would need ref depth from the parallel reference chain;
 PTA allelic imbalance can make true hets low-VAF in a cell (the AB model's job), so a VAF rule must be checked against
 calls and the AB model. Over-pruning caveat applies.
+
+## 2026-12-21: pruning single-cell 2-read branches (one2)
+
+ScantkSamplesPlusOne gains SCANTK_SP1_RULES (comma list: sp1, one2; default sp1). one2 drops non-reference chains whose
+reads come from exactly one non-exempt sample with exactly 2 reads. No call in the two test pieces has fewer than 3 alt
+reads (scalt 3..). Same-batch runs (base3, one2, sp1one2 run together; base3 output identical to base):
+
+| run | indel stage s | collate CPU s | at cap | median haps | cell candidates equal | records (multiallelic) |
+|---|---|---|---|---|---|---|
+| base3 | 290 | 590 | 54.5% | 31 | - | 5418 (336) |
+| one2 | 271 (-6.5%) | 579 (-2%) | 43.5% | 19 | 98.13% | 5373 (328) |
+| sp1 (earlier batch, vs base2 263/560) | 234 (-11%) | 533 (-5%) | 38.3% | 17 | 95.50% | 5360 (304) |
+| sp1+one2 | 219 (-25%) | 526 (-11%) | 19.4% | 7 | 94.42% | 5311 (294) |
+
+The two rules compound (haplotypes multiply over branches). Calls: no alt count changes; one2 moves ref counts of two
+other cells at 22830035. Timing noise between identical runs is ~5%.

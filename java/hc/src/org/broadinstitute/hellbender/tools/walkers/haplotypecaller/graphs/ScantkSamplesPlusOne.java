@@ -5,6 +5,8 @@
  * (SCANTK_SP1_EXEMPT, comma list, e.g. the bulk). Per-sample support of a chain = the most reads that
  * sample puts on any one edge of the chain. Runs in ReadThreadingAssembler next to GATK's chain pruning,
  * i.e. before haplotypes are listed and scored. Chains with edges lacking per-sample data are kept.
+ * SCANTK_SP1_RULES (comma list, default "sp1"): sp1 = the samples+1 rule above; one2 = reads from exactly one
+ * non-exempt sample, exactly 2 reads.
  */
 package org.broadinstitute.hellbender.tools.walkers.haplotypecaller.graphs;
 
@@ -15,15 +17,19 @@ public final class ScantkSamplesPlusOne<V extends BaseVertex, E extends BaseEdge
     private static final boolean ENABLED = "1".equals(System.getenv("SCANTK_SP1"));
     private static final Set<String> EXEMPT = new HashSet<>();
     private static final int MIN_SAMPLES;
+    private static final boolean RULE_SP1, RULE_ONE2;
     private static final AtomicLong GRAPHS = new AtomicLong(), CHAINS = new AtomicLong(), PRUNED = new AtomicLong();
     static {
         final String ex = System.getenv("SCANTK_SP1_EXEMPT");
         if (ex != null) for (final String s : ex.split(",")) if (!s.isEmpty()) EXEMPT.add(s);
         final String m = System.getenv("SCANTK_SP1_MIN_SAMPLES");
         MIN_SAMPLES = m == null ? 2 : Integer.parseInt(m);
+        final String ru = System.getenv("SCANTK_SP1_RULES");
+        final List<String> rules = Arrays.asList((ru == null ? "sp1" : ru).split(","));
+        RULE_SP1 = rules.contains("sp1"); RULE_ONE2 = rules.contains("one2");
         if (ENABLED) Runtime.getRuntime().addShutdownHook(new Thread(() -> System.err.println(
                 "SCANTK_SP1: graphs " + GRAPHS + ", non-ref chains with per-sample data " + CHAINS + ", pruned " + PRUNED
-                + " (exempt " + EXEMPT + ", min samples " + MIN_SAMPLES + ")")));
+                + " (rules sp1=" + RULE_SP1 + " one2=" + RULE_ONE2 + ", exempt " + EXEMPT + ", min samples " + MIN_SAMPLES + ")")));
     }
 
     public static boolean enabled() { return ENABLED; }
@@ -55,7 +61,9 @@ public final class ScantkSamplesPlusOne<V extends BaseVertex, E extends BaseEdge
                 total += x.getValue();
                 if (EXEMPT.contains(x.getKey())) exempt = true;
             }
-            if (!exempt && best.size() >= MIN_SAMPLES && total == best.size() + 1) { out.add(chain); PRUNED.incrementAndGet(); }
+            final boolean sp1 = RULE_SP1 && best.size() >= MIN_SAMPLES && total == best.size() + 1;
+            final boolean one2 = RULE_ONE2 && best.size() == 1 && total == 2;
+            if (!exempt && (sp1 || one2)) { out.add(chain); PRUNED.incrementAndGet(); }
         }
         return out;
     }
