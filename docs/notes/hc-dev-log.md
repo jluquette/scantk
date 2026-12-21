@@ -2132,3 +2132,16 @@ Time with all three rules (2 jobs only, lightly loaded; both pieces, wall second
 - CPU exceeds wall by ~115 s (JVM GC/JIT threads): ~29% of CPU.
 - Rescore's shared haplotypes dropped 7.1-7.6 -> 1.9-2.3 per region with pruning, but its scoring-call time barely
   moved (per-call overhead, not haplotype count).
+
+## 2026-12-21: rescore profile (JFR) and overlap with the indel stage
+
+Piece 24, all three pruning rules, JFR profile settings (p8test/iap/multi/rprof/m24, agg.py, agg2.py). Main-thread
+samples: indel stage 50.5%, rescore 28.3%, genotype 7.4%, candidates 6.4%, pileup 6.1%.
+Rescore: scoring calls 50% (pair-HMM 45% of it, read decode 28%: the separate MAPQ>=1 cursor, lowReads), shared
+assembly from bulk + finders 22% (assembly 83%), cell read queries 14% (CRAM decode 79%), region stream 12.5% (CRAM
+decode 75%, all 11 samples decoded though ~2.2 participate).
+No duplicated assembly or pair-HMM: rescore positions exclude indel intervals. What is duplicated is read decoding:
+32% of all collate main-thread time is CRAM/htsjdk decode (indel 11.2, rescore 11.2, pileup 4.8, genotype 2.3,
+candidates 2.2 points). A cell's reads at a rescored position are decoded up to 4 times: pileup, region stream (all
+samples), cell cursor (MAPQ 60) and low-MAPQ cursor (MAPQ 1). Candidate fixes, output unchanged: one cell cursor at
+MAPQ 1 split by MAPQ (~11% of rescore); region stream from participants only, or no reads (~10% of rescore).
