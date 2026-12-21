@@ -1888,3 +1888,17 @@ identical on m22 and m24 (all 11 samples' counts; locus metrics apart from times
 
 Same-load timing (two jobs at a time): CPU m22 default 229 s, s1 226 s; m24 default 253 s, s1 269 s.
 s1 now costs about what default does, with a third of default's missed bulk evidence.
+
+### 1-read filter in collate's catalog (2026-12-21)
+
+combine's --min-cell-alt-reads only removed alleles from combine: 401 of the 425 it dropped on the two
+s1 pieces were still in the region file with GVCF/pileup counts, and sharing-test sites (no GVCF
+record) never reach combine. New `collate region --min-cell-alt-reads N` (default 2, 0 = off): after
+all counts, a site is dropped unless some cell has N+ alt reads (MAPQ 60, final counts) or the bulk's
+GVCF names the allele; blocks are rewritten with the kept rows, the manifest records the rule and
+count. s1 on m22+m24: 1,109 of 15,139 sites dropped (400 combine had dropped, 645 GVCF alleles that
+combine kept, 64 sharing-test only). The 645: combine's rule counts the GVCF AD and pileup at any
+MAPQ, collate's final count is MAPQ 60, so combine still rescores them. Kept rows identical to the
+unfiltered run. Against everyone-assembles on the two pieces: 0 of 47 calls and 12 of 18,394
+candidate rows fall on dropped sites; 11 dropped sites had 2-3 cell alt reads there (4 of them with
+bulk alt > 0). Refine was not rerun: on 2 Mb its model fits are not comparable to the 10 Mb baseline.

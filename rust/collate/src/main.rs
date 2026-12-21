@@ -40,6 +40,8 @@ more cells show non-reference reads than their noise tables (scantk pack) allow.
                          allele, every lacking sample scored against it; alleles with no cell\n\
                          at 2+ alt reads dropped unless a bulk's GVCF holds them;\n\
                          none = no reassembly [all]\n\
+  --min-cell-alt-reads N  drop sites where no cell has N alt reads (MAPQ 60, final counts) unless the\n\
+                         bulk's GVCF names the allele; 0 keeps every site [2]\n\
   --indel-events-dir D   D/NAME.events.tsv per sample: indel events for combine's assembly screen\n\
   --combine-java-options S  java options for scantk combine [-Xmx4g]\n\
   --dbsnp FILE           dbSNP VCF for scantk combine (needed with --reassembly all)\n\
@@ -47,7 +49,7 @@ view: prints a region file as text, or checks it (see scantk collate view --help
 
 fn region_main(args: &[String]) -> ffi::R<()> {
     let mut o = region::Opts { region: String::new(), out: String::new(), reference: String::new(), bulks: vec![], cells: vec![], threads: 1,
-                               alpha_screen: 1e-3, alpha_gain: 1e-6, alpha_near: 1e-4, calibrate: None, reassembly: "all".into(), events_dir: None, combine_java: "-Xmx4g".into(), dbsnp: None,
+                               alpha_screen: 1e-3, alpha_gain: 1e-6, alpha_near: 1e-4, calibrate: None, reassembly: "all".into(), min_cell_alt_reads: 2, events_dir: None, combine_java: "-Xmx4g".into(), dbsnp: None,
                                command: std::iter::once("scantk collate region".to_string()).chain(args.iter().cloned()).collect::<Vec<_>>().join(" ") };
     let mut i = 0;
     let val = |i: &mut usize| -> ffi::R<String> { *i += 1; args.get(*i).cloned().ok_or_else(|| format!("{} needs a value", args[*i - 1])) };
@@ -60,6 +62,7 @@ fn region_main(args: &[String]) -> ffi::R<()> {
             "--alpha-gain" => o.alpha_gain = val(&mut i)?.parse().map_err(|_| "--alpha-gain: not a number")?,
             "--alpha-near" => o.alpha_near = val(&mut i)?.parse().map_err(|_| "--alpha-near: not a number")?,
             "--alpha-screen" => o.alpha_screen = val(&mut i)?.parse().map_err(|_| "--alpha-screen: not a number")?,
+            "--min-cell-alt-reads" => o.min_cell_alt_reads = val(&mut i)?.parse().map_err(|_| "--min-cell-alt-reads: not a number")?,
             "--calibrate" => {
                 let v = val(&mut i)?;
                 let (a, b) = v.split_once(':').ok_or("--calibrate: expected N:FILE")?;

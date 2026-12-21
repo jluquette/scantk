@@ -64,6 +64,9 @@ pub struct Opts {
     pub calibrate: Option<(u32, String)>,
     /// C4: joint reassembly (scantk combine) with every sample; its java options
     pub reassembly: String, pub combine_java: String, pub dbsnp: Option<String>, pub events_dir: Option<String>,
+    /// the 1-read locus filter: a site no cell supports with this many alt reads (MAPQ 60, final
+    /// counts) is dropped unless the bulk's GVCF names the allele; 0 keeps every site
+    pub min_cell_alt_reads: u32,
 }
 
 struct Sample { path: String, role: &'static str, name: String, gvcfs: Vec<String>, evidence: Option<String>, size: u64, manifest_sha: String,
@@ -493,8 +496,8 @@ pub fn run(o: &Opts) -> R<()> {
         Some(r)
     } else { None };
     let keys: Vec<Key> = catalog.keys().cloned().collect();
-    let n = keys.len();
-    let sha = keys_sha(keys.iter().map(|k| (reg.chrom.as_str(), k.pos, k.refa.as_str(), k.alt.as_str())));
+    let n0 = keys.len();
+    let sha0 = keys_sha(keys.iter().map(|k| (reg.chrom.as_str(), k.pos, k.refa.as_str(), k.alt.as_str())));
     let share_p = |k: &Key| -> f64 {
         let a = tests.get(&k.pos).map(|t| t.p).unwrap_or(f64::NAN);
         if gvcf::muttype(k) != "indel" { return a; }
@@ -505,8 +508,9 @@ pub fn run(o: &Opts) -> R<()> {
     let tmp = format!("{}.tmp.d", o.out);
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).map_err(|e| format!("{}: {}", tmp, e))?;
-    let res = (|| -> R<()> {
-        let agg = Mutex::new((vec![0u32; n], vec![0u32; n], vec![0u64; n]));
+    let (n, sha) = (n0, sha0.clone());
+    let res = (|| -> R<(usize, String, usize)> {
+        let agg = Mutex::new((vec![0u32; n], vec![0u32; n], vec![0u64; n], vec![0u32; n]));
         let all_targeted = std::env::var("SCANTK_COLLATE_ALL_TARGETED").map(|v| v == "1").unwrap_or(false);
         par_map(samples.len(), o.threads, |i| -> R<()> {
             let s = &samples[i];
@@ -567,7 +571,7 @@ pub fn run(o: &Opts) -> R<()> {
                 let mut g = agg.lock().unwrap();
                 for j in 0..n {
                     if c[0][j] != NA && c[0][j] > 0 { g.0[j] += 1; }
-                    if c[3][j] != NA && c[3][j] > 0 { g.1[j] += 1; g.2[j] += c[3][j] as u64; }
+                    if c[3][j] != NA && c[3][j] > 0 { g.1[j] += 1; g.2[j] += c[3][j] as u64; g.3[j] = g.3[j].max(c[3][j]); }
                 }
             }
             let names = ["dp", "dp1", "ref", "alt", "ref1", "alt1", "src", "cig_m", "cig_id", "cig_hs", "cig_other", "cig_dp", "gt"];
@@ -575,11 +579,33 @@ pub fn run(o: &Opts) -> R<()> {
                             columns: names.iter().map(|x| x.to_string()).zip(c).collect() };
             b.write(&format!("{}/{}.bin", tmp, s.name))
         }).into_iter().collect::<R<Vec<()>>>()?;
-        let (cov, calt, atot) = agg.into_inner().unwrap();
+        let (cov, calt, atot, maxalt) = agg.into_inner().unwrap();
+        // The 1-read locus filter: drop sites with at most min-1 alt reads in every cell, unless the
+        // bulk's GVCF names the allele. Blocks are rewritten with the kept rows only.
+        let keep: Vec<bool> = catalog.values().zip(&maxalt).map(|(src, &m)| o.min_cell_alt_reads == 0 || m >= o.min_cell_alt_reads || src[1]).collect();
+        let dropped = keep.iter().filter(|&&k| !k).count();
+        let n = n - dropped;
+        let sha = if dropped == 0 { sha } else {
+            keys_sha(keys.iter().zip(&keep).filter(|(_, &k)| k).map(|(k, _)| (reg.chrom.as_str(), k.pos, k.refa.as_str(), k.alt.as_str())))
+        };
+        if dropped > 0 {
+            par_map(samples.len(), o.threads, |i| -> R<()> {
+                let p = format!("{}/{}.bin", tmp, samples[i].name);
+                let mut b = Block::read(&p, None)?;
+                for (_, col) in b.columns.iter_mut() {
+                    let mut it = keep.iter();
+                    col.retain(|_| *it.next().unwrap());
+                }
+                b.n_sites = n as u64;
+                b.sites_sha256 = sha.clone();
+                b.write(&p)
+            }).into_iter().collect::<R<Vec<()>>>()?;
+        }
 
         let mut sites = BgzfWriter::create(&format!("{}/sites.tsv.gz", tmp))?;
         sites.write(SITES_HEADER.as_bytes())?;
         for (j, (k, src)) in catalog.iter().enumerate() {
+            if !keep[j] { continue; }
             let s: Vec<&str> = ["gvcf", "bulk", "shared", "reassembly"].iter().zip(src).filter(|(_, &b)| b).map(|(x, _)| *x).collect();
             sites.write(format!("{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t.\n", reg.chrom, k.pos, k.refa, k.alt, gvcf::muttype(k),
                                 s.join(","), cov[j], calt[j], atot[j], fmt_p(share_p(k))).as_bytes())?;
@@ -613,6 +639,9 @@ pub fn run(o: &Opts) -> R<()> {
             ])).collect())),
             ("stages", J::obj(vec![
                 ("catalog", J::s("gvcf union + sharing test")),
+                ("min_cell_alt_reads", J::obj(vec![("min", J::n(o.min_cell_alt_reads as u64)),
+                    ("rule", J::s("sites where no cell has this many alt reads (MAPQ 60, final counts) are dropped unless the bulk's GVCF names the allele")),
+                    ("catalog_sites", J::n(n0 as u64)), ("dropped", J::n(dropped as u64))])),
                 ("sharing_test", J::obj(vec![
                     ("statistic", J::s("cells with >= 1 non-reference read (MAPQ 60, any allele); null: each cell's noise table, by context and depth")),
                     ("p_value", J::s("exact Poisson-binomial upper tail")),
@@ -650,12 +679,13 @@ pub fn run(o: &Opts) -> R<()> {
             if h.is_some() { z.add_file(&format!("depth/{}.tsv.gz", smp.name), &format!("{}/{}.depth.tsv.gz", tmp, smp.name))?; }
         }
         z.finish()?;
-        std::fs::rename(&part, &o.out).map_err(|e| format!("{}: {}", o.out, e))
+        std::fs::rename(&part, &o.out).map_err(|e| format!("{}: {}", o.out, e))?;
+        Ok((n, sha, dropped))
     })();
     let _ = std::fs::remove_dir_all(&tmp);
     if std::env::var_os("SCANTK_COLLATE_KEEP").is_none() { let _ = std::fs::remove_dir_all(&rdir); }   // debugging: keep combine's files
     if res.is_err() { let _ = std::fs::remove_file(format!("{}.part", o.out)); }
-    res?;
+    let (n, _, dropped) = res?;
     if let Some((_, path)) = &o.calibrate {
         let mut w = std::fs::File::create(path).map_err(|e| format!("{}: {}", path, e))?;
         use std::io::Write;
@@ -663,8 +693,8 @@ pub fn run(o: &Opts) -> R<()> {
         for p in &calib { let t = &tests[p]; s.push_str(&format!("{}\t{}\t{}\t{}\t{}\n", p, t.n, t.k, t.reads, fmt_p(t.p))); }
         w.write_all(s.as_bytes()).map_err(|e| format!("{}: {}", path, e))?;
     }
-    eprintln!("scantk collate region {}: {} samples, {} sites ({} gained by sharing at {} positions; {} screened), {} near-miss rows, {}{:.1} s",
-              reg.query(), samples.len(), n, n_gain_sites, n_gain_pos, screened.len(), nearmiss.len(),
+    eprintln!("scantk collate region {}: {} samples, {} sites ({} dropped by --min-cell-alt-reads; {} gained by sharing at {} positions; {} screened), {} near-miss rows, {}{:.1} s",
+              reg.query(), samples.len(), n, dropped, n_gain_sites, n_gain_pos, screened.len(), nearmiss.len(),
               rea.as_ref().map(|r| format!("reassembly {} records in {:.1} s, ", r.records, r.seconds)).unwrap_or_default(), t0.elapsed().as_secs_f64());
     Ok(())
 }
