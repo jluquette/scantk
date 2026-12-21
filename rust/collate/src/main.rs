@@ -33,6 +33,8 @@ more cells show non-reference reads than their noise tables (scantk pack) allow.
                          others: all = every sample in reassembly and PairHMM everywhere (no pruning);\n\
                          maxc, default = combine's presets with --max-haplotypes 32 and skip-identical;\n\
                          h2 = default, bulks never screened, confidently reference cells not scored;\n\
+                         e1, e2, e3 = default, bulks never screened, rescoring assembles the rescored\n\
+                         samples' reads plus 0, 1 or 2 top finders per lacking allele;\n\
                          none = no reassembly [all]\n\
   --indel-events-dir D   D/NAME.events.tsv per sample: indel events for combine's assembly screen\n\
   --combine-java-options S  java options for scantk combine [-Xmx4g]\n\
@@ -61,7 +63,7 @@ fn region_main(args: &[String]) -> ffi::R<()> {
             }
             "--reassembly" => {
                 let m = val(&mut i)?;
-                if m != "none" && !reassembly::MODES.contains(&m.as_str()) { return Err(format!("--reassembly: all, maxc, default, h2 or none, not {}", m)); }
+                if m != "none" && !reassembly::MODES.contains(&m.as_str()) { return Err(format!("--reassembly: all, maxc, default, h2, e1, e2, e3 or none, not {}", m)); }
                 o.reassembly = m;
             }
             "--indel-events-dir" => o.events_dir = Some(val(&mut i)?),

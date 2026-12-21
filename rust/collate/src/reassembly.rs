@@ -7,7 +7,9 @@
 //! --skip-identical-haplotypes), as profiled on 2026-12-18. h2 = default, the bulk never screened
 //! (always assembles and is rescored at every union allele its GVCF lacks), and cells confidently
 //! reference over a reassembly region (--screen-ref-gq 20) not scored by PairHMM: their genotypes are
-//! flagged SCR and keep the region job's other counts. Its per-sample AD (MAPQ 60) and AD_MMQ1 (MAPQ >= 1) replace the region job's
+//! flagged SCR and keep the region job's other counts. e1-e3 = default, the bulk never screened,
+//! rescoring with assembly from the rescored sample's reads and the other samples rescored in the
+//! region (e1), plus the top 1 (e2) or 2 (e3) finders by GVCF AD for each lacking allele. Its per-sample AD (MAPQ 60) and AD_MMQ1 (MAPQ >= 1) replace the region job's
 //! other counts at the alleles it reports; alleles only it finds join the catalog.
 //!
 //! combine reads GVCFs as plain files, so each sample's GVCF records for the region (padded) are
@@ -28,7 +30,7 @@ pub struct Cfg { pub java_options: String, pub pad: u32, pub dbsnp: String, pub 
                  /// samples never screened (h2: the bulks)
                  pub always: Vec<String> }
 
-pub const MODES: [&str; 4] = ["all", "maxc", "default", "h2"];
+pub const MODES: [&str; 7] = ["all", "maxc", "default", "h2", "e1", "e2", "e3"];
 
 /// combine's settings for a mode.
 fn mode_args(cfg: &Cfg) -> R<Vec<String>> {
@@ -38,10 +40,13 @@ fn mode_args(cfg: &Cfg) -> R<Vec<String>> {
         "maxc" => [&["--gatk-accuracy", "max"][..], &cap[..]].concat(),
         "default" => cap.to_vec(),
         "h2" => [&cap[..], &["--screen-ref-gq", "20"][..]].concat(),
-        x => return Err(format!("--reassembly: all, maxc, default, h2 or none, not {}", x)),
+        "e1" => [&cap[..], &["--rescore-assembly", "pooled"][..]].concat(),
+        "e2" => [&cap[..], &["--rescore-assembly", "pooled", "--rescore-finders", "1"][..]].concat(),
+        "e3" => [&cap[..], &["--rescore-assembly", "pooled", "--rescore-finders", "2"][..]].concat(),
+        x => return Err(format!("--reassembly: all, maxc, default, h2, e1, e2, e3 or none, not {}", x)),
     };
     let mut out: Vec<String> = a.drain(..).map(String::from).collect();
-    if cfg.mode == "h2" { for s in &cfg.always { out.extend(["--always-sample".into(), s.clone()]); } }
+    if ["h2", "e1", "e2", "e3"].contains(&cfg.mode.as_str()) { for s in &cfg.always { out.extend(["--always-sample".into(), s.clone()]); } }
     Ok(out)
 }
 

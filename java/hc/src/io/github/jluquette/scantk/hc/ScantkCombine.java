@@ -251,6 +251,19 @@ public final class ScantkCombine extends GATKTool {
                     + "--screen-ref-gq. May be given more than once", optional = true)
     public List<String> alwaysSamples = new ArrayList<>();
 
+    @Argument(fullName = "rescore-assembly",
+              doc = "Rescoring a cell where its GVCF lacks a union allele: none (its reads scored against the reference "
+                    + "with the union alleles inserted one at a time, no assembly) or pooled (assembly from its own reads, "
+                    + "the other cells rescored in the region and --rescore-finders finders; only its own reads scored)",
+              optional = true)
+    public String rescoreAssembly = "none";
+
+    @Argument(fullName = "rescore-finders",
+              doc = "With --rescore-assembly pooled: for each union allele a rescored cell lacks, the K cells holding it "
+                    + "with the most GVCF AD for it also feed assembly (not scored)", optional = true)
+    public int rescoreFinders = 0;
+    private long helperRegions = 0, helperSamples = 0, helperReads = 0, rescoreRegions = 0;
+
     /** FORMAT flag on a genotype that --screen-ref-gq took from the GVCF reference record (not scored by PairHMM). */
     static final String SCREENED = "SCR";
     private long screenedCellRegions = 0, cellRegions = 0;
@@ -433,11 +446,14 @@ public final class ScantkCombine extends GATKTool {
         final String ref;
         final List<String> alts;
         final int pl0;
+        /** the cell's GVCF AD for each of alts (0 where it has none) */
+        final List<Integer> ads;
 
-        Cand(final String ref, final List<String> alts, final int pl0) {
+        Cand(final String ref, final List<String> alts, final int pl0, final List<Integer> ads) {
             this.ref = ref;
             this.alts = alts;
             this.pl0 = pl0;
+            this.ads = ads;
         }
     }
 
@@ -939,7 +955,14 @@ public final class ScantkCombine extends GATKTool {
                 final List<String> alts = vc.getAlternateAlleles().stream().filter(ScantkCombine::realAlt)
                         .map(Allele::getBaseString).collect(Collectors.toList());
                 final int[] pl = vc.getGenotype(0).getPL();
-                c.cands.put(vc.getStart(), new Cand(vc.getReference().getBaseString(), alts, pl == null ? 0 : pl[0]));
+                final int[] gad = vc.getGenotype(0).getAD();
+                final List<Integer> ads = new ArrayList<>();
+                for (int i = 1; i < vc.getNAlleles(); i++) {
+                    if (realAlt(vc.getAlleles().get(i))) {
+                        ads.add(gad != null && gad.length > i ? gad[i] : 0);
+                    }
+                }
+                c.cands.put(vc.getStart(), new Cand(vc.getReference().getBaseString(), alts, pl == null ? 0 : pl[0], ads));
                 final String longest = w.refs.get(vc.getStart());
                 if (longest == null || vc.getReference().length() > longest.length()) {
                     w.refs.put(vc.getStart(), vc.getReference().getBaseString());
@@ -1136,13 +1159,14 @@ public final class ScantkCombine extends GATKTool {
     }
 
     // ---- stage 4: rescoring each cell at its lacking positions
-    private void rescore(final List<Work> works, final Cell c, final HcArgs a) {
+    private void rescore(final List<Work> works, final Cell c, final HcArgs a, final List<Cell> cells,
+                         final ReadsPathDataSource all) {
         final ReadsPathDataSource ds = openReads(Collections.singletonList(new GATKPath(c.reads).toPath()));
         try {
             final HaplotypeCallerEngine e = engine(a, ds.getHeader());
             try {
                 replayPooled(works, c, a, e, ds);
-                rescoreAlone(works, c, a, e, ds);
+                rescoreAlone(works, c, a, e, ds, cells, all);
             } finally {
                 shutdown(e);
             }
@@ -1221,9 +1245,82 @@ public final class ScantkCombine extends GATKTool {
         return out;
     }
 
+    /** Read tag on helper reads (other cells' reads relabelled into a rescored cell's region: assembly only). */
+    private static final String HELPER_TAG = "XH";
+
+    /**
+     * --rescore-assembly pooled: add to a rescored cell's region the reads of the other cells rescored there and,
+     * for each union allele it lacks there, of the --rescore-finders cells holding it with the most GVCF AD.
+     * They take the cell's read group (the engine is single-sample) and HELPER_TAG, which drops them after assembly.
+     */
+    private void addHelpers(final List<Work> works, final AssemblyRegion region, final Cell c, final List<Cell> cells,
+                            final ReadsPathDataSource all, final HcArgs a, final String rg) {
+        final SimpleInterval sp = region.getSpan();
+        final Set<String> helpers = new LinkedHashSet<>();
+        for (final Cell o : cells) {
+            if (o != c && !o.lack.subSet(sp.getStart(), true, sp.getEnd(), true).isEmpty()) {
+                helpers.add(o.sample);
+            }
+        }
+        if (rescoreFinders > 0) {
+            for (final int p : c.lack.subSet(sp.getStart(), true, sp.getEnd(), true)) {
+                final Work w = works.stream().filter(x -> x.iv.getStart() <= p && x.iv.getEnd() >= p).findFirst().orElse(null);
+                if (w == null || w.union.get(p) == null) {
+                    continue;
+                }
+                final String lr = w.refs.get(p);
+                for (final String al : w.union.get(p)) {
+                    if (holds(c, p, lr, al)) {
+                        continue;
+                    }
+                    cells.stream().filter(o -> o != c && holds(o, p, lr, al))
+                            .sorted(Comparator.comparingInt((Cell o) -> -adFor(o, p, lr, al)).thenComparingInt(o -> -o.cands.get(p).pl0))
+                            .limit(rescoreFinders).forEach(o -> helpers.add(o.sample));
+                }
+            }
+        }
+        if (helpers.isEmpty()) {
+            return;
+        }
+        helperRegions++;
+        helperSamples += helpers.size();
+        final SAMFileHeader ah = all.getHeader();
+        final List<GATKRead> merged = new ArrayList<>(region.getReads());
+        for (final GATKRead r : cellReads(all, region.getPaddedSpan(), a, ah)) {
+            if (helpers.contains(ReadUtils.getSampleName(r, ah))) {
+                final GATKRead x = r.copy();
+                if (rg != null) {
+                    x.setReadGroup(rg);
+                }
+                x.setAttribute(HELPER_TAG, 1);
+                merged.add(x);
+                helperReads++;
+            }
+        }
+        merged.sort(Comparator.comparingInt(GATKRead::getStart));
+        region.clearReads();
+        region.addAll(merged);
+    }
+
+    /** The cell's GVCF AD for union allele a at p (0 if it does not hold it). */
+    private static int adFor(final Cell c, final int p, final String lr, final String a) {
+        final Cand k = c.cands.get(p);
+        if (k == null) {
+            return 0;
+        }
+        for (int i = 0; i < k.alts.size(); i++) {
+            if ((k.alts.get(i) + lr.substring(k.ref.length())).equals(a)) {
+                return i < k.ads.size() ? k.ads.get(i) : 0;
+            }
+        }
+        return 0;
+    }
+
     /** Rescoring from this cell's reads alone, with the union alleles forced. */
     private void rescoreAlone(final List<Work> works, final Cell c, final HcArgs a, final HaplotypeCallerEngine e,
-                              final ReadsPathDataSource ds) {
+                              final ReadsPathDataSource ds, final List<Cell> cells, final ReadsPathDataSource all) {
+        final boolean pooled = "pooled".equals(rescoreAssembly);
+        final String rg = ds.getHeader().getReadGroups().isEmpty() ? null : ds.getHeader().getReadGroups().get(0).getId();
         final Map<String, List<int[]>> spans = new TreeMap<>();
         for (final Work w : works) {
             for (final int p : c.lack.subSet(w.iv.getStart(), true, w.iv.getEnd(), true)) {
@@ -1244,9 +1341,20 @@ public final class ScantkCombine extends GATKTool {
                 while (it.hasNext()) {
                     final AssemblyRegion region = it.next();
                     final long t0 = System.nanoTime();
-                    for (final VariantContext vc : call(e, ds, region)) {
-                        if (c.lack.contains(vc.getStart()) && !c.override.containsKey(vc.getStart())) {
-                            c.override.put(vc.getStart(), vc);
+                    if (pooled) {
+                        rescoreRegions++;
+                        addHelpers(works, region, c, cells, all, a, rg);
+                        ScantkAssemblyScreen.setGenotypingDrop(r -> r.hasAttribute(HELPER_TAG));
+                    }
+                    try {
+                        for (final VariantContext vc : call(e, ds, region)) {
+                            if (c.lack.contains(vc.getStart()) && !c.override.containsKey(vc.getStart())) {
+                                c.override.put(vc.getStart(), vc);
+                            }
+                        }
+                    } finally {
+                        if (pooled) {
+                            ScantkAssemblyScreen.setGenotypingDrop(null);
                         }
                     }
                     if (rdiag != null) {
@@ -1698,10 +1806,19 @@ public final class ScantkCombine extends GATKTool {
                 @SuppressWarnings("unchecked")
                 final FeatureInput<VariantContext> alleles = (FeatureInput<VariantContext>)
                         addFeatureInputsAfterInitialization(unionFile.getPath(), "alleles", VariantContext.class, 0);
-                final HcArgs rescoreArgs = parseHcArgs("--min-pruning 1000000 --emit-ref-confidence BP_RESOLUTION");
+                if (!"none".equals(rescoreAssembly) && !"pooled".equals(rescoreAssembly)) {
+                    throw new UserException.BadInput("--rescore-assembly: none or pooled");
+                }
+                final HcArgs rescoreArgs = parseHcArgs("pooled".equals(rescoreAssembly) ? "--emit-ref-confidence BP_RESOLUTION"
+                        : "--min-pruning 1000000 --emit-ref-confidence BP_RESOLUTION");
                 rescoreArgs.hc.alleles = alleles;
                 for (final Cell c : cells) {
-                    rescore(works, c, rescoreArgs);
+                    rescore(works, c, rescoreArgs, cells, all);
+                }
+                if ("pooled".equals(rescoreAssembly)) {
+                    logger.info(String.format("scantk combine: pooled rescoring: %d regions, %d with helpers; helper samples %d, "
+                            + "helper reads %d (finders per lacking allele %d)", rescoreRegions, helperRegions, helperSamples,
+                            helperReads, rescoreFinders));
                 }
                 clock.lap("rescore");
                 logger.info("scantk combine: rescored records patched in: "
