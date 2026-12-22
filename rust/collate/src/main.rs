@@ -38,8 +38,9 @@ more cells show non-reference reads than their noise tables (scantk pack) allow.
                          s0, s1, s2 = default, bulks never screened, one shared assembly per\n\
                          rescoring region from the bulks plus 0, 1 or 2 top finders per lacking\n\
                          allele, every lacking sample scored against it; alleles with no cell\n\
-                         at 2+ alt reads dropped unless a bulk's GVCF holds them;\n\
-                         none = no reassembly [all]\n\
+                         at 2+ alt reads dropped unless a bulk's GVCF holds them; assembly-graph\n\
+                         branch pruning, bulks exempt (SCANTK_PRUNE=0 turns it off);\n\
+                         none = no reassembly [s1]\n\
   --min-cell-alt-reads N  drop sites where no cell has N alt reads (MAPQ 60, final counts) unless the\n\
                          bulk's GVCF names the allele; 0 keeps every site [2]\n\
   --indel-events-dir D   D/NAME.events.tsv per sample: indel events for combine's assembly screen\n\
@@ -49,7 +50,7 @@ view: prints a region file as text, or checks it (see scantk collate view --help
 
 fn region_main(args: &[String]) -> ffi::R<()> {
     let mut o = region::Opts { region: String::new(), out: String::new(), reference: String::new(), bulks: vec![], cells: vec![], threads: 1,
-                               alpha_screen: 1e-3, alpha_gain: 1e-6, alpha_near: 1e-4, calibrate: None, reassembly: "all".into(), min_cell_alt_reads: 2, events_dir: None, combine_java: "-Xmx4g".into(), dbsnp: None,
+                               alpha_screen: 1e-3, alpha_gain: 1e-6, alpha_near: 1e-4, calibrate: None, reassembly: "s1".into(), min_cell_alt_reads: 2, events_dir: None, combine_java: "-Xmx4g".into(), dbsnp: None,
                                command: std::iter::once("scantk collate region".to_string()).chain(args.iter().cloned()).collect::<Vec<_>>().join(" ") };
     let mut i = 0;
     let val = |i: &mut usize| -> ffi::R<String> { *i += 1; args.get(*i).cloned().ok_or_else(|| format!("{} needs a value", args[*i - 1])) };

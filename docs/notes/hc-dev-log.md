@@ -2212,3 +2212,15 @@ Timing (pruning on, decode once; Java vs native run side by side):
 (First scalar-only version: SW 10.4 -> 7.2 s on piece 22.) About 7-9% of the merged stage, 4-5% of collate.
 Unrelated: tests/hc/hc_sites.sh fails ("the region file disagrees with the GVCFs") with SCANTK_SW=java too, and
 already at 67ffd4c (before decode once); not investigated.
+
+## 2026-12-21: s1 and branch pruning are the defaults
+
+- `scantk collate region --reassembly` defaults to s1 (was all); the scwga-pipeline three_step rule's
+  three_step_reassembly defaults to s1 (was all). `all` stays available as the maximum baseline.
+- collate's s0/s1/s2 presets run combine with SCANTK_PRUNE=1 and SCANTK_PRUNE_EXEMPT = the bulks, unless the
+  environment already sets them (SCANTK_PRUNE=0 turns pruning off).
+- Check: pieces 22 and 24 with no --reassembly and no SCANTK_PRUNE give combine VCF records identical to the
+  hand-set runs (s1 + SCANTK_PRUNE=1 + exempt bulk).
+- Not wired into the pipeline: --indel-events-dir (the per-cell indel event files for combine's assembly screen,
+  used in all p8test runs); the pipeline makes no such files yet.
+- Open: over-pruning protection for very large cohorts (Feature requests).

@@ -1,5 +1,5 @@
 /*
- * SCANTK (experimental, off unless SCANTK_PRUNE=1): prunes non-reference assembly-graph chains whose per-sample read
+ * SCANTK (off unless SCANTK_PRUNE=1; collate region sets it, with the bulks exempt, for its s presets): prunes non-reference assembly-graph chains whose per-sample read
  * support looks like noise, right after GATK's chain pruning (before haplotypes are listed and scored).
  * Per-sample support of a chain = the most reads that sample puts on any one edge of the chain. A chain with any read
  * from an exempt sample (SCANTK_PRUNE_EXEMPT, comma list, e.g. the bulk) is never pruned. Rules (SCANTK_PRUNE_RULES,

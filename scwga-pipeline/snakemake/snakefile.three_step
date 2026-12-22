@@ -176,9 +176,10 @@ rule three_step_collate_region:
         TS + "/collate/{chr}/{region}.benchmark.txt"
     params:
         region=lambda wildcards: ts_regions(wildcards.chr)[int(wildcards.region)],
-        # joint reassembly (scantk combine) with every sample in reassembly and PairHMM: the maximum
-        # baseline (as SCAN2's joint HaplotypeCaller); infeasible at high cell counts until IAP pruning
-        reassembly=config.get('three_step_reassembly', 'all'),
+        # joint reassembly (scantk combine): s1 (default) = haplotype cap, shared rescore assembly, cells with
+        # >= 2 alt reads, rescore finders, assembly-graph branch pruning (bulks exempt); 'all' = every sample
+        # in reassembly and PairHMM, the maximum baseline (as SCAN2's joint HaplotypeCaller)
+        reassembly=config.get('three_step_reassembly', 's1'),
         xmx=lambda wildcards, resources: max(resources.mem_mb - 2000, 2000)
     threads: 4
     resources:

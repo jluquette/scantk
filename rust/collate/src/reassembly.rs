@@ -139,7 +139,17 @@ pub fn run(cfg: &Cfg, reference: &str, chrom: &str, start: u32, end: u32, clen: 
     let command = std::iter::once(exe.clone()).chain(args.iter().map(|a| if a.contains(' ') { format!("'{}'", a) } else { a.clone() }))
         .collect::<Vec<_>>().join(" ");
     let lf = std::fs::File::create(&log).map_err(|e| format!("{}: {}", log, e))?;
-    let st = Command::new(&exe).args(&args).stdout(lf.try_clone().map_err(|e| e.to_string())?).stderr(lf)
+    let mut cmd = Command::new(&exe);
+    cmd.args(&args);
+    // The s presets prune assembly-graph branches (ScantkBranchPrune: scatter, lonepair, lowvaf), the bulks exempt.
+    // A SCANTK_PRUNE already in the environment wins (SCANTK_PRUNE=0 turns it off).
+    if cfg.mode.starts_with('s') && std::env::var_os("SCANTK_PRUNE").is_none() {
+        cmd.env("SCANTK_PRUNE", "1");
+        if std::env::var_os("SCANTK_PRUNE_EXEMPT").is_none() && !cfg.always.is_empty() {
+            cmd.env("SCANTK_PRUNE_EXEMPT", cfg.always.join(","));
+        }
+    }
+    let st = cmd.stdout(lf.try_clone().map_err(|e| e.to_string())?).stderr(lf)
         .status().map_err(|e| format!("cannot run {}: {}", exe, e))?;
     if !st.success() {
         let l = std::fs::read_to_string(&log).unwrap_or_default();
