@@ -22,7 +22,8 @@ public final class TestMain {
             new Named("sample-split-pileup", SampleSplitPileupTest::run),
             new Named("random-state", RandomStateTest::run),
             new Named("read-tee", ReadTeeTest::run),
-            new Named("native-pairhmm", NativePairHMMTest::run)
+            new Named("native-pairhmm", NativePairHMMTest::run),
+            new Named("native-sw", NativeSWTest::run)
     );
 
     public static void main(final String[] args) {

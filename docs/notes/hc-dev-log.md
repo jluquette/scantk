@@ -2185,3 +2185,30 @@ gaps with more indels; replicas do not, so this is pessimistic. Fix if needed: o
 at a time (GATK finishes pending regions at interval gaps; needs an exactness check).
 Note for large cohorts: GATK's positional downsampler caps reads per alignment start across ALL samples (50), as in
 old SCAN2's joint HaplotypeCaller; with replicas, 55,580 (20 cells) and 360,699 (40 cells) reads were downsampled away.
+
+## 2026-12-21: native Smith-Waterman (NEON), identical to GATK's Java aligner
+
+scantk's copy of GATK's SmithWatermanJavaAligner (shadowed, like HaplotypeCallerGenotypingEngine) calls
+java/hc/native/sw.c (in libscantkhc) wherever GATK runs the full alignment; the exact-substring shortcut stays in
+Java. Only GATK's Java aligner is replaced (where GATK finds its Intel AVX aligner, that one is used). SCANTK_SW:
+native (default), java, or check (both on every call; any difference is an error). SCANTK_SW_SCALAR=1: the scalar
+C loop instead of NEON.
+- C: the same integer recurrences, tie-breaks (diagonal, right, down), MATRIX_MIN_CUTOFF clamp, end-point scans
+  and traceback. Score matrix kept as two rows plus its last column; buffers reused per thread; -fwrapv.
+- NEON: anti-diagonals, four cells at once; each cell's scores and open-gap states are carried along the
+  diagonals by row, so every cell does exactly the scalar operations. Backtrack stored by diagonal.
+- Microbenchmark (300x300): Java-equivalent scalar C 1.7-1.8 ns/cell, NEON 0.57 ns/cell.
+Exactness:
+- unit test native-sw: 4,000 random and related sequence pairs x 4 GATK parameter sets x 4 overhang strategies,
+  NEON and scalar: 128,000 alignments identical to Java.
+- check mode on collate pieces 22 and 24: all 92,574 and 113,102 calls identical; combine VCF records identical to
+  the Java run and to the previous output; e2e scantk runs in check mode: all calls identical.
+Timing (pruning on, decode once; Java vs native run side by side):
+| run | SW seconds | rescore+indel | collate wall / CPU |
+|---|---|---|---|
+| piece 22 | 12.2 -> 2.2 | 110.9 -> 100.2 | 170.2 / 194.1 -> 162.9 / 186.9 |
+| piece 24 | 13.2 -> 2.5 | 134.1 -> 125.5 | 190.3 / 216.4 -> 182.4 / 217.1 |
+| piece 24, 40 cells | 31.7 -> 5.6 | 426.9 -> 398.4 | 604.0 / 689.3 -> 581.9 / 653.8 |
+(First scalar-only version: SW 10.4 -> 7.2 s on piece 22.) About 7-9% of the merged stage, 4-5% of collate.
+Unrelated: tests/hc/hc_sites.sh fails ("the region file disagrees with the GVCFs") with SCANTK_SW=java too, and
+already at 67ffd4c (before decode once); not investigated.
