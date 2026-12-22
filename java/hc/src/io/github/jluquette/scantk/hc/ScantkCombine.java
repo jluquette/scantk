@@ -797,7 +797,9 @@ public final class ScantkCombine extends GATKTool {
                 Collections.emptyList(), HaplotypeCallerEngine.getStandardHaplotypeCallerAnnotationGroups());
         final CommandLineArgumentParser p = new CommandLineArgumentParser(a, Collections.singletonList(ad),
                 Collections.emptySet());
-        final String all = (hcArgString + " " + extra).trim();
+        // SCANTK_NO_DOWNSAMPLE=1: no positional downsampling (tests that compare read handling without random draws)
+        final String all = (hcArgString + " " + extra
+                + ("1".equals(System.getenv("SCANTK_NO_DOWNSAMPLE")) ? " --max-reads-per-alignment-start 0" : "")).trim();
         if (!p.parseArguments(System.err, all.isEmpty() ? new String[0] : all.split("\\s+"))) {
             throw new UserException.BadInput("--hc-args: could not parse '" + all + "'");
         }
@@ -974,6 +976,31 @@ public final class ScantkCombine extends GATKTool {
     }
 
     /** e.callRegion, with --low-mmq's reads scored against the region's haplotypes. */
+    /** call, with the low-MAPQ reads given (from a read tape cursor) instead of read from ds. */
+    private List<VariantContext> callLow(final HaplotypeCallerEngine e, final ReadTape.Cursor low, final AssemblyRegion region) {
+        final ReferenceContext ref = new ReferenceContext(ScantkEngineAccess.reference(this), region.getPaddedSpan());
+        final FeatureContext feat = new FeatureContext(features, region.getPaddedSpan());
+        if (lowMmq == null) {
+            return e.callRegion(region, feat, ref);
+        }
+        org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkLowMq.begin(lowConfigs.get(e), low.overlapping(region.getPaddedSpan()), region);
+        try {
+            return org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkLowMq.finish(e.callRegion(region, feat, ref));
+        } finally {
+            org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkLowMq.clear();
+        }
+    }
+
+    private ReadFilter lowReadFilter(final SAMFileHeader header) {
+        final List<ReadFilter> filters = HaplotypeCallerEngine.makeStandardHCReadFilters();
+        for (final ReadFilter f : filters) {
+            if (f instanceof MappingQualityReadFilter) {
+                ((MappingQualityReadFilter) f).minMappingQualityScore = lowMmq;
+            }
+        }
+        return ReadFilter.fromList(filters, header);
+    }
+
     private List<VariantContext> call(final HaplotypeCallerEngine e, final ReadsPathDataSource ds, final AssemblyRegion region) {
         final ReferenceContext ref = new ReferenceContext(ScantkEngineAccess.reference(this), region.getPaddedSpan());
         final FeatureContext feat = new FeatureContext(features, region.getPaddedSpan());
@@ -1763,6 +1790,10 @@ public final class ScantkCombine extends GATKTool {
                 closeReads(ds);
             }
         }
+        logSharedRescore(works);
+    }
+
+    private void logSharedRescore(final List<Work> works) {
         long n = 0, haps = 0, part = 0, fin = 0, scored = 0, asmR = 0, scoreR = 0;
         for (final Work w : works) {
             for (final Shared s : w.shared) {
@@ -1874,6 +1905,363 @@ public final class ScantkCombine extends GATKTool {
         }
     }
 
+    // ---- decode once: the rescore and indel stages over one shared forward read stream
+
+    /** SCANTK_DECODE_ONCE=0: the stages read on their own, as before (for timing and output checks). */
+    private final boolean decodeOnceOn = !"0".equals(System.getenv("SCANTK_DECODE_ONCE"));
+    /** How far below the earliest pending region the read tape keeps reads (trimmed scoring spans, smoothing). */
+    private static final int TAPE_SAFETY = 2000;
+
+    /** The cells' read-group ids, if no two cells share one (reads from the merged source keep their ids), else null. */
+    private Map<String, SAMFileHeader> cellHeaders(final List<Cell> cells) {
+        final Map<String, SAMFileHeader> out = new HashMap<>();
+        final Set<String> ids = new HashSet<>();
+        for (final Cell c : cells) {
+            final ReadsPathDataSource ds = new ReadsPathDataSource(Collections.singletonList(new GATKPath(c.reads).toPath()), readerFactory());
+            try {
+                final SAMFileHeader ch = ds.getHeader();
+                for (final htsjdk.samtools.SAMReadGroupRecord rg : ch.getReadGroups()) {
+                    if (!ids.add(rg.getId())) {
+                        return null;
+                    }
+                }
+                out.put(c.sample, ch);
+            } finally {
+                ds.close();
+            }
+        }
+        return out;
+    }
+
+    /** A region stream's reads from the tape: reads overlapping the padded intervals, HC's filters and downsampler. */
+    private Iterator<GATKRead> tapeRegionReads(final ReadTape tape, final HcArgs a, final List<SimpleInterval> intervals,
+                                               final SAMFileHeader h, final SAMSequenceDictionary dict, final List<PositionalDownsampler> ds,
+                                               final List<ReadTape.Tap> taps) {
+        final List<SimpleInterval> padded = intervals.stream()
+                .map(x -> x.expandWithinContig(a.region.assemblyRegionPadding, dict)).collect(Collectors.toList());
+        final ReadTape.Tap tap = tape.overlapping(padded);
+        taps.add(tap);
+        Iterator<GATKRead> reads = tap;
+        reads = new ReadFilteringIterator(reads, hcReadFilter(h));
+        if (a.region.maxReadsPerAlignmentStart > 0) {
+            final PositionalDownsampler d = new PositionalDownsampler(a.region.maxReadsPerAlignmentStart, h);
+            ds.add(d);
+            reads = new ReadsDownsamplingIterator(reads, d);
+        }
+        return reads;
+    }
+
+    /**
+     * The shared rescoring (as sharedRescore) and the indel stage (as indels) in one forward pass per work
+     * interval: one read tape (every sample's reads decoded once), the two region streams advanced together
+     * in position order, each rescoring region's cells scored right after its assembly, reads dropped once
+     * every pending region has passed them.
+     */
+    private void decodeOnce(final List<Work> works, final List<Cell> cells, final ReadsPathDataSource all,
+                            final HcArgs scoreArgs, final Map<String, SAMFileHeader> cellHeader,
+                            final HcArgs indelArgs, final HaplotypeCallerEngine indelEngine) {
+        final SAMFileHeader h = all.getHeader();
+        final SAMSequenceDictionary dict = getBestAvailableSequenceDictionary();
+        final ReferenceDataSource reference = ScantkEngineAccess.reference(this);
+        final HcArgs asmArgs = scoreArgs == null ? null : parseHcArgs("--max-num-haplotypes-in-population " + maxHaplotypes);
+        final HaplotypeCallerEngine ae = asmArgs == null ? null : engine(asmArgs, h);
+        final Set<String> present = cells.stream().map(c -> c.sample).collect(Collectors.toSet());
+        final Map<String, HaplotypeCallerEngine> cellEngine = new HashMap<>();
+        final List<PositionalDownsampler> downsamplers = new ArrayList<>();
+        final List<ReadTape.Cursor> allCursors = new ArrayList<>();
+        long decoded = 0, maxHeld = 0, asmNs = 0, indelNs = 0, backwards = 0;
+        final long t00 = System.nanoTime();
+        // each stream draws from its own state of GATK's global generators, all starting from the state here
+        // (the old stage-by-stage order drew rescoring, then each cell, then the indel stage, one after another)
+        final RandomState start = RandomState.capture();
+        try {
+            for (final Work w : works) {
+                // the rescoring regions, as sharedRescore makes them
+                final TreeMap<Integer, Set<String>> lackers = new TreeMap<>();
+                List<SimpleInterval> ivs = Collections.emptyList();
+                if (scoreArgs != null) {
+                    for (final Cell c : cells) {
+                        for (final int p : c.lack.subSet(w.iv.getStart(), true, w.iv.getEnd(), true)) {
+                            if (noIndel || !w.insideIndel(p)) {
+                                lackers.computeIfAbsent(p, k -> new TreeSet<>()).add(c.sample);
+                            }
+                        }
+                    }
+                    if (!lackers.isEmpty()) {
+                        final int clen = dict.getSequence(w.iv.getContig()).getSequenceLength();
+                        final List<int[]> spans = new ArrayList<>();
+                        for (final int p : lackers.keySet()) {
+                            spans.add(new int[] {p - SHARED_SPAN_PADDING,
+                                    Math.min(clen, p + w.refs.get(p).length() - 1 + SHARED_SPAN_PADDING)});
+                        }
+                        ivs = mergeSpans(w.iv.getContig(), spans);
+                    }
+                }
+                final boolean doIndel = indelArgs != null && !w.indelIntervals.isEmpty();
+                if (ivs.isEmpty() && !doIndel) {
+                    continue;
+                }
+                // one read tape over everything either stream needs
+                final List<int[]> need = new ArrayList<>();
+                for (final SimpleInterval x : ivs) {
+                    final int pad = asmArgs.region.assemblyRegionPadding + TAPE_SAFETY;
+                    need.add(new int[] {x.getStart() - pad, x.getEnd() + pad});
+                }
+                if (doIndel) {
+                    for (final SimpleInterval x : w.indelIntervals) {
+                        final int pad = indelArgs.region.assemblyRegionPadding + TAPE_SAFETY;
+                        need.add(new int[] {x.getStart() - pad, x.getEnd() + pad});
+                    }
+                }
+                final int clen = dict.getSequence(w.iv.getContig()).getSequenceLength();
+                // one contiguous span: the per-cell cursors it replaces read everything from their first region on
+                int lo = Integer.MAX_VALUE, hi = 0;
+                for (final int[] x : need) {
+                    lo = Math.min(lo, x[0]);
+                    hi = Math.max(hi, x[1]);
+                }
+                final List<SimpleInterval> needed = Collections.singletonList(
+                        new SimpleInterval(w.iv.getContig(), Math.max(1, lo), Math.min(clen, hi)));
+                all.setTraversalBounds(needed);
+                final ReadTape tape = new ReadTape(all.iterator(), loadTransformer(), h);
+                final ReadTape.RandomStream rRng = new ReadTape.RandomStream(start), iRng = new ReadTape.RandomStream(start);
+                final List<ReadTape.Tap> rTap = new ArrayList<>(), iTap = new ArrayList<>();
+                final List<SimpleInterval> rIvs = ivs;
+                final Iterator<AssemblyRegion> rIt = rIvs.isEmpty() ? Collections.emptyIterator()
+                        : rRng.get(() -> new ActivitySidecar.RegionIterator(tapeRegionReads(tape, asmArgs, rIvs, h, dict, downsamplers, rTap),
+                                rIvs, h, asmArgs.region, ae, null));
+                Iterator<AssemblyRegion> iIt = Collections.emptyIterator();
+                final Map<String, GvcfCursor> gcursors = new HashMap<>();
+                ReadTape.Cursor lowAll = null;
+                if (doIndel) {
+                    final Iterator<GATKRead> ir = tapeRegionReads(tape, indelArgs, w.indelIntervals, h, dict, downsamplers, iTap);
+                    if ("activity".equals(indelRegions)) {
+                        final List<SimpleInterval> padded = w.indelIntervals.stream()
+                                .map(x -> x.expandWithinContig(indelArgs.region.assemblyRegionPadding, dict)).collect(Collectors.toList());
+                        iIt = iRng.get(() -> new AssemblyRegionIterator(new BranchShard(w.indelIntervals, padded, ir), h, reference,
+                                features, indelEngine, indelArgs.region, false));
+                    } else {
+                        if ("sidecar".equals(indelRegions) && sidecars == null) {
+                            sidecars = new HashMap<>();
+                            for (final String f : activity) {
+                                final ActivitySidecar.Reader r = new ActivitySidecar.Reader(f);
+                                sidecars.put(r.sample, r);
+                            }
+                            for (final Cell c : cells) {
+                                if (!sidecars.containsKey(c.sample)) {
+                                    throw new UserException.BadInput("--indel-regions sidecar: no --activity file for " + c.sample);
+                                }
+                            }
+                        } else if (!"intervals".equals(indelRegions) && !"sidecar".equals(indelRegions)) {
+                            throw new UserException.BadInput("--indel-regions: activity, sidecar or intervals");
+                        }
+                        iIt = iRng.get(() -> new ActivitySidecar.RegionIterator(ir, w.indelIntervals, h, indelArgs.region, indelEngine,
+                                "sidecar".equals(indelRegions) ? sidecars : null));
+                    }
+                    if (screenRefGq > 0) {
+                        for (final Cell c : cells) {
+                            gcursors.put(c.sample, new GvcfCursor(c, w.iv));
+                        }
+                    }
+                    if (lowMmq != null) {
+                        lowAll = tape.new Cursor(null, r -> r.getMappingQuality() < mmq, lowReadFilter(h), 0, h, true, null);
+                    }
+                }
+                final Map<String, ReadTape.Cursor> scoreCursor = new HashMap<>(), lowCursor = new HashMap<>();
+                final Map<String, ReadTape.RandomStream> cellRng = new HashMap<>();
+                if (!ivs.isEmpty()) {
+                    for (final Cell c : cells) {
+                        final SAMFileHeader ch = cellHeader.get(c.sample);
+                        final ReadTape.RandomStream rng = new ReadTape.RandomStream(start);
+                        cellRng.put(c.sample, rng);
+                        final ReadTape.Cursor sc = tape.new Cursor(c.sample, null, hcReadFilter(ch),
+                                scoreArgs.region.maxReadsPerAlignmentStart, ch, false, rng);
+                        scoreCursor.put(c.sample, sc);
+                        allCursors.add(sc);
+                        if (lowMmq != null) {
+                            lowCursor.put(c.sample, tape.new Cursor(c.sample, r -> r.getMappingQuality() < mmq, lowReadFilter(ch), 0, ch,
+                                    true, null));
+                        }
+                    }
+                }
+                final ReadTape.Cursor lowAllF = lowAll;
+                AssemblyRegion rHead = null, iHead = null;
+                try {
+                    while (true) {
+                        if (rHead == null && !rTap.isEmpty()) {
+                            rHead = rRng.get(() -> rIt.hasNext() ? rIt.next() : null);
+                            if (rHead == null) {
+                                rTap.forEach(ReadTape.Tap::close);
+                                rTap.clear();
+                            }
+                        }
+                        if (iHead == null && !iTap.isEmpty()) {
+                            final Iterator<AssemblyRegion> ii = iIt;
+                            iHead = iRng.get(() -> ii.hasNext() ? ii.next() : null);
+                            if (iHead == null) {
+                                iTap.forEach(ReadTape.Tap::close);
+                                iTap.clear();
+                            }
+                        }
+                        if (rHead == null && iHead == null) {
+                            break;
+                        }
+                        int low = Integer.MAX_VALUE;
+                        if (rHead != null) {
+                            low = Math.min(low, rHead.getPaddedSpan().getStart());
+                        }
+                        if (iHead != null) {
+                            low = Math.min(low, iHead.getPaddedSpan().getStart());
+                        }
+                        tape.trim(low - TAPE_SAFETY);
+                        if (rHead != null && (iHead == null || rHead.getSpan().getStart() <= iHead.getSpan().getStart())) {
+                            final AssemblyRegion region = rHead;
+                            rHead = null;
+                            final long t0 = System.nanoTime();
+                            final Shared s = rRng.get(() -> assembleShared(w, region, lackers, present, cells, h, ae, reference));
+                            asmNs += System.nanoTime() - t0;
+                            if (s != null) {
+                                for (final Cell c : cells) {
+                                    if (s.scored.contains(c.sample)) {
+                                        final SAMFileHeader ch = cellHeader.get(c.sample);
+                                        HaplotypeCallerEngine e = cellEngine.get(c.sample);
+                                        if (e == null) {
+                                            final long ts = System.nanoTime();
+                                            e = engine(scoreArgs, ch);
+                                            cellEngine.put(c.sample, e);
+                                            tSetup += System.nanoTime() - ts;
+                                        }
+                                        scoreShared(s, c, e, ch, scoreCursor.get(c.sample), lowCursor.get(c.sample), cellRng.get(c.sample));
+                                    }
+                                }
+                            }
+                        } else {
+                            final AssemblyRegion region = iHead;
+                            iHead = null;
+                            final long t0 = System.nanoTime();
+                            iRng.run(() -> indelRegion(w, region, h, cells, gcursors, r -> callLow(indelEngine, lowAllF, r)));
+                            indelNs += System.nanoTime() - t0;
+                        }
+                    }
+                } finally {
+                    gcursors.values().forEach(GvcfCursor::close);
+                }
+                decoded += tape.decoded;
+                maxHeld = Math.max(maxHeld, tape.maxHeld);
+                for (final ReadTape.Cursor c : scoreCursor.values()) {
+                    backwards += c.backwards;
+                }
+            }
+        } finally {
+            all.setTraversalBounds((List<SimpleInterval>) null);
+            if (ae != null) {
+                shutdown(ae);
+            }
+            cellEngine.values().forEach(this::shutdown);
+        }
+        long discards = downsamplers.stream().mapToLong(PositionalDownsampler::getNumberOfDiscardedItems).sum()
+                + allCursors.stream().mapToLong(ReadTape.Cursor::discarded).sum();
+        logger.info(String.format("scantk combine: decode once: %d reads decoded, at most %d held, scoring spans going back %d, "
+                + "downsampled away %d; seconds: total %.1f, rescore assembly %.1f, rescore scoring %.1f (read handout %.1f), "
+                + "indel regions %.1f", decoded, maxHeld, backwards, discards, (System.nanoTime() - t00) / 1e9, asmNs / 1e9,
+                tCall / 1e9, tQuery / 1e9, indelNs / 1e9));
+        if (scoreArgs != null) {
+            logSharedRescore(works);
+        }
+    }
+
+    /** One shared-rescoring region's assembly (sharedRescore's phase b); null if no lacked position falls in it. */
+    private Shared assembleShared(final Work w, final AssemblyRegion region, final TreeMap<Integer, Set<String>> lackers,
+                                  final Set<String> present, final List<Cell> cells, final SAMFileHeader h,
+                                  final HaplotypeCallerEngine ae, final ReferenceDataSource reference) {
+        final SimpleInterval sp = region.getSpan();
+        final java.util.NavigableMap<Integer, Set<String>> here = lackers.subMap(sp.getStart(), true, sp.getEnd(), true);
+        if (here.isEmpty()) {
+            return null;
+        }
+        final Shared s = new Shared(w.shared.size(), sp, region.getPaddedSpan());
+        for (final String b : alwaysSamples) {
+            if (present.contains(b)) {
+                s.participants.add(b);
+            }
+        }
+        for (final Map.Entry<Integer, Set<String>> x : here.entrySet()) {
+            final int p = x.getKey();
+            s.loci.add(p);
+            s.scored.addAll(x.getValue());
+            w.sharedAt.put(p, s);
+            if (rescoreFinders <= 0 || w.union.get(p) == null) {
+                continue;
+            }
+            final String lr = w.refs.get(p);
+            for (final String al : w.union.get(p)) {
+                final boolean lacked = cells.stream().anyMatch(c -> x.getValue().contains(c.sample) && !holds(c, p, lr, al));
+                if (!lacked) {
+                    continue;
+                }
+                cells.stream().filter(o -> !alwaysSamples.contains(o.sample) && holds(o, p, lr, al))
+                        .sorted(Comparator.comparingInt((Cell o) -> -adFor(o, p, lr, al)).thenComparingInt(o -> -o.cands.get(p).pl0))
+                        .limit(rescoreFinders).forEach(o -> {
+                            s.finders.add(o.sample);
+                            s.participants.add(o.sample);
+                        });
+            }
+        }
+        for (final GATKRead r : region.getReads()) {
+            s.allReads++;
+            if (s.participants.contains(ReadUtils.getSampleName(r, h))) {
+                s.asmReads++;
+            }
+        }
+        final List<ScantkHaplotypeReuse.Region> rec = new ArrayList<>();
+        ScantkAssemblyScreen.set(r -> s.participants.contains(ReadUtils.getSampleName(r, h)));
+        ScantkHaplotypeReuse.record(rec);
+        final long t0 = System.nanoTime();
+        try {
+            ae.callRegion(region, new FeatureContext(features, region.getPaddedSpan()),
+                    new ReferenceContext(reference, region.getPaddedSpan()));
+        } finally {
+            ScantkAssemblyScreen.clear();
+            ScantkHaplotypeReuse.clear();
+        }
+        s.asmNs = System.nanoTime() - t0;
+        s.rec = rec.isEmpty() ? null : rec.get(rec.size() - 1);
+        w.shared.add(s);
+        return s;
+    }
+
+    /** One cell scored against one shared region's recorded haplotypes (sharedRescore's phase c). */
+    private void scoreShared(final Shared s, final Cell c, final HaplotypeCallerEngine e, final SAMFileHeader ch,
+                             final ReadTape.Cursor cursor, final ReadTape.Cursor low, final ReadTape.RandomStream rng) {
+        final AssemblyRegion region = s.rec == null ? new AssemblyRegion(s.span, s.padded, true, ch)
+                : new AssemblyRegion(s.rec.span, s.rec.paddedSpan, true, ch);
+        final long tq = System.nanoTime();
+        final List<GATKRead> rs = cursor.overlapping(region.getPaddedSpan());
+        region.addAll(rs);
+        tQuery += System.nanoTime() - tq;
+        s.scoreReads += rs.size();
+        s.scoreSamples++;
+        if (s.rec != null) {
+            ScantkHaplotypeReuse.replay(s.rec);
+        } else {
+            s.fallback = true;
+            sharedFallbacks++;
+        }
+        final long t0 = System.nanoTime();
+        try {
+            for (final VariantContext vc : rng.get(() -> callLow(e, low, region))) {
+                final int p = vc.getStart();
+                if (s.loci.contains(p) && c.lack.contains(p) && !c.override.containsKey(p)) {
+                    c.override.put(p, vc);
+                }
+            }
+        } finally {
+            ScantkHaplotypeReuse.clear();
+        }
+        s.scoreNs += System.nanoTime() - t0;
+        tCall += System.nanoTime() - t0;
+    }
+
     // ---- stage 5: indel intervals, one multi-sample pass with screened assembly
     private void indels(final Work w, final HaplotypeCallerEngine e, final HcArgs a, final ReadsPathDataSource all,
                         final List<Cell> cells) {
@@ -1910,86 +2298,92 @@ public final class ScantkCombine extends GATKTool {
             }
         }
         try {
-        while (it.hasNext()) {
-            final AssemblyRegion region = it.next();
-            Set<String> screenKeep = null;
-            if (!noScreen) {
-                final Set<String> keep = new HashSet<>();
-                for (int i = 0; i < w.indelIntervals.size(); i++) {
-                    if (w.indelIntervals.get(i).overlaps(region.getPaddedSpan())) {
-                        keep.addAll(w.screen.get(i));
-                        keep.addAll(alwaysSamples);
-                    }
-                }
-                ScantkAssemblyScreen.set(r -> keep.contains(ReadUtils.getSampleName(r, h)));
-                screenKeep = keep;
+            while (it.hasNext()) {
+                indelRegion(w, it.next(), h, cells, cursors, r -> call(e, all, r));
             }
-            final java.util.function.Predicate<GATKRead> scoreDrop = indelScoreDrop.isEmpty() ? null
-                    : scoreDropPredicate(w, region, screenKeep, h);
-            if (patchMode()) {
-                ScantkHaplotypeReuse.record(w.pooled);
+        } finally {
+            cursors.values().forEach(GvcfCursor::close);
+        }
+    }
+
+    /** One indel-stage region: screens, the joint call (caller), the calls kept, diagnostics. */
+    private void indelRegion(final Work w, final AssemblyRegion region, final SAMFileHeader h, final List<Cell> cells,
+                             final Map<String, GvcfCursor> cursors,
+                             final java.util.function.Function<AssemblyRegion, List<VariantContext>> caller) {
+        Set<String> screenKeep = null;
+        if (!noScreen) {
+            final Set<String> keep = new HashSet<>();
+            for (int i = 0; i < w.indelIntervals.size(); i++) {
+                if (w.indelIntervals.get(i).overlaps(region.getPaddedSpan())) {
+                    keep.addAll(w.screen.get(i));
+                    keep.addAll(alwaysSamples);
+                }
             }
-            final Map<String, Cell> screened = new HashMap<>();
-            if (screenRefGq > 0 && !patchMode()) {
-                for (final Cell c : cells) {
-                    cellRegions++;
-                    if (!alwaysSamples.contains(c.sample) && confidentRef(cursors.get(c.sample), region.getSpan())) {
-                        screened.put(c.sample, c);
-                    }
+            ScantkAssemblyScreen.set(r -> keep.contains(ReadUtils.getSampleName(r, h)));
+            screenKeep = keep;
+        }
+        final java.util.function.Predicate<GATKRead> scoreDrop = indelScoreDrop.isEmpty() ? null
+                : scoreDropPredicate(w, region, screenKeep, h);
+        if (patchMode()) {
+            ScantkHaplotypeReuse.record(w.pooled);
+        }
+        final Map<String, Cell> screened = new HashMap<>();
+        if (screenRefGq > 0 && !patchMode()) {
+            for (final Cell c : cells) {
+                cellRegions++;
+                if (!alwaysSamples.contains(c.sample) && confidentRef(cursors.get(c.sample), region.getSpan())) {
+                    screened.put(c.sample, c);
                 }
-                screenedCellRegions += screened.size();
-                if (!screened.isEmpty()) {
-                    ScantkAssemblyScreen.setGenotypingDrop(scoreDrop == null
-                            ? r -> screened.containsKey(ReadUtils.getSampleName(r, h))
-                            : r -> screened.containsKey(ReadUtils.getSampleName(r, h)) || scoreDrop.test(r));
-                } else if (scoreDrop != null) {
-                    ScantkAssemblyScreen.setGenotypingDrop(scoreDrop);
-                }
+            }
+            screenedCellRegions += screened.size();
+            if (!screened.isEmpty()) {
+                ScantkAssemblyScreen.setGenotypingDrop(scoreDrop == null
+                        ? r -> screened.containsKey(ReadUtils.getSampleName(r, h))
+                        : r -> screened.containsKey(ReadUtils.getSampleName(r, h)) || scoreDrop.test(r));
             } else if (scoreDrop != null) {
                 ScantkAssemblyScreen.setGenotypingDrop(scoreDrop);
             }
-            final List<ScantkHaplotypeReuse.Region> seen = new ArrayList<>();
-            final List<Object[]> snap = new ArrayList<>();
-            if (!patchMode()) {
-                ScantkHaplotypeReuse.observe(seen, diag != null);
-            }
-            if (diag != null && !patchMode()) {
-                for (final GATKRead r : region.getReads()) {
-                    snap.add(new Object[] {ReadUtils.getSampleName(r, h), r.getStart(), r.getEnd(), r.getLength()});
-                }
-            }
-            final long t0 = System.nanoTime();
-            try {
-                for (final VariantContext vc : call(e, all, region)) {
-                    if (vc.getPhredScaledQual() >= indelMinQual && w.insideIndel(vc.getStart())) {
-                        final VariantContextBuilder b = new VariantContextBuilder(
-                                screened.isEmpty() ? vc : homRefFromGvcf(vc, screened, cursors));
-                        if (!seen.isEmpty()) {
-                            final int n = seen.get(seen.size() - 1).haplotypes.size();
-                            b.attribute(NHAP, n);
-                            if (n >= maxHaplotypes) {
-                                b.attribute(HAPCAP, true);
-                            }
-                        }
-                        w.indelCalls.add(b.make());
-                    }
-                }
-            } finally {
-                ScantkAssemblyScreen.clear();
-                ScantkHaplotypeReuse.clear();
-            }
-            if (diag != null) {
-                final long ns = System.nanoTime() - t0;
-                if (!seen.isEmpty()) {
-                    writeDiag(seen.get(seen.size() - 1), snap, ns);
-                } else {
-                    diag.printf("%s\t%d\t%d\t0\t0\t0\t-\t%d\t0\t0\t0\t%d%n", region.getSpan().getContig(),
-                            region.getSpan().getStart(), region.getSpan().getEnd(), snap.size(), ns);
-                }
+        } else if (scoreDrop != null) {
+            ScantkAssemblyScreen.setGenotypingDrop(scoreDrop);
+        }
+        final List<ScantkHaplotypeReuse.Region> seen = new ArrayList<>();
+        final List<Object[]> snap = new ArrayList<>();
+        if (!patchMode()) {
+            ScantkHaplotypeReuse.observe(seen, diag != null);
+        }
+        if (diag != null && !patchMode()) {
+            for (final GATKRead r : region.getReads()) {
+                snap.add(new Object[] {ReadUtils.getSampleName(r, h), r.getStart(), r.getEnd(), r.getLength()});
             }
         }
+        final long t0 = System.nanoTime();
+        try {
+            for (final VariantContext vc : caller.apply(region)) {
+                if (vc.getPhredScaledQual() >= indelMinQual && w.insideIndel(vc.getStart())) {
+                    final VariantContextBuilder b = new VariantContextBuilder(
+                            screened.isEmpty() ? vc : homRefFromGvcf(vc, screened, cursors));
+                    if (!seen.isEmpty()) {
+                        final int n = seen.get(seen.size() - 1).haplotypes.size();
+                        b.attribute(NHAP, n);
+                        if (n >= maxHaplotypes) {
+                            b.attribute(HAPCAP, true);
+                        }
+                    }
+                    w.indelCalls.add(b.make());
+                }
+            }
         } finally {
-            cursors.values().forEach(GvcfCursor::close);
+            ScantkAssemblyScreen.clear();
+            ScantkHaplotypeReuse.clear();
+        }
+        if (diag != null) {
+            final long ns = System.nanoTime() - t0;
+            if (!seen.isEmpty()) {
+                writeDiag(seen.get(seen.size() - 1), snap, ns);
+            } else {
+                diag.printf("%s\t%d\t%d\t0\t0\t0\t-\t%d\t0\t0\t0\t%d%n", region.getSpan().getContig(),
+                        region.getSpan().getStart(), region.getSpan().getEnd(), snap.size(), ns);
+            }
         }
     }
 
@@ -2340,6 +2734,13 @@ public final class ScantkCombine extends GATKTool {
                     nIndel, kept / (double) Math.max(1, nIndel), cells.size(), qualPruned));
 
             HcArgs indelArgs = null;
+            final Map<String, SAMFileHeader> cellHeader = decodeOnceOn && !patchMode() && !queryPerRegion
+                    && (noRescore || lack == 0 || "shared".equals(rescoreAssembly)) ? cellHeaders(cells) : null;
+            final boolean once = cellHeader != null;
+            if (decodeOnceOn && !once) {
+                logger.warn("scantk combine: decode once not used (options, or two cells share a read-group id)");
+            }
+            HcArgs onceScoreArgs = null;
             if (!noIndel && patchMode()) {
                 indelArgs = parseHcArgs("--max-num-haplotypes-in-population " + maxHaplotypes);
                 indelEngine = engine(indelArgs, all.getHeader());
@@ -2378,7 +2779,9 @@ public final class ScantkCombine extends GATKTool {
                         : "pooled".equals(rescoreAssembly) ? "--emit-ref-confidence BP_RESOLUTION"
                         : "--min-pruning 1000000 --emit-ref-confidence BP_RESOLUTION");
                 rescoreArgs.hc.alleles = alleles;
-                if ("shared".equals(rescoreAssembly)) {
+                if (once) {
+                    onceScoreArgs = rescoreArgs;
+                } else if ("shared".equals(rescoreAssembly)) {
                     sharedRescore(works, cells, all, rescoreArgs);
                 } else {
                     for (final Cell c : cells) {
@@ -2390,10 +2793,25 @@ public final class ScantkCombine extends GATKTool {
                             + "helper reads %d (finders per lacking allele %d)", rescoreRegions, helperRegions, helperSamples,
                             helperReads, rescoreFinders));
                 }
-                clock.lap("rescore");
-                logger.info("scantk combine: rescored records patched in: "
+                if (!once) {
+                    clock.lap("rescore");
+                    logger.info("scantk combine: rescored records patched in: "
+                            + cells.stream().mapToInt(c -> c.override.size()).sum() + "; single-cell scorings against pooled haplotypes "
+                            + replayed + " (padded-span mismatches " + ScantkHaplotypeReuse.misses() + ")");
+                }
+            }
+            if (once) {
+                if (!noIndel) {
+                    indelArgs = parseHcArgs("--max-num-haplotypes-in-population " + maxHaplotypes);
+                    indelEngine = engine(indelArgs, all.getHeader());
+                }
+                decodeOnce(works, cells, all, onceScoreArgs, cellHeader, indelArgs, indelEngine);
+                clock.lap("rescore+indel");
+                if (onceScoreArgs != null) {
+                    logger.info("scantk combine: rescored records patched in: "
                         + cells.stream().mapToInt(c -> c.override.size()).sum() + "; single-cell scorings against pooled haplotypes "
                         + replayed + " (padded-span mismatches " + ScantkHaplotypeReuse.misses() + ")");
+                }
             }
             if (excludePositions != null) {
                 logger.info("scantk combine: --exclude-positions dropped " + excludedAlleles + " union alleles");
@@ -2404,7 +2822,11 @@ public final class ScantkCombine extends GATKTool {
             if (locusMetrics != null) {
                 writeMetrics(works, cells);
             }
-            if (!noIndel && !patchMode()) {
+            if (once) {
+                if (noIndel) {
+                    works.forEach(w -> w.indelIntervals.clear());
+                }
+            } else if (!noIndel && !patchMode()) {
                 indelArgs = parseHcArgs("--max-num-haplotypes-in-population " + maxHaplotypes);
                 indelEngine = engine(indelArgs, all.getHeader());
                 for (final Work w : works) {

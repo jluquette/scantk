@@ -2145,3 +2145,43 @@ No duplicated assembly or pair-HMM: rescore positions exclude indel intervals. W
 candidates 2.2 points). A cell's reads at a rescored position are decoded up to 4 times: pileup, region stream (all
 samples), cell cursor (MAPQ 60) and low-MAPQ cursor (MAPQ 1). Candidate fixes, output unchanged: one cell cursor at
 MAPQ 1 split by MAPQ (~11% of rescore); region stream from participants only, or no reads (~10% of rescore).
+
+## 2026-12-21: decode once (rescore + indel stages over one shared read stream)
+
+ScantkCombine.decodeOnce + ReadTape (default; SCANTK_DECODE_ONCE=0 restores the old per-stage reads). Per work
+interval, one forward decode of every sample's reads (one contiguous query over everything the two region streams
+need) feeds: the rescore region stream, the indel region stream (both as taps that see exactly what their old
+multi-interval queries returned), each cell's scoring cursor and low-MAPQ cursor, and the indel low-MAPQ cursor.
+The two region streams advance together in position order; each rescoring region's cells are scored right after
+its assembly (per-cell engines stay open); reads are dropped once both streams have passed them. The pileup stage
+still decodes on its own (folding it in needs an incremental allele filter; ~5% of combine).
+
+Random draws: GATK's downsampler and QD jitter draw from one global generator. The old order drew rescoring, then
+each cell, then the indel stage; interleaving cannot replay that. Each stream (rescore, each cell, indel) now keeps
+its own generator state (ReadTape.RandomStream, on RandomState), all starting from the state at the stage's start.
+- SCANTK_NO_DOWNSAMPLE=1 (both paths): output identical except INFO QD on 245 / 207 records, all GATK's random
+  jitter for QD > 35 (genotype stage). Reads, AD, PL, GT, QUAL identical: the read handling is exact.
+- Default: differences only where downsampling discards reads (1,335 / 3,025 reads): AD +-1 in 45 / 87 sample
+  entries, GT in 2 / 6, piece 24 one site's allele set differs (2 records vs 1).
+- Old path (SCANTK_DECODE_ONCE=0) after the refactor: identical to before.
+
+Timing, pruning on, old and new run side by side (4 jobs):
+| piece | old rescore+indel | new | old collate wall/CPU | new |
+|---|---|---|---|---|
+| 22 | 104.6 s | 92.6 (-11%) | 161.5 / 209.0 | 142.6 / 177.9 |
+| 24 | 126.5 s | 112.3 (-11%) | 180.9 / 228.6 | 168.2 / 206.7 |
+JFR, piece 24: combine main-thread samples -21%; read decoding in the merged stage ~6% of combine (was ~22% in
+rescore + indel).
+
+Scaling (piece 24, renamed copies of the 10 cells, p8test/iap/multi/scale: make_replicas.sh, run_scale.sh):
+| cells | old wall / CPU / RSS | new wall / CPU / RSS | reads held at most |
+|---|---|---|---|
+| 10 | 180.9 / 228.6 / 2464 MB | 168.2 / 206.7 / 2256 MB | 41,134 |
+| 20 | 371.7 / 430.7 / 3611 MB | 342.1 / 411.7 / 3141 MB | 86,296 |
+| 40 | 735.1 / 1058.5 / 4445 MB | 671.8 / 759.1 / 4406 MB | 158,405 |
+Held reads grow with samples (~3,900 per sample): the peak is the read window between the two region streams when
+one jumps a gap (GATK's AssemblyRegionIterator loads its next region as soon as it returns one). Real cohorts fill
+gaps with more indels; replicas do not, so this is pessimistic. Fix if needed: open the indel stream one interval
+at a time (GATK finishes pending regions at interval gaps; needs an exactness check).
+Note for large cohorts: GATK's positional downsampler caps reads per alignment start across ALL samples (50), as in
+old SCAN2's joint HaplotypeCaller; with replicas, 55,580 (20 cells) and 360,699 (40 cells) reads were downsampled away.
