@@ -34,6 +34,7 @@
  */
 #define _POSIX_C_SOURCE 200809L
 #include <errno.h>
+#include <fcntl.h>
 #include <getopt.h>
 #include <pthread.h>
 #include <stdint.h>
@@ -50,6 +51,7 @@
 #include <htslib/tbx.h>
 #include <htslib/vcf.h>
 
+#include "../crev/zipmember.h"
 #include "crev_build.h"
 #include "gvcf_pile.h"
 #include "pack_bg.h"
@@ -75,7 +77,7 @@ typedef struct {
 typedef struct {
     job_t *J; int nj;
     int *tid2job, ntid;
-    int pmin, partial, ahead;
+    int pmin, partial, ahead, remove_gvcfs;
     /* workers */
     pthread_mutex_t mu; pthread_cond_t cv;
     int next, cur, stop;
@@ -113,13 +115,71 @@ static void usage(FILE *f)
         "                           variant sites, and the germline table counts the cell at them\n"
         "      --pileup-min-alt INT positions with at least this many <NON_REF> reads are piled up,\n"
         "                           and alleles with at least this many reads are kept [2]\n"
-        "      --partial            do not require whole chromosomes (for tests)\n");
+        "      --partial            do not require whole chromosomes (for tests)\n"
+        "      --remove-gvcfs       after the CREV is in place, check that its copy of each GVCF and\n"
+        "                           index matches the file byte for byte, then delete the originals\n"
+        "                           (nothing is deleted if pack fails or any copy differs)\n");
 }
 
 static const char *base_name(const char *p)
 {
     const char *s = strrchr(p, '/');
     return s ? s + 1 : p;
+}
+
+/* 0 if member `name` of the CREV open on `cfd` holds exactly the bytes of file `path` */
+static int member_matches(int cfd, const char *crev, const char *name, const char *path)
+{
+    crev_member m;
+    if (crev_find_member(cfd, name, &m) < 0) { tool_err(TOOL, "%s: cannot find %s: %s", crev, name, strerror(errno)); return -1; }
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) { tool_err(TOOL, "cannot open %s: %s", path, strerror(errno)); return -1; }
+    off_t sz = lseek(fd, 0, SEEK_END);
+    if (sz < 0 || (uint64_t)sz != m.size) {
+        tool_err(TOOL, "%s: %s has %llu bytes, %s has %lld", crev, name, (unsigned long long)m.size, path, (long long)sz);
+        close(fd); return -1;
+    }
+    enum { BUF = 1 << 20 };
+    char *a = malloc(BUF), *b = malloc(BUF);
+    int ret = a && b ? 0 : -1;
+    for (uint64_t done = 0; ret == 0 && done < m.size; ) {
+        size_t n = m.size - done < BUF ? (size_t)(m.size - done) : BUF;
+        if (pread(fd, a, n, (off_t)done) != (ssize_t)n || pread(cfd, b, n, (off_t)(m.offset + done)) != (ssize_t)n) {
+            tool_err(TOOL, "cannot read %s or %s", path, crev); ret = -1;
+        } else if (memcmp(a, b, n) != 0) {
+            tool_err(TOOL, "%s: %s differs from %s", crev, name, path); ret = -1;
+        }
+        done += n;
+    }
+    free(a); free(b); close(fd);
+    return ret;
+}
+
+/* --remove-gvcfs: every GVCF and index is checked against the CREV first; only then are any deleted */
+static int remove_gvcfs(const pack_t *P, const char *crev)
+{
+    int cfd = open(crev, O_RDONLY), ret = 0;
+    if (cfd < 0) { tool_err(TOOL, "cannot open %s: %s", crev, strerror(errno)); return -1; }
+    kstring_t name = {0}, tbi = {0};
+    for (int pass = 0; pass < 2 && ret == 0; pass++)
+        for (int i = 0; i < P->ngvcf && ret == 0; i++) {
+            name.l = 0; tbi.l = 0;
+            ksprintf(&name, "hc/%s", base_name(P->gvcf_paths[i]));
+            ksprintf(&tbi, "%s.tbi", P->gvcf_paths[i]);
+            if (pass == 0) {
+                if (member_matches(cfd, crev, name.s, P->gvcf_paths[i]) < 0) ret = -1;
+                kputs(".tbi", &name);
+                if (ret == 0 && member_matches(cfd, crev, name.s, tbi.s) < 0) ret = -1;
+            } else if (unlink(P->gvcf_paths[i]) < 0 || unlink(tbi.s) < 0) {
+                tool_err(TOOL, "cannot delete %s or its index: %s", P->gvcf_paths[i], strerror(errno)); ret = -1;
+            }
+        }
+    if (ret == 0)
+        fprintf(stderr, "scantk pack: %s: its copies of the %d GVCFs match; deleted the originals\n", crev, P->ngvcf);
+    else
+        fprintf(stderr, "scantk pack: %s is complete, but the GVCFs were not deleted\n", crev);
+    free(name.s); free(tbi.s); close(cfd);
+    return ret;
 }
 
 static long long contig_length(const char *path, const char *chrom)
@@ -403,12 +463,13 @@ static int add_members(void *ctx, crev_zip *z)
 
 int pack_main(int argc, char **argv)
 {
-    enum { OPT_PMIN = 1, OPT_PARTIAL };   /* -b: --bulk */
+    enum { OPT_PMIN = 1, OPT_PARTIAL, OPT_REMOVE };   /* -b: --bulk */
     static const struct option lopts[] = {
         {"reference", required_argument, NULL, 'T'}, {"gvcf", required_argument, NULL, 'g'},
         {"output", required_argument, NULL, 'o'}, {"threads", required_argument, NULL, '@'},
         {"scheme", required_argument, NULL, 's'}, {"pileup-min-alt", required_argument, NULL, OPT_PMIN},
-        {"partial", no_argument, NULL, OPT_PARTIAL}, {"bulk", required_argument, NULL, 'b'}, {"help", no_argument, NULL, 'h'}, {NULL, 0, NULL, 0}
+        {"partial", no_argument, NULL, OPT_PARTIAL},
+        {"remove-gvcfs", no_argument, NULL, OPT_REMOVE}, {"bulk", required_argument, NULL, 'b'}, {"help", no_argument, NULL, 'h'}, {NULL, 0, NULL, 0}
     };
     const char *ref = NULL, *out = NULL;
     int threads = 0, scheme = 0, c;
@@ -432,6 +493,7 @@ int pack_main(int argc, char **argv)
             break;
         case OPT_PMIN: P.pmin = atoi(optarg); if (P.pmin < 1) { tool_err(TOOL, "--pileup-min-alt must be at least 1"); return 2; } break;
         case OPT_PARTIAL: P.partial = 1; break;
+        case OPT_REMOVE: P.remove_gvcfs = 1; break;
         case 'h': usage(stdout); free(P.gvcf_paths); free(P.bulks); return 0;
         default: usage(stderr); free(P.gvcf_paths); free(P.bulks); return 2;
         }
@@ -542,6 +604,7 @@ int pack_main(int argc, char **argv)
         fprintf(stderr, "scantk pack: %s: %d chromosomes; pileups at %lld reference-block positions with >= %d <NON_REF> reads: "
                 "%lld evidence rows (%lld SNV, %lld indel; %lld indels the GVCF names left out)\n",
                 out, P.nj, P.n_pos, P.pmin, P.n_rows, P.n_snv, P.n_indel, P.n_in_gvcf);
+    if (ret == 0 && P.remove_gvcfs && remove_gvcfs(&P, out) < 0) ret = 1;
 
  done:
     if (fin) sam_close(fin);

@@ -2249,3 +2249,20 @@ pileup stage (same rules as indel_events.py: no unmapped/secondary/QC-fail/dupli
 - So the pipeline now gets the events screen with no events files and no change to pack or collate.
 - SCHEDULED FOR REMOVAL (Joe, 2026-12-21): --indel-events, collate --indel-events-dir and indel_events.py,
   kept for now only for comparison.
+
+## 2026-12-22: cell GVCFs deleted after pack (Joe: an option to delete the original GVCF after packing)
+
+- scantk pack --remove-gvcfs: once the CREV is in place, checks each GVCF and .tbi against the CREV's copy
+  byte for byte, then deletes the originals; nothing is deleted if pack fails or any copy differs.
+  tests/hc/pack_remove_gvcfs.sh: OK on PTA_NA12878_C1 (failed pack keeps the GVCF; good pack deletes it).
+- Pipeline (snakefile.three_step): the hc GVCF and .tbi are temp() outputs, so Snakemake deletes them once
+  pack is done (pack deleting them itself would make Snakemake rerun hc). The .tbi files are now pack inputs:
+  without that, the first test showed Snakemake deleting them right after hc, before pack read them.
+  New config three_step_keep_gvcfs (scan2 config --three-step-keep-gvcfs) keeps them.
+- Test p8test/pipe5 (22:22-24 Mb, 10 PTA cells, pipe4's bulk): 0 GVCFs left (hc/ 158 MB -> 200 kB); calls,
+  gathered site tables and the CREVs' GVCF records identical to pipe4 (only the GVCF command-line header line
+  differs); a second run: "Nothing to be done". Whole genome: saves ~24 GB per cell.
+- Measured job costs for the same test (p8test/pipe4/shim.tsv, CPU s via /usr/bin/time): hc 713, bulk 656
+  (whole chr22), collate region 270, pack 242, refine 47, refine-genome 25, crev make 16, gather 16; total
+  1,984. Snakemake's benchmark cpu_time is unreliable on macOS (crev make: 0.36 vs 15.7 CPU s); its RSS is
+  close after the benchmark.py patch (envs/scan2-pipe, original kept as benchmark.py.orig).

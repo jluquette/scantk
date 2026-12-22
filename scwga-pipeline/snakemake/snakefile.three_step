@@ -58,6 +58,10 @@ def ts_region_names(chrom):
     return [ "{:04d}".format(i) for i in range(len(ts_regions(chrom))) ]
 
 
+def ts_gvcf_out(path):
+    return path if config.get('three_step_keep_gvcfs', False) else temp(path)
+
+
 def ts_eagle_ref(chrom):
     return config['eagle_refpanel'][str(chrom)]
 
@@ -122,8 +126,10 @@ rule three_step_hc:
         bulk=TS_BULK_CREV,
         bulk_done=TS + "/bulk/{chr}.done"
     output:
-        gvcf=TS + "/hc/{sample}/{chr}.g.vcf.gz",
-        tbi=TS + "/hc/{sample}/{chr}.g.vcf.gz.tbi"
+        # pack copies them into the cell's CREV, the only place later rules read them from; Snakemake
+        # deletes them once every pack job that needs them is done (config three_step_keep_gvcfs keeps them)
+        gvcf=ts_gvcf_out(TS + "/hc/{sample}/{chr}.g.vcf.gz"),
+        tbi=ts_gvcf_out(TS + "/hc/{sample}/{chr}.g.vcf.gz.tbi")
     params:
         L=lambda wildcards: TS_TEST if TS_TEST is not None else wildcards.chr
     log:
@@ -145,7 +151,9 @@ rule three_step_pack:
         bam=lambda wildcards: config['sc_bams'][wildcards.sample],
         ref=config['ref'],
         bulk=TS_BULK_CREV,
-        gvcfs=lambda wildcards: expand(TS + "/hc/{sample}/{chr}.g.vcf.gz", sample=wildcards.sample, chr=TS_CHRS)
+        gvcfs=lambda wildcards: expand(TS + "/hc/{sample}/{chr}.g.vcf.gz", sample=wildcards.sample, chr=TS_CHRS),
+        # pack reads (and copies) the indexes too: as inputs, they stay until pack is done with them
+        tbis=lambda wildcards: expand(TS + "/hc/{sample}/{chr}.g.vcf.gz.tbi", sample=wildcards.sample, chr=TS_CHRS)
     output:
         crev=TS + "/crev/{sample}.crev"
     log:

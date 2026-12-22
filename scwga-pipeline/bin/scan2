@@ -41,6 +41,7 @@ scan2_param_defaults = {
     'pipeline': 'classic',  # or three_step: scantk hc/pack per cell, collate, refine
     'three_step_region_mb': 10,   # --pipeline three_step: collate region size
     'three_step_test_region': None,   # tests only: hc, pack and collate on CHROM:START-END
+    'three_step_keep_gvcfs': False,   # --pipeline three_step: keep each cell's hc GVCFs after pack copies them into its CREV
     'crev': False,          # make CREV files; depth, binned counts and CIGAR counts read them
     'hc_input': 'bam',      # what scantk hc reads: bam or crev
     'crev_scheme': 'K',     # CREV base qualities: K (exact), W0 or W (weak/strong)
@@ -1102,6 +1103,9 @@ if __name__ == "__main__":
              'models, signature rescue, sex chromosome burdens. [classic]')
     config_parser.add_argument('--three-step-region-mb', type=int, default=10, metavar='INT',
         help='--pipeline three_step: size of collate region jobs in Mb. [10]')
+    config_parser.add_argument('--three-step-keep-gvcfs', action='store_true', default=None,
+        help='--pipeline three_step: keep each cell\'s scantk hc GVCFs after scantk pack has copied '
+             'them into the cell\'s CREV (by default they are deleted then: the CREV holds the same bytes).')
     config_parser.add_argument('--three-step-test-region', metavar='CHROM:START-END',
         help=argparse.SUPPRESS)   # tests only: limit hc, pack and collate to one region
     config_parser.add_argument('--crev', action='store_true', default=False,
