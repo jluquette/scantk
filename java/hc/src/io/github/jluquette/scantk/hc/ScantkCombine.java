@@ -116,8 +116,16 @@ public final class ScantkCombine extends GATKTool {
               optional = true)
     public List<String> cellReads = new ArrayList<>();
 
-    @Argument(fullName = "indel-events", doc = "A cell's indel events (TSV), in --gvcf order", optional = true)
+    @Argument(fullName = "indel-events", doc = "A cell's indel events (TSV), in --gvcf order. Without them, the "
+              + "events come from the CIGARs of the reads combine already reads (see --read-indel-events). "
+              + "Kept for comparison; to be removed", optional = true)
     public List<String> indelEvents = new ArrayList<>();
+
+    @Argument(fullName = "read-indel-events", doc = "Without --indel-events: take each cell's indel evidence "
+              + "windows from the CIGAR indels of its reads, counted in the pileup pass (as indel_events.py: "
+              + "mapped, primary or supplementary, not QC-fail or duplicate, MAPQ >= 60 when --mmq >= 60, else "
+              + ">= 1). false: the cell's own GVCF indels only", optional = true)
+    public boolean readIndelEvents = true;
 
     @Argument(fullName = "activity", doc = "A cell's approximate activity sidecar (scantk hc --activity-sidecar); "
             + "give one per cell, in any order, with --indel-regions sidecar", optional = true)
@@ -502,6 +510,8 @@ public final class ScantkCombine extends GATKTool {
         final TreeSet<Integer> lack = new TreeSet<>();
         final Map<Integer, VariantContext> override = new HashMap<>();
         final List<int[]> windows = new ArrayList<>();
+        /** this piece's indel evidence windows from read CIGARs (start << 32 | end), when no events file */
+        final Set<Long> readEvents = new HashSet<>();
         /**
          * This GVCF's contigs against the reference's (null: no contig lines to match). A GVCF made with
          * another build of the genome may name contigs differently (22 vs chr22): queries go out under
@@ -1154,14 +1164,30 @@ public final class ScantkCombine extends GATKTool {
         final Map<String, Cell> bySample = new HashMap<>();
         cells.forEach(c -> bySample.put(c.sample, c));
         final ReadFilter filter = hcReadFilter(h);
-        final Iterator<GATKRead> it = all.query(w.iv);
+        // Indel events from the reads' CIGARs (cells without an events file): the query widens so that
+        // every read whose events could reach an indel interval (union indel + --indel-padding) through
+        // a window (+ --window-padding) is seen; only reads on the piece itself go to the pileup.
+        final boolean tally = readIndelEvents && cells.stream().anyMatch(c -> c.events == null);
+        cells.forEach(c -> c.readEvents.clear());
+        int margin = 0;
+        if (tally) {
+            final int maxRef = w.refs.values().stream().mapToInt(String::length).max().orElse(1);
+            margin = indelPadding + windowPadding + maxRef + 1;
+        }
+        final int evMapq = mmq >= 60 ? 60 : 1;
+        final Iterator<GATKRead> it = all.query(margin == 0 ? w.iv
+                : new SimpleInterval(w.iv.getContig(), Math.max(1, w.iv.getStart() - margin), w.iv.getEnd() + margin));
         while (it.hasNext()) {
             final GATKRead r = it.next();
-            if (!filter.test(r)) {
-                continue;
-            }
             final Cell c = bySample.get(ReadUtils.getSampleName(r, h));
             if (c == null) {
+                continue;
+            }
+            if (tally && c.events == null && !r.isUnmapped() && !r.isSecondaryAlignment() && !r.failsVendorQualityCheck()
+                    && !r.isDuplicate() && r.getMappingQuality() >= evMapq) {
+                tallyIndels(r, c.readEvents);
+            }
+            if (r.getEnd() < w.iv.getStart() || r.getStart() > w.iv.getEnd() || !filter.test(r)) {
                 continue;
             }
             final byte[] bases = r.getBasesNoCopy(), quals = r.getBaseQualitiesNoCopy();
@@ -1200,6 +1226,32 @@ public final class ScantkCombine extends GATKTool {
                     default:
                         break;
                 }
+            }
+        }
+    }
+
+    /**
+     * A read's CIGAR indels as evidence windows, as loadWindows makes them from indel_events.py's lines:
+     * a deletion of n bases before reference position q (1-based) spans [q - pad, q + n - 1 + pad], an
+     * insertion before q spans [q - pad, q - 1 + pad].
+     */
+    private void tallyIndels(final GATKRead r, final Set<Long> out) {
+        int ref = r.getStart();
+        for (final CigarElement ce : r.getCigarElements()) {
+            final int n = ce.getLength();
+            switch (ce.getOperator()) {
+                case M: case EQ: case X: case N:
+                    ref += n;
+                    break;
+                case D:
+                    out.add(((long) (ref - windowPadding) << 32) | ((ref + n - 1 + windowPadding) & 0xffffffffL));
+                    ref += n;
+                    break;
+                case I:
+                    out.add(((long) (ref - windowPadding) << 32) | ((ref - 1 + windowPadding) & 0xffffffffL));
+                    break;
+                default:
+                    break;
             }
         }
     }
@@ -1405,6 +1457,11 @@ public final class ScantkCombine extends GATKTool {
                 }
             } catch (final IOException ex) {
                 throw new UserException.CouldNotReadInputFile(c.events, ex);
+            }
+        }
+        if (c.events == null && readIndelEvents) {
+            for (final long k : c.readEvents) {
+                c.windows.add(new int[] {(int) (k >> 32), (int) k});
             }
         }
         for (final Map.Entry<Integer, Cand> e : c.cands.entrySet()) {

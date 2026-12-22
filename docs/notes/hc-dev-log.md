@@ -2234,3 +2234,18 @@ p8test/iap/multi: withev, noev (no --indel-events-dir), allmode (--reassembly al
   differences 91 / 87 vs 96 / 98; cell indel entries with alt reads in `all` and none here 585 / 562 of 4855 / 4373
   with events, 622 / 616 without. Events move s1 closer to `all` on every measure; s1 itself is the larger gap.
 - Conclusion: events are worth having in the pipeline (pack can write them into the CREV).
+
+## 2026-12-21: indel events from the reads' CIGARs in combine's pileup pass
+
+Combine now takes each cell's indel evidence windows from the CIGARs of the reads it already reads in the
+pileup stage (same rules as indel_events.py: no unmapped/secondary/QC-fail/duplicate reads, MAPQ >= 60 when
+--mmq >= 60, else >= 1; windows +- --window-padding). The pileup query widens by --indel-padding +
+--window-padding + the longest union REF + 1 for the tally only; pileup counts still use reads on the piece.
+--read-indel-events false gives the old GVCF-indels-only windows. --indel-events still wins when given.
+- Test (p8test/iap/multi ev2 vs rd, 22:20-30 Mb, ten 1 Mb pieces, 11 samples, 9 jobs at a time):
+  combine.vcf identical on all ten pieces; ev2 (events files, new build) also identical to the earlier withev
+  runs on pieces 22 and 24. CPU 2228 -> 2128 s (-4.5%), wall 2613 -> 2456 s, max RSS 2570 -> 2342 MB; filter
+  stage 3.7-21 s -> 0.2-0.6 s, pileup unchanged within noise.
+- So the pipeline now gets the events screen with no events files and no change to pack or collate.
+- SCHEDULED FOR REMOVAL (Joe, 2026-12-21): --indel-events, collate --indel-events-dir and indel_events.py,
+  kept for now only for comparison.
