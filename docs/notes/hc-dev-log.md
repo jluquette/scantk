@@ -2224,3 +2224,13 @@ already at 67ffd4c (before decode once); not investigated.
 - Not wired into the pipeline: --indel-events-dir (the per-cell indel event files for combine's assembly screen,
   used in all p8test runs); the pipeline makes no such files yet.
 - Open: over-pruning protection for very large cohorts (Feature requests).
+
+## 2026-12-21: indel events files: with vs without (s1 + pruning, pieces 22 and 24)
+
+p8test/iap/multi: withev, noev (no --indel-events-dir), allmode (--reassembly all, reference); evcmp.py.
+- Speed: without events collate wall 168.8 -> 155.8 s and 183.6 -> 176.9 s (4-8%), mostly the events read and
+  window build (filter stage 12.8/2.0 -> 0.3 s); indel regions 57.4 -> 56.2, 63.7 -> 58.5 s. `all` took 912 / 1119 s.
+- Against `all` (piece 22 / 24): records only in `all` 223 / 199 with events, 241 / 214 without; indel GT
+  differences 91 / 87 vs 96 / 98; cell indel entries with alt reads in `all` and none here 585 / 562 of 4855 / 4373
+  with events, 622 / 616 without. Events move s1 closer to `all` on every measure; s1 itself is the larger gap.
+- Conclusion: events are worth having in the pipeline (pack can write them into the CREV).
