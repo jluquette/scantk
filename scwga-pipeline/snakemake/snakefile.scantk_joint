@@ -8,6 +8,11 @@
 hc_from_crev = config.get('hc_input', 'bam') == 'crev'
 
 
+def joint_hc_heap_mb(n_samples):
+    """Java heap (MB) for joint scantk hc on n_samples: 1.5 x (200 + 32 n), at least 1000."""
+    return max(1000, int(1.5 * (200 + 32 * n_samples)))
+
+
 rule make_scantk_hc_arg_file:
     input:
         reads=[ crev_file(s) if hc_from_crev else config['bam_map'][s]
@@ -42,9 +47,13 @@ rule scantk_hc_scatter:
         min_base_quality_score=config['min_base_quality_score']
     retries: 2
     resources:
-        # Live heap measured at 75-115 MB for 1 Mb regions, with spikes to
-        # ~0.7 GB; non-heap needs about 1 GB more.
-        mem_mb=lambda wildcards, input, threads, attempt: 3000 + (attempt-1)*6000
+        # Java heap grows with the number of samples called jointly. Measured on
+        # Umbreit chr22 (2026-12-23, 10-83 samples, 20 x 50 kb pieces, MAPQ 60):
+        # largest heap after GC ~ 200 MB + 32 MB per sample (0.5 GB at 10, 2.8 GB
+        # at 83); heaps near that size cost up to 3x CPU in GC, so 1.5x margin,
+        # 1 GB minimum. mem_mb adds 1500 MB for non-heap use (see -Xmx below).
+        mem_mb=lambda wildcards, input, threads, attempt:
+            joint_hc_heap_mb(len(config['bam_map'])) + 1500 + (attempt-1)*6000
     shell:
         """
         scantk hc \
