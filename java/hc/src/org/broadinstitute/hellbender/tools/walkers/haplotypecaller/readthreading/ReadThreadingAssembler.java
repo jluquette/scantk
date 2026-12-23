@@ -148,6 +148,7 @@ public final class ReadThreadingAssembler {
         Utils.nonNull(assemblyRegion.getPaddedSpan(), "Active region must have an extended location.");
         Utils.nonNull(refHaplotype, "Reference haplotype cannot be null.");
         Utils.nonNull(fullReferenceWithPadding, "fullReferenceWithPadding");
+        org.broadinstitute.hellbender.tools.walkers.haplotypecaller.graphs.ScantkBranchPrune.setContext(assemblyRegion.getPaddedSpan().toString()); // SCANTK diagnostics
         Utils.nonNull(refLoc, "refLoc");
         Utils.nonNull(aligner, "aligner");
         Utils.validateArg( fullReferenceWithPadding.length == refLoc.size(), "Reference bases and reference loc must be the same size.");
@@ -665,6 +666,7 @@ public final class ReadThreadingAssembler {
                 new JunctionTreeLinkedDeBruijnGraph(kmerSize, debugGraphTransformations, minBaseQualityToUseInAssembly, numPruningSamples, minMatchingBasesToDanglingEndRecovery);
 
         rtgraph.setThreadingStartOnlyAtExistingVertex(!recoverDanglingBranches);
+        org.broadinstitute.hellbender.tools.walkers.haplotypecaller.graphs.ScantkBranchPrune.setKmer(kmerSize); // SCANTK diagnostics
 
         // add the reference sequence to the graph
         rtgraph.addSequence("ref", refHaplotype.getBases(), 1, true);

@@ -584,6 +584,22 @@ pub fn run(o: &Opts) -> R<()> {
         // bulk's GVCF names the allele. Blocks are rewritten with the kept rows only.
         let keep: Vec<bool> = catalog.values().zip(&maxalt).map(|(src, &m)| o.min_cell_alt_reads == 0 || m >= o.min_cell_alt_reads || src[1]).collect();
         let dropped = keep.iter().filter(|&&k| !k).count();
+        // Diagnostics (SCANTK_DIAG_DIR set): every catalog site with its sources and cohort alt-read statistics and
+        // whether the 1-read filter kept it, to measure what the filters remove as cell count grows (over-pruning).
+        if let Ok(d) = std::env::var("SCANTK_DIAG_DIR") {
+            use std::io::Write;
+            let p = format!("{}/collate_sites.{}_{}_{}.tsv", d, reg.chrom, reg.start, reg.end);
+            let mut f = std::io::BufWriter::new(std::fs::File::create(&p).map_err(|e| format!("{}: {}", p, e))?);
+            let mut w = || -> std::io::Result<()> {
+                writeln!(f, "chrom\tpos\tref\talt\tmuttype\tsrc_cell_gvcf\tsrc_bulk_gvcf\tsrc_shared\tsrc_reassembly\tn_cells_dp\tn_cells_alt\ttotal_alt\tmax_cell_alt\tshare_p\tkept")?;
+                for (j, (k, src)) in catalog.iter().enumerate() {
+                    writeln!(f, "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}", reg.chrom, k.pos, k.refa, k.alt, gvcf::muttype(k),
+                             src[0] as u8, src[1] as u8, src[2] as u8, src[3] as u8, cov[j], calt[j], atot[j], maxalt[j], share_p(k), keep[j] as u8)?;
+                }
+                f.flush()
+            };
+            w().map_err(|e| format!("{}: {}", p, e))?;
+        }
         let n = n - dropped;
         let sha = if dropped == 0 { sha } else {
             keys_sha(keys.iter().zip(&keep).filter(|(_, &k)| k).map(|(k, _)| (reg.chrom.as_str(), k.pos, k.refa.as_str(), k.alt.as_str())))
