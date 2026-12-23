@@ -79,7 +79,11 @@ for s in sys.argv[1:]:
                               (s + '.W0.crev', False, 'W0'), (s + '.W.crev', False, 'W')):
         with zipfile.ZipFile(f) as z:
             names = z.namelist()
-            if names != ['manifest.json', 'reads.cram.crai', 'reads.cram']:
+            # manifest first, reads last; between them a depth track and its index per contig (depth/CHR.u16.gz, .gzi)
+            depth = names[1:-2]
+            if (names[:1] != ['manifest.json'] or names[-2:] != ['reads.cram.crai', 'reads.cram'] or len(depth) % 2
+                    or any(not (a.startswith('depth/') and a.endswith('.u16.gz') and b == a + '.gzi')
+                           for a, b in zip(depth[::2], depth[1::2]))):
                 print('  %s: members %s' % (f, names)); ok = False
             for i in z.infolist():
                 if i.compress_type != zipfile.ZIP_STORED:

@@ -87,12 +87,12 @@ done
 printf '%-8s %-12s %8s  %s\n' mmq input "time (s)" result
 for m in 60 1; do
     for r in scantk crev; do
-        res=$(python3 "$ROOT/tests/exact/vcf_records_equal.py" gatk.mmq$m.vcf $r.mmq$m.vcf | head -1 || true)
+        res=$(python3 "$ROOT/tests/exact/vcf_records_equal.py" --ignore-info SCANTK_HC_NHAP gatk.mmq$m.vcf $r.mmq$m.vcf | head -1 || true)
         case $res in identical:*) ;; *) status=1 ;; esac
         input=BAMs; [ $r = crev ] && input="CREV files"
         printf '%-8s %-12s %8s  %s\n' $m "$input" "$(cat gatk$m.secs)/$(cat $r.secs)" "$res"
     done
-    res=$(python3 "$ROOT/tests/exact/vcf_records_equal.py" gatk.mmq$m.g.vcf scantk.mmq$m.g.vcf | head -1 || true)
+    res=$(python3 "$ROOT/tests/exact/vcf_records_equal.py" --ignore-info SCANTK_HC_NHAP gatk.mmq$m.g.vcf scantk.mmq$m.g.vcf | head -1 || true)
     case $res in identical:*) ;; *) status=1 ;; esac
     printf '%-8s %-12s %8s  %s\n' $m "GVCF, 1 cell" "$(cat gvcf_gatk$m.secs)/$(cat gvcf_scantk.secs)" "$res"
 done

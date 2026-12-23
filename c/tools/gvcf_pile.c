@@ -206,7 +206,7 @@ int pile_read(faidx_t *fai, const char *tool, const char *chrom, const bam1_t *b
             for (int w = 0; w < 2; w++) {
                 if (a[w] < rp || a[w] >= rp + L) continue;
                 long long qi = qp + (a[w] - rp);
-                int nop = (a[w] == rp + L - 1 && k + 1 < nc) ? bam_cigar_op(cig[k + 1]) : -1;
+                int nop = (a[w] == rp + L - 1 && k + 1 < nc) ? (int) bam_cigar_op(cig[k + 1]) : -1;
                 if (nop == BAM_CINS || nop == BAM_CDEL) {
                     long long n = bam_cigar_oplen(cig[k + 1]);
                     char *rs = ref_seq(fai, chrom, a[w], nop == BAM_CDEL ? a[w] + n : a[w]);
