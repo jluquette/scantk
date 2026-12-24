@@ -1568,6 +1568,18 @@ training hSNPs.
   catalog's indels only (hc-sites looked at every bulk GVCF indel allele); haploid chromosomes not
   handled yet (training = phased 0|1 or 1|0).
 
+## 2026-12-19: overnight Umbreit exact baseline, sized by calibration (plan and estimate, not a result)
+
+Calibration of the exact MAPQ 60 run (scantk hc, dbSNP, one 50 kb window at chr22:30.00 Mb) by number of
+samples: 10 -> 83 s CPU, 21 -> 562 s, 41 -> 1,994 s (0.56-0.89 GB RSS). Cost grows ~n^2 (more reads x more
+haplotypes), so the estimate for 83 samples was ~7,600 s per 50 kb, ~42 CPU-h per Mb. The earlier
+6 CPU-h/Mb estimate scaled linearly and was wrong. Plan as of 12-19: 10 Mb (chr22:23-33 Mb) in 1 Mb blocks,
+each block's GVCFs, exact (50 kb chunks) and combine (250 kb chunks) before the next, ~38 h on 12 slots,
+stoppable at any block boundary.
+
+Follow-up (2026-12-23): the Mac's 83-sample exact run over the 10 Mb used 1,559,357 CPU s (~43 CPU-h/Mb, as
+estimated). The O2 rerun (x86, GKL AVX-512 PairHMM and Smith-Waterman) used 202,024 CPU s (~5.6 CPU-h/Mb).
+
 ## Depth profiles and genome-wide refine (2026-12-20, Joe away)
 
 Region jobs now also write `depth/CELL.tsv.gz`: positions by (cell DP, bulk DP), GVCF DP, clamped at 500,
