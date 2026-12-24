@@ -2278,3 +2278,26 @@ pileup stage (same rules as indel_events.py: no unmapped/secondary/QC-fail/dupli
   (whole chr22), collate region 270, pack 242, refine 47, refine-genome 25, crev make 16, gather 16; total
   1,984. Snakemake's benchmark cpu_time is unreliable on macOS (crev make: 0.36 vs 15.7 CPU s); its RSS is
   close after the benchmark.py patch (envs/scan2-pipe, original kept as benchmark.py.orig).
+
+## I reads for the cross-sample panel (2026-12-24, O2)
+
+Goal: an external indel panel for the three-step pipeline under plan (A): panel CREVs join the joint
+reassembly, but only with their I reads (reads hc tied to an indel). I reads are written by `scantk hc
+--i-reads-output` (XI flags: 1 hap indel, 2 informative, 4 CIGAR indel, 8 companion; XE events) and are
+stored, never re-derived from W (rerunning hc for every panel cell on every use is too costly).
+
+- Capture vs exact (Umbreit 83 cells, chr22 23-33 Mb), by the cell's own labels: 93.5% of (allele, cell)
+  pairs, 85.4% of single-read pairs. 69% of misses are I reads labelled with another indel nearby
+  (mostly repeat lengths): irrelevant under plan (A), where the joint assembler reassigns them.
+- Size: I reads are 2.9% of reads, 6.4% of W bytes (median); about 0.27 GB per genome per cell.
+- Companions (bit 8; informative reads on an indel haplotype that miss the indel): about 0.7% of saved
+  reads; 94% of sites have none. Joe's concern: indel reads may not be assigned confidently in a joint
+  assembly whose haplotypes carry other donors' SNVs. A positional companion rule is the fallback.
+- Joint reassembly from I reads only, every cell thinned (worst case): 89.6% of single-read allele pairs
+  (91.4% by position), 95.2% of all pairs; 10,808 CPU s vs 202,024 for the full exact run. But 191k
+  pairs are added that the full run lacks, 68% at sites the full run never emitted: without reference
+  reads, weak indels pass the emit threshold. The Lodato plan (A) arm (experiment cells as full CRAMs)
+  measures how much of this reaches the panel test.
+- Decisions taken while Joe was away: Lodato 1b per-cell runs have no --bulk; one shared all-sample joint
+  run is the classic panel for each donor; queued an Umbreit scaling test (I-reads joint at 10/21/41
+  cells) and Lodato 1b over the whole of chr22 after the 10 Mb run.
