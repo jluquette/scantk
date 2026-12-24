@@ -269,7 +269,8 @@ public final class ScantkHC extends AssemblyRegionWalker {
               doc = "Write the I reads to this BAM: reads whose most likely haplotype (first engine) carries an "
                     + "indel the read overlaps, and reads whose own alignment has an insertion or deletion. "
                     + "Tag XI:i is a bit field: 1 best haplotype has an indel, 2 the read is informative for it, "
-                    + "4 the read's CIGAR has I or D. Tag XE:Z lists the haplotype's indels the read overlaps "
+                    + "4 the read's CIGAR has I or D, 8 companion: the best haplotype has an indel the read does not "
+                    + "overlap and the read is informative for that haplotype. Tag XE:Z lists the haplotype's indels the read overlaps "
                     + "(POS:REF:ALT;...). Calls are unchanged.",
               optional = true)
     public GATKPath iReadsOutput = null;
@@ -289,7 +290,7 @@ public final class ScantkHC extends AssemblyRegionWalker {
     private htsjdk.samtools.SAMFileWriter iWriter = null;
     private SAMFileHeader iHeader = null;
     private final java.util.LinkedHashMap<String, IRead> iBuffer = new java.util.LinkedHashMap<>();
-    private final long[] iCounts = new long[8];   // reads written by flag combination
+    private final long[] iCounts = new long[16];   // reads written by flag combination
 
     @Override
     public List<ReadFilter> getDefaultReadFilters() {
@@ -639,7 +640,7 @@ public final class ScantkHC extends AssemblyRegionWalker {
                 rec.setAttribute("XE", String.join(";", ir.events));
             }
             iWriter.addAlignment(rec);
-            iCounts[ir.flags & 7]++;
+            iCounts[ir.flags & 15]++;
         }
         iBuffer.clear();
     }
@@ -804,8 +805,8 @@ public final class ScantkHC extends AssemblyRegionWalker {
     public void closeTool() {
         if (iWriter != null) {
             iWriter.close();
-            logger.info("I reads by XI flags (1 hap indel, 2 informative, 4 CIGAR indel): "
-                    + java.util.stream.IntStream.range(1, 8).mapToObj(i -> i + "=" + iCounts[i])
+            logger.info("I reads by XI flags (1 hap indel, 2 informative, 4 CIGAR indel, 8 companion): "
+                    + java.util.stream.IntStream.range(1, 16).mapToObj(i -> i + "=" + iCounts[i])
                             .collect(java.util.stream.Collectors.joining(" ")));
         }
         for (final Branch b : branches) {

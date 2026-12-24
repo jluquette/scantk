@@ -26,7 +26,10 @@ import java.util.Map;
  *  - {@link #HAP_INDEL}: best haplotype has an indel the read overlaps;
  *  - {@link #INFORMATIVE}: and the read is informative for that haplotype
  *    (GATK's BestAllele.isInformative: best beats second best by its threshold);
- *  - {@link #CIGAR_INDEL}: set by scantk from the read's own alignment (I or D).
+ *  - {@link #CIGAR_INDEL}: set by scantk from the read's own alignment (I or D);
+ *  - {@link #COMPANION}: best haplotype has an indel the read does NOT overlap, and the
+ *    read is informative for that haplotype: it carries the haplotype's other defining
+ *    features (e.g. a nearby SNV), so a joint assembly can rebuild the indel haplotype.
  *
  * The indel events behind HAP_INDEL are kept too ({@link #events}; the XE tag), as
  * POS:REF:ALT joined by ';', so evidence can be matched to an allele.
@@ -39,6 +42,7 @@ public final class ScantkIReads {
     public static final int HAP_INDEL = 1;
     public static final int INFORMATIVE = 2;
     public static final int CIGAR_INDEL = 4;
+    public static final int COMPANION = 8;
 
     private static final ThreadLocal<Map<String, Integer>> STATE = new ThreadLocal<>();
     private static final ThreadLocal<Map<String, java.util.TreeSet<String>>> EVENTS = new ThreadLocal<>();
@@ -108,6 +112,8 @@ public final class ScantkIReads {
                 }
                 if (hit != null) {
                     m.merge(key(r), HAP_INDEL | (best.isInformative() ? INFORMATIVE : 0), (a, b) -> a | b);
+                } else if (best.isInformative()) {
+                    m.merge(key(r), COMPANION, (a, b) -> a | b);
                 }
             }
         }
