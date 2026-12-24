@@ -1,8 +1,9 @@
 /*
  * SCANTK: copy of GATK 4.7.0.0's HaplotypeCallerGenotypingEngine (BSD 3-Clause, Broad Institute),
- * shadowed on scantk's classpath, with one change marked SCANTK in assignGenotypeLikelihoods:
+ * shadowed on scantk's classpath, with two changes marked SCANTK in assignGenotypeLikelihoods:
  * each annotated call passes through ScantkLowMq, which adds the lower-MAPQ FORMAT fields when
- * scantk has set lower-MAPQ reads for the region. With none set it is unchanged.
+ * scantk has set lower-MAPQ reads for the region; and the read likelihoods go to ScantkIReads,
+ * which records I reads when scantk has turned it on. With neither set it is unchanged.
  * (Guava's @VisibleForTesting annotations are removed: Guava is not on the GATK jar's API.)
  */
 package org.broadinstitute.hellbender.tools.walkers.haplotypecaller;
@@ -152,6 +153,8 @@ public class HaplotypeCallerGenotypingEngine extends GenotypingEngine<StandardCa
         // that carry events among the haplotypes
         EventMap.buildEventMapsForHaplotypes(haplotypes, ref, refLoc, hcArgs.assemblerArgs.debugAssembly, maxMnpDistance);
         final SortedSet<Integer> eventStarts = EventMap.getEventStartPositions(haplotypes);
+        // SCANTK: I reads (ScantkIReads; records only when scantk turned it on for this region)
+        ScantkIReads.record(readLikelihoods);
 
         // Walk along each position in the key set and create each event to be outputted
         final Set<Haplotype> calledHaplotypes = new HashSet<>();

@@ -265,6 +265,32 @@ public final class ScantkHC extends AssemblyRegionWalker {
 
     private final List<Branch> branches = new ArrayList<>();
 
+    @Argument(fullName = "i-reads-output",
+              doc = "Write the I reads to this BAM: reads whose most likely haplotype (first engine) carries an "
+                    + "indel the read overlaps, and reads whose own alignment has an insertion or deletion. "
+                    + "Tag XI:i is a bit field: 1 best haplotype has an indel, 2 the read is informative for it, "
+                    + "4 the read's CIGAR has I or D. Tag XE:Z lists the haplotype's indels the read overlaps "
+                    + "(POS:REF:ALT;...). Calls are unchanged.",
+              optional = true)
+    public GATKPath iReadsOutput = null;
+
+    /** --i-reads-output: one contig's I reads (first seen wins the record; flags merge over regions). */
+    private static final class IRead {
+        final GATKRead read;
+        final byte[] quals;   // copied before the engine call (its overlapping-mate fix may change them)
+        int flags;
+        java.util.TreeSet<String> events;
+        IRead(final GATKRead read, final byte[] quals, final int flags) {
+            this.read = read;
+            this.quals = quals;
+            this.flags = flags;
+        }
+    }
+    private htsjdk.samtools.SAMFileWriter iWriter = null;
+    private SAMFileHeader iHeader = null;
+    private final java.util.LinkedHashMap<String, IRead> iBuffer = new java.util.LinkedHashMap<>();
+    private final long[] iCounts = new long[8];   // reads written by flag combination
+
     @Override
     public List<ReadFilter> getDefaultReadFilters() {
         return HaplotypeCallerEngine.makeStandardHCReadFilters();
@@ -393,6 +419,13 @@ public final class ScantkHC extends AssemblyRegionWalker {
             logger.warn("MNP support enabled in GVCF mode: generated GVCFs that contain MNPs can only be genotyped individually");
         }
         final SAMFileHeader header = getHeaderForReads();
+        if (iReadsOutput != null) {
+            iHeader = header.clone();
+            iHeader.setSortOrder(SAMFileHeader.SortOrder.coordinate);
+            iWriter = new htsjdk.samtools.SAMFileWriterFactory().setCreateIndex(false)
+                    .makeBAMWriter(iHeader, false, iReadsOutput.toPath());
+            logger.info("scantk hc: I reads -> " + iReadsOutput);
+        }
         final SAMSequenceDictionary dict = header.getSequenceDictionary();
         // Every engine starts from the random state a solo run would have here.
         final RandomState start = RandomState.capture();
@@ -558,6 +591,7 @@ public final class ScantkHC extends AssemblyRegionWalker {
             while ((next = furthestBehind()) != null) {
                 step(next, reference);
             }
+            flushIReads();
         }
         for (final Branch b : branches) {
             logger.info("MAPQ " + b.mmq + ": " + b.readFilter.getSummaryLine());
@@ -565,6 +599,49 @@ public final class ScantkHC extends AssemblyRegionWalker {
         if (lowMmq >= 0) {
             logger.info("AD_MMQ" + lowMmq + ": " + org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkLowMq.summary());
         }
+    }
+
+    private void collectIReads(final List<GATKRead> reads, final List<byte[]> quals, final java.util.Map<String, Integer> flags,
+                               final java.util.Map<String, java.util.TreeSet<String>> events) {
+        for (int i = 0; i < reads.size(); i++) {
+            final GATKRead r = reads.get(i);
+            final String key = org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkIReads.key(r);
+            int f = flags.getOrDefault(key, 0);
+            if (org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkIReads.cigarHasIndel(r)) {
+                f |= org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkIReads.CIGAR_INDEL;
+            }
+            IRead have = iBuffer.get(key);
+            if (have != null) {
+                have.flags |= f;
+            } else if (f != 0) {
+                have = new IRead(r, quals.get(i), f);
+                iBuffer.put(key, have);
+            }
+            final java.util.TreeSet<String> ev = events.get(key);
+            if (have != null && ev != null) {
+                if (have.events == null) {
+                    have.events = new java.util.TreeSet<>();
+                }
+                have.events.addAll(ev);
+            }
+        }
+    }
+
+    private void flushIReads() {
+        if (iWriter == null) {
+            return;
+        }
+        for (final IRead ir : iBuffer.values()) {
+            final htsjdk.samtools.SAMRecord rec = ir.read.convertToSAMRecord(iHeader);
+            rec.setBaseQualities(ir.quals);
+            rec.setAttribute("XI", ir.flags);
+            if (ir.events != null) {
+                rec.setAttribute("XE", String.join(";", ir.events));
+            }
+            iWriter.addAlignment(rec);
+            iCounts[ir.flags & 7]++;
+        }
+        iBuffer.clear();
     }
 
     private Branch furthestBehind() {
@@ -654,6 +731,19 @@ public final class ScantkHC extends AssemblyRegionWalker {
                     region.removeAll(drop);
                 }
             }
+            final boolean iReads = iWriter != null && b == branches.get(0);
+            List<GATKRead> iOrig = null;
+            List<byte[]> iQuals = null;
+            if (iReads) {
+                iOrig = new ArrayList<>(region.getReads());
+                iQuals = new ArrayList<>(iOrig.size());
+                for (final GATKRead r : iOrig) {
+                    iQuals.add(r.getBaseQualities());
+                }
+                org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkIReads.begin();
+            }
+            java.util.Map<String, Integer> iFlags = java.util.Collections.emptyMap();
+            java.util.Map<String, java.util.TreeSet<String>> iEvents = java.util.Collections.emptyMap();
             List<VariantContext> calls;
             if (low != null && !activityOnly) {
                 // the lower-MAPQ stream has its own random state (its downsampler), like an engine
@@ -671,8 +761,15 @@ public final class ScantkHC extends AssemblyRegionWalker {
                     calls = org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkLowMq.finish(calls);
                 }
             } finally {
+                if (iReads) {
+                    iEvents = org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkIReads.events();
+                    iFlags = org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkIReads.finish();
+                }
                 org.broadinstitute.hellbender.tools.walkers.haplotypecaller.readthreading.ScantkAssemblyScreen.clear();
                 org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkLowMq.clear();
+            }
+            if (iReads) {
+                collectIReads(iOrig, iQuals, iFlags, iEvents);
             }
             if (debugRegion != null && region.isActive() && !activityOnly) {
                 debugRegion(b, region, featureContext, referenceContext, calls);
@@ -705,6 +802,12 @@ public final class ScantkHC extends AssemblyRegionWalker {
 
     @Override
     public void closeTool() {
+        if (iWriter != null) {
+            iWriter.close();
+            logger.info("I reads by XI flags (1 hap indel, 2 informative, 4 CIGAR indel): "
+                    + java.util.stream.IntStream.range(1, 8).mapToObj(i -> i + "=" + iCounts[i])
+                            .collect(java.util.stream.Collectors.joining(" ")));
+        }
         for (final Branch b : branches) {
             if (b.writer != null) {
                 b.writer.close();
