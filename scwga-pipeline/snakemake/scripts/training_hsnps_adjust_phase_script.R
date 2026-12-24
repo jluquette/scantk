@@ -9,7 +9,7 @@ if (file.exists(snakemake@output[['tab']]))
 
 if (snakemake@config[['parsimony_phasing']]) {
     unadjusted$af <- unadjusted$hap1 / unadjusted$dp
-    adjusted <- adjust.phase(unadjusted)
+    adjusted <- adjust_phase(unadjusted)
 } else {
     adjusted <- unadjusted
 }

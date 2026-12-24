@@ -67,7 +67,7 @@ suppressMessages(library(scan2))
 suppressMessages(library(future))
 suppressMessages(library(progressr))
 plan(multicore, workers=n.cores)
-
+options(scan2.threads=n.cores)  # threaded r-scan2 code
 muts <- data.table::fread(muts.path)
 muts <- muts[sample == sc.sample & muttype == mt & (pass == TRUE | (passtype == 'rescue' & rescue == TRUE))]
 cat('Got', nrow(muts), 'mutations of type', mt, '\n')
@@ -75,9 +75,9 @@ cat('Got', nrow(muts), 'mutations of type', mt, '\n')
 progressr::with_progress({
     # handler_newline causes alot of printing, but it's log-friendly
     progressr::handlers(progressr::handler_newline())
-    permdata <- make.permuted.mutations(muts=muts,
+    permdata <- make_permuted_mutations(muts=muts,
         sc.sample=sc.sample,
-        callable.bed=callable.path, genome=genome.string,
+        callable.bed=callable.path, genome.string=genome.string,
         genome.file=genomefile.path, muttype=muttype,
         n.permutations=n.permutations, n.chunks=ceiling(n.permutations/100),
         quiet=TRUE,

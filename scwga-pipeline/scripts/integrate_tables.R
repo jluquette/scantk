@@ -58,7 +58,7 @@ for (f in c(out.tab, out.tab.gz, paste0(out.tab.gz, '.tbi'), out.rda)) {
 suppressMessages(library(scan2))
 suppressMessages(library(future))
 plan(multicore, workers=n.cores)
-
+options(scan2.threads=n.cores)  # threaded r-scan2 code
 if (is.na(panel) | panel == "NA")
     panel <- NULL
 
@@ -66,13 +66,13 @@ if (is.na(panel) | panel == "NA")
 # Keep in mind that it makes _no sense_ to have an object here because
 # SCAN2 objects represent one single cell while the integrated table
 # represents all cells from an individual.
-dummy.object <- make.scan(config.path=config.yaml)
+dummy.object <- make_scan(config.path=config.yaml)
 
 # Currently the chunking used here isn't configurable by user.
-results <- make.integrated.table(dummy.object, mmq60, mmq1, phasing, panel=panel)
+results <- make_integrated_table(dummy.object, mmq60, mmq1, phasing, panel=panel)
 
 inttab <- results$gatk
-write.integrated.table(inttab=inttab, out.tab=out.tab, out.tab.gz=out.tab.gz)
+write_integrated_table(inttab=inttab, out.tab=out.tab, out.tab.gz=out.tab.gz)
 
 resampling.details <- results$resampling.details
 save(resampling.details, file=out.rda)

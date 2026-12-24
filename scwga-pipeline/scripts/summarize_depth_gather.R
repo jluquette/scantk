@@ -34,7 +34,7 @@ if (file.exists(out.rda))
 
 suppressMessages(library(scan2))
 
-sex.chroms <- genome.string.to.chroms(genome, group='sex')
+sex.chroms <- genome_string_to_chroms(genome, group='sex')
 
 dptabs <- lapply(in.txts, function(fname) {
     print(fname)

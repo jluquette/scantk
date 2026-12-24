@@ -111,24 +111,18 @@ conda create -n scan2 -c conda-forge -c bioconda -c jluquette -c dranew -c soil 
 conda activate scan2
 ```
 
-## Install reference genome files for SigProfilerMatrixGenerator
-SigProfilerMatrixGenerator is used to classify indels into the 83-class indel mutation
-signature format ID83. This classification requires a reference genome to determine
-the sequence context around each indel. The following command shows how to install a
-SigProfilerMatrixGenerator reference genome for GRCh37; GRCh38 is also available. See
-https://github.com/AlexandrovLab/SigProfilerMatrixGenerator for details on other
-genome assemblies and custom assemblies.
-
-**N.B.** this installation step is required even if indels are not analyzed.
-
-**REMEMBER** the scan2 conda environment must be activated (see above) when
-running these commands!
+This pipeline uses the modernized r-scan2 (version 2.0 or later, from
+https://github.com/jluquette/r-scan2), which is not yet on bioconda. Install it
+into the environment from source:
 ```
-$ python
-from SigProfilerMatrixGenerator import install as genInstall
-genInstall.install('GRCh37', rsync=False, bash=True)
-quit()
+R CMD INSTALL r-scan2
 ```
+
+The pipeline also needs the bcftools `+mutsigs` plugin
+(https://github.com/jluquette/bcftools-mutsigs), which labels each site with
+its mutation signature channel (SBS96 or ID83). Build it against the
+environment's bcftools and put its directory in `BCFTOOLS_PLUGINS`;
+`scan2 validate` checks that bcftools can load it.
 
 
 # Download external data dependencies

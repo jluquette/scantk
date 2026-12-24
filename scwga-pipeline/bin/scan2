@@ -46,7 +46,13 @@ scan2_param_defaults = {
     'hc_input': 'bam',      # what scantk hc reads: bam or crev
     'crev_scheme': 'K',     # CREV base qualities: K (exact), W0 or W (weak/strong)
     'crev_ghosts': False,   # --crev-ghosts: keep unused reads as ghost records (exact multi-sample read order)
-    'abmodel_method': 'grid_search',    # or gradient_descent
+    # AB model: --abmodel-mode sets the next four (see ABMODEL_MODES); the
+    # config always holds the resolved values.
+    'abmodel_mode': 'modern',
+    'abmodel_method': 'gradient_descent',
+    'abmodel_likelihood': 'kalman',
+    'abmodel_kernel': 'matern52',
+    'ab_estimator': 'kalman',
     'depth_method': 'samtoolsdepth',
     'parsimony_phasing': False,
     'target_fdr': 0.01,
@@ -83,7 +89,8 @@ scan2_param_defaults = {
     'abmodel_hsnp_tile_size': 100,
     'abmodel_hsnp_n_tiles': 250,
     'abmodel_refine_steps': 4,
-    'abmodel_gradient_descent_iterations': 10,
+    'abmodel_gradient_search': 'thorough',
+    'abmodel_gradient_runs': None,     # None: from --abmodel-gradient-search
     'compute_sensitivity': False,
     'resample_M': 20,
     'mimic_legacy': False,
@@ -211,6 +218,7 @@ class Analysis:
         """Requires self.config_path to already be set."""
         with open(self.config_path, 'r') as yf:
             self.cfg = yaml.load(yf, Loader=yaml.FullLoader)
+        upgrade_abmodel_config(self.cfg)
         self.analysis = self.cfg['analysis']
         self.analysis_uuid = self.cfg['analysis_uuid']
 
@@ -234,6 +242,16 @@ class Analysis:
                 for k2, v2 in self.handle_special(k, v).items():
                     new_cfg[k2] = v2
         
+        # AB model: a mode given in this call sets its four settings, then
+        # explicit settings given in the same call override them.
+        if 'abmodel_mode' in new_cfg:
+            for k, v in ABMODEL_MODES[new_cfg['abmodel_mode']].items():
+                if k not in new_cfg:
+                    new_cfg[k] = v
+        merged = { **self.cfg, **new_cfg }
+        check_abmodel_options(merged)
+        print_abmodel_ignored_options(merged)
+
         # unusually special updates
         # 1. make the default value for chrs/gatk
         # regions when the user specifies the reference FASTA. But only
@@ -451,6 +469,11 @@ class Analysis:
             check_dbsnp(self.cfg['dbsnp'])
             print("Checking scantk and CREV options..")
             check_crev_options(self.cfg)
+            print("Checking the bcftools +mutsigs plugin..")
+            check_mutsigs_plugin()
+            print("Checking AB model options..")
+            check_abmodel_options(self.cfg)
+            print_abmodel_ignored_options(self.cfg)
     
 
             if self.cfg['analysis'] == 'call_mutations':
@@ -498,6 +521,98 @@ class Analysis:
             for sample, matrix in self.cfg['permtool_matrix_map'].items():
                 readable_file(matrix)
 
+
+
+# AB model modes: one switch for the fit method, the likelihood, the kernel and
+# the AB estimator. Kept in step with r-scan2's abmodel_mode().
+ABMODEL_MODES = {
+    'modern':      { 'abmodel_method': 'gradient_descent', 'abmodel_likelihood': 'kalman',
+                     'abmodel_kernel': 'matern52', 'ab_estimator': 'kalman' },
+    'legacy-fast': { 'abmodel_method': 'gradient_descent', 'abmodel_likelihood': 'tiles',
+                     'abmodel_kernel': 'gaussian', 'ab_estimator': 'per_site' },
+    'legacy':      { 'abmodel_method': 'grid_search', 'abmodel_likelihood': 'tiles',
+                     'abmodel_kernel': 'gaussian', 'ab_estimator': 'per_site' },
+}
+ABMODEL_KEYS = [ 'abmodel_method', 'abmodel_likelihood', 'abmodel_kernel', 'ab_estimator' ]
+
+
+def check_abmodel_options(cfg):
+    """Refuse AB model settings that cannot work together."""
+    method = cfg.get('abmodel_method', 'grid_search')
+    likelihood = cfg.get('abmodel_likelihood', 'tiles')
+    kernel = cfg.get('abmodel_kernel', 'gaussian')
+    estimator = cfg.get('ab_estimator', 'per_site')
+    if method == 'grid_search' and likelihood == 'kalman':
+        error("--abmodel-method grid_search uses the tiles likelihood; the kalman "
+              "likelihood needs --abmodel-method gradient_descent")
+    if kernel == 'gaussian' and (likelihood == 'kalman' or estimator == 'kalman'):
+        error("the kalman likelihood and the kalman AB estimator need a Matern kernel "
+              "(--abmodel-kernel matern52, matern32 or matern12), not gaussian")
+
+
+# AB model options that only some settings use: option -> (config key that
+# decides, values that use it, phrase for the message)
+ABMODEL_CONDITIONAL_OPTIONS = {
+    'abmodel_hsnp_tile_size':   ('abmodel_likelihood', [ 'tiles' ], 'the tiles likelihood'),
+    'abmodel_hsnp_n_tiles':     ('abmodel_likelihood', [ 'tiles' ], 'the tiles likelihood'),
+    'abmodel_samples_per_step': ('abmodel_method', [ 'grid_search' ], '--abmodel-method grid_search'),
+    'abmodel_refine_steps':     ('abmodel_method', [ 'grid_search' ], '--abmodel-method grid_search'),
+    'abmodel_gradient_runs':    ('abmodel_method', [ 'gradient_descent' ], '--abmodel-method gradient_descent'),
+    'abmodel_gradient_search':  ('abmodel_likelihood', [ 'kalman' ], 'the kalman likelihood'),
+}
+# what configs made before the AB model options existed meant
+ABMODEL_LEGACY_SETTINGS = { 'abmodel_method': 'grid_search', 'abmodel_likelihood': 'tiles',
+    'abmodel_kernel': 'gaussian', 'ab_estimator': 'per_site' }
+
+
+def upgrade_abmodel_config(cfg):
+    """
+    Fill in AB model settings missing from a config made before they existed,
+    with what that config meant: its own abmodel_method (grid_search if none),
+    the tiles likelihood, the Gaussian kernel and per-site AB estimates, and no
+    mode. Drops abmodel_gradient_descent_iterations, which nothing reads now.
+    """
+    for k, v in ABMODEL_LEGACY_SETTINGS.items():
+        if cfg.get(k) is None:
+            cfg[k] = v
+    cfg.setdefault('abmodel_mode', None)
+    if 'abmodel_gradient_search' not in cfg:
+        # made before --abmodel-gradient-search: 3 runs was the old default,
+        # not a choice, so the run count now follows the search size
+        cfg['abmodel_gradient_search'] = scan2_param_defaults['abmodel_gradient_search']
+        if cfg.get('abmodel_gradient_runs') == 3:
+            cfg['abmodel_gradient_runs'] = None
+    cfg.setdefault('abmodel_gradient_runs', scan2_param_defaults['abmodel_gradient_runs'])
+    if 'abmodel_gradient_descent_iterations' in cfg:
+        print('NOTE: abmodel_gradient_descent_iterations is no longer used (the old gradient '
+              'descent fit was replaced); see --abmodel-gradient-runs')
+        del cfg['abmodel_gradient_descent_iterations']
+
+
+def abmodel_ignored_options(cfg):
+    """
+    Messages for AB model configuration values that the chosen settings ignore:
+    options set away from their defaults that the method or likelihood does not
+    use, and fit settings for samples whose fits are given by --abmodel-use-fit.
+    """
+    msgs = []
+    for opt, (key, uses, phrase) in ABMODEL_CONDITIONAL_OPTIONS.items():
+        setting = cfg.get(key) or ABMODEL_LEGACY_SETTINGS[key]
+        value = cfg.get(opt)
+        if setting not in uses and value is not None and value != scan2_param_defaults[opt]:
+            msgs.append('--%s=%s is ignored: it applies only to %s, but --%s is %s' %
+                (opt.replace('_', '-'), value, phrase, key.replace('_', '-'), setting))
+    use_fit = cfg.get('abmodel_use_fit') or {}
+    if len(use_fit) > 0:
+        msgs.append('AB model fit settings (--abmodel-method, --abmodel-likelihood, --abmodel-kernel '
+            'and the fit options) are ignored for %s: their fits come from --abmodel-use-fit, and AB '
+            'estimates use those fits\' kernel' % ', '.join(sorted(use_fit.keys())))
+    return msgs
+
+
+def print_abmodel_ignored_options(cfg):
+    for m in abmodel_ignored_options(cfg):
+        print('NOTE: ' + m)
 
 
 def error(str):
@@ -592,6 +707,17 @@ def check_scantk():
     if shutil.which('scantk') is None:
         error("--gatk scantk_joint and --crev need scantk on PATH "
               "(scantk's bin/ directory, after running make in scantk)")
+
+
+def check_mutsigs_plugin():
+    """The site tables carry mutation signature channels from bcftools +mutsigs."""
+    try:
+        r = subprocess.run(['bcftools', 'plugin', '-l'], capture_output=True, text=True)
+    except OSError:
+        error("bcftools is not on PATH")
+    if 'mutsigs' not in r.stdout.split():
+        error("bcftools cannot find the +mutsigs plugin (https://github.com/jluquette/bcftools-mutsigs); "
+              "build it against this bcftools and put its directory in BCFTOOLS_PLUGINS")
 
 
 def check_crev_options(cfg):
@@ -778,7 +904,18 @@ def do_validate(args):
     a.validate()
 
 
+def abmodel_scatter_threads(args, cfg):
+    """Grid search: --abmodel-n-cores (default 10); gradient descent: 1 per chromosome."""
+    if (cfg.get('abmodel_method') or 'grid_search') == 'grid_search':
+        return 10 if args.abmodel_n_cores is None else args.abmodel_n_cores
+    if args.abmodel_n_cores is not None:
+        print('NOTE: --abmodel-n-cores=%d is ignored: it applies only to --abmodel-method grid_search; '
+              'gradient descent fits each chromosome on one thread' % args.abmodel_n_cores)
+    return 1
+
+
 def do_run(args):
+    print_abmodel_ignored_options(Analysis(args.analysis_dir).cfg)
     a = Analysis(args.analysis_dir)
 
     # XXX:
@@ -787,8 +924,7 @@ def do_run(args):
     # through the --snakemake-args parameter, all values here will be lost.
     # Need a separate --set-threads argument in SCAN2 that collects all values.
     set_threads = [
-        '--set-threads', 'abmodel_scatter=' + str(args.abmodel_n_cores),
-        'abmodel_gradient_scatter=' + str(args.abmodel_gradient_n_cores),
+        '--set-threads', 'abmodel_scatter=' + str(abmodel_scatter_threads(args, a.cfg)),
         'genotype=' + str(args.genotype_n_cores),
         'crev_make=' + str(args.crev_n_cores),
         'integrate_tables=' + str(args.integrate_table_n_cores),
@@ -883,6 +1019,10 @@ def do_rescue(args):
 
 
 def do_permtool(args):
+    # r-scan2 2.0 no longer generates permutations (they are being rewritten
+    # outside SCAN2); its make_permuted_mutations() and combine_permutations() stop.
+    error("scan2 permtool is not available with r-scan2 2.0 or later: mutation "
+          "permutations are being rewritten outside SCAN2")
     a = Analysis(args.analysis_dir)
 
     set_threads = [
@@ -1281,23 +1421,57 @@ if __name__ == "__main__":
         help='A bgzipped, tabix-indexed VCF file or .csi-index BCF file containing phased genotypes covering the majority of the genome for this individual. The VCF should contain only 10 columns, with no INFO fields and only a FORMAT/GT tag for a single sample with values 0|1, 1|0 or 1|1.')
     
     
-    abmodel = config_parser.add_argument_group("AB model fitting",
-        "These parameters control the method used to fit the parameters of the AB correlation function for each chromosome.  This is by far the most time consuming step of the calling process.  None of these parameters are used for subsequent AB inference.")
+    abmodel = config_parser.add_argument_group("AB model",
+        "These parameters control how the allele balance (AB) model is fit for each chromosome and how AB is "
+        "estimated at candidate sites.  --abmodel-mode sets the fit method, likelihood, kernel and AB estimator "
+        "together; each of the four can also be set on its own, which overrides the mode.  The Kalman likelihood "
+        "and the Kalman AB estimator need a Matern kernel, and the grid search uses the tiles likelihood.")
     abmodel.add_argument('--abmodel-use-fit', nargs=2, action='append', metavar=('SAMPLE_ID', 'FITS.RDA'),
-        help='Do not fit the AB model for sample SAMPLE_ID; instead, use the fits provided in FITS.RDA. This option may be specified multiple times.')
-    abmodel.add_argument('--abmodel-method', default='grid_search',
-        choices=[ 'grid_search', 'gradient_descent' ],
-        help='We offer two methods for estimating the AB model parameters, both of which search for a maximum likelihood estimator: a multi-step grid search and gradient descent via L-BGFS. Grid search is very expensive, but is currently the most reliably accurate method and is thus the default. The total cost of grid search is ~200 CPU hours per single cell. Gradient descent is far more efficient, requiring about ~20 CPU hours per single cell, but sometimes fails to find solutions with likelihood values as large as the grid search.')
+        help='Do not fit the AB model for sample SAMPLE_ID; instead, use the fits provided in FITS.RDA. This option may be specified multiple times.  For those samples the fit settings (--abmodel-method, --abmodel-likelihood, --abmodel-kernel and the fit options below) are ignored, with a note, and AB estimation uses the given fits\' kernel.')
+    abmodel.add_argument('--abmodel-mode', choices=list(ABMODEL_MODES.keys()),
+        help='modern (the default): gradient descent on the whole-chromosome Kalman likelihood with the Matern-5/2 '
+             'kernel, and Kalman AB estimates; about 3 CPU-minutes per single cell for the fit. '
+             'legacy: SCAN2\'s original model, a grid search with the Gaussian kernel on tiles of hSNPs and per-site '
+             'AB estimates (about 200 CPU-hours per single cell). '
+             'legacy-fast: the legacy model fit by gradient descent instead of the grid search; it reaches the same '
+             'or a higher likelihood in a few CPU-minutes per chromosome.')
+    abmodel.add_argument('--abmodel-method', choices=[ 'gradient_descent', 'grid_search' ],
+        help='How the AB model parameters are fit: gradient_descent (random starting points, then a bounded BFGS '
+             'from the best of them; several independent runs, best result kept) or grid_search (the original '
+             'multi-step random search).  Overrides --abmodel-mode.')
+    abmodel.add_argument('--abmodel-likelihood', choices=[ 'kalman', 'tiles' ],
+        help='How the AB model likelihood is computed: kalman (every training hSNP of the chromosome, by Kalman '
+             'filter; Matern kernels and gradient_descent only) or tiles (the original approximation on '
+             'non-overlapping tiles of hSNPs).  Overrides --abmodel-mode.')
+    abmodel.add_argument('--abmodel-kernel', choices=[ 'matern52', 'matern32', 'matern12', 'gaussian' ],
+        help='Shape of the AB model\'s correlation function: Matern with nu = 5/2, 3/2 or 1/2 (matern52 is the '
+             'smoothest and closest to the Gaussian), or gaussian (the original).  Overrides --abmodel-mode.')
+    abmodel.add_argument('--ab-estimator', choices=[ 'kalman', 'per_site' ],
+        help='How AB is estimated at candidate sites: kalman (one Kalman smoother pass over each chromosome\'s '
+             'training hSNPs; Matern kernels only) or per_site (the original: a separate estimate at each site '
+             'from the hSNPs within 100 kb).  Overrides --abmodel-mode.')
+    abmodel.add_argument('--abmodel-gradient-search', choices=[ 'thorough', 'fast' ],
+        help='How widely gradient descent searches for starting points with the kalman likelihood.  Each run '
+             'scores random parameter sets and runs BFGS from the best few; the best result of all runs is kept.  '
+             'thorough: 2 runs of 256 random sets and the best 5 (in tests on 138 chromosomes, no run missed the '
+             'best fit).  fast: 3 runs of 64 and the best 3, about 28%% less CPU time for the fit (about 7 CPU '
+             'minutes per cell over a whole genome), but about 1 chromosome in 300 ends below the best fit.  '
+             'Default thorough.  Ignored (with a note) unless the likelihood is kalman; the tiles likelihood '
+             'always uses 3 runs of 256 and the best 5.')
+    abmodel.add_argument('--abmodel-gradient-runs', type=int, metavar='INT',
+        help='Number of independent gradient descent runs per chromosome; the best result is kept.  Default: '
+             'from --abmodel-gradient-search (2 thorough, 3 fast; 3 for the tiles likelihood).  Ignored (with a '
+             'note) unless the method is gradient_descent.')
     abmodel.add_argument('--abmodel-samples-per-step', type=int, metavar='INT',
-        help='Sample the AB model log-likelihood function INT times during each parameter space refinement step.  This parameter applies only to --abmodel-method=grid_search.')
+        help='Sample the AB model log-likelihood function INT times during each parameter space refinement step (default 20000).  Ignored (with a note) unless the method is grid_search.')
     abmodel.add_argument('--abmodel-refine-steps', type=int, metavar='INT',
-        help='Refine the parameter space for random sampling INT times.  After the first log-likelihood sampling has completed, a new parameter space is defined so as to contain the 50 points with highest log likelihood.  This parameter applies only to --abmodel-method=grid_search.')
-    abmodel.add_argument('--abmodel-gradient-descent-iterations', type=int, default=10, metavar='INT',
-        help='To increase the probability of finding a global optimum (MLE), gradient descent is performed INT times, each with a randomly chosen initial parameter set.  On PTA-amplified single cells, 10 iterations is sufficient to attain a parameter set with equal likelihood to the grid search; however, MDA cells and some PTA cells with erratic amplification qualities can require as many as 50 iterations to attain parameters comparable to grid search.  This option has no effect unless --abmodel-method=gradient_descent.')
+        help='Refine the parameter space for random sampling INT times.  After the first log-likelihood sampling has completed, a new parameter space is defined so as to contain the 50 points with highest log likelihood (default 4).  Ignored (with a note) unless the method is grid_search.')
     abmodel.add_argument('--abmodel-hsnp-tile-size', type=int, metavar='INT',
-        help='Approximate the AB model likelihood function for each chromosome by breaking hSNPs into non-overlapping tiles of size INT.  Larger values significantly increase runtime, but may be necessary for organisms with high SNP density (e.g., >1 hSNP per kilobase on average).  This parameter applies to both --abmodel-method=grid_search and gradient_descent.')
-    
-    
+        help='Approximate the AB model likelihood function for each chromosome by breaking hSNPs into non-overlapping tiles of size INT.  Larger values significantly increase runtime, but may be necessary for organisms with high SNP density (e.g., >1 hSNP per kilobase on average).  Default 100.  Ignored (with a note) unless the likelihood is tiles.')
+    abmodel.add_argument('--abmodel-hsnp-n-tiles', type=int, metavar='INT',
+        help='Number of hSNP tiles (randomly chosen) used to approximate the likelihood of each chromosome (default 250).  Ignored (with a note) unless the likelihood is tiles.')
+
+
     spikein = config_parser.add_argument_group("hSNP spike-ins",
         'hSNP spike ins provide a way to estimate sensitivity and the effects of various filters.  hSNP spikeins are also used to train models for excess indel and read clipping, so at least a few thousand spikeins are desired.')
     spikein.add_argument('--resample-M', type=int, metavar="INT",
@@ -1376,10 +1550,10 @@ if __name__ == "__main__":
     run_parser.set_defaults(executor=do_run)
     run_parser = add_runtime_args(run_parser)
     run_threading = run_parser.add_argument_group("Multithreading options.  Some jobs that can be multi-threaded are not listed here.  Threads for those jobs can be set using the Snakemake syntax --set-threads RULE=N.")
-    run_threading.add_argument('--abmodel-n-cores', default=10, type=int, metavar='INT',
-        help='Multithread with INT cores when fitting the AB model parameters.  This is the preferred way of fitting the AB model and contrasts with the chunk strategy')
-    run_threading.add_argument('--abmodel-gradient-n-cores', default=10, type=int, metavar='INT',
-        help='Multithread with INT cores when fitting the AB model parameters using gradient descent.  This is an experimental method for fitting the model.')
+    run_threading.add_argument('--abmodel-n-cores', type=int, metavar='INT',
+        help='Multithread with INT cores (default 10) when fitting the AB model parameters by grid search.  '
+             'Ignored with --abmodel-method gradient_descent: gradient descent fits run one thread per '
+             'chromosome (each takes seconds to minutes) and Snakemake runs the chromosomes in parallel.')
     run_threading.add_argument('--genotype-n-cores', default=1, type=int, metavar='INT',
         help="Use INT cores in the final genotyping step.")
     run_threading.add_argument('--crev-n-cores', default=1, type=int, metavar='INT',

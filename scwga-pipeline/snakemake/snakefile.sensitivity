@@ -3,7 +3,7 @@
 rule sensitivity_abmodel_covariates_scatter:
     input:
         integrated_table="call_mutations/integrated_table.tab.gz",
-        abfits=lambda wildcards: "ab_model" + ("_use_fit" if wildcards.sample in config['abmodel_use_fit'].keys() else ("" if config['abmodel_method'] == "grid_search" else "_gradient")) + "/{sample}/fits.rda",
+        abfits=lambda wildcards: "ab_model" + ("_use_fit" if wildcards.sample in config['abmodel_use_fit'].keys() else "") + "/{sample}/fits.rda",
         bedgz="call_mutations/covariate_windows.{chr}.bed.gz"
     output:
         tab=temp("call_mutations/{sample}/abmodel_covariates.{chr}.tab"),
@@ -15,7 +15,8 @@ rule sensitivity_abmodel_covariates_scatter:
         "call_mutations/{sample}/abmodel_covariates.{chr}.benchmark.txt"
     params:
         sc_sample='{sample}',
-        genome=config['genome']
+        genome=config['genome'],
+        ab_estimator=config.get('ab_estimator') or 'auto'
     threads: 1
     resources:
         mem_mb=lambda wildcards, input, threads: 1000*threads + 500

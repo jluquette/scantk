@@ -88,7 +88,7 @@ for (mt in muttypes) {
     # be artifacts. Remove the whole cluster, because it is often
     # true that the entire cluster is caused by the same few reads
     # that probably align poorly or are clipped.
-    compute.nearest(muts, by.sample=TRUE)
+    compute_nearest(muts, by.sample=TRUE)
     muts[, cluster.filter := nearest < args$cluster_filter_bp]
     if (!quiet.mode) {
         cat(sprintf('Flagged %d sites within %d bp in the same sample for removal\n',

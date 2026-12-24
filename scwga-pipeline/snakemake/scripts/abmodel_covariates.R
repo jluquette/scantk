@@ -17,7 +17,8 @@ if ('snakemake' %in% ls()) {
             snakemake@params['genome'],
             snakemake@output['tab'],
             snakemake@output['tabgz'],
-            snakemake@threads
+            snakemake@threads,
+            snakemake@params['ab_estimator']
         ))
         ret
     }
@@ -26,8 +27,8 @@ if ('snakemake' %in% ls()) {
 }
 
 args <- commandArgs(trailingOnly=TRUE)
-if (length(args) != 8) {
-    stop("usage: spatial_sens_abmodel.R integrated_table.tab.gz abfits.rda regions.bed.gz singlecell_id genome_string out.tab out.tab.gz n_cores")
+if (length(args) < 8 || length(args) > 9) {
+    stop("usage: spatial_sens_abmodel.R integrated_table.tab.gz abfits.rda regions.bed.gz singlecell_id genome_string out.tab out.tab.gz n_cores [ab_estimator]")
 }
 
 integrated.table.path <- args[1]
@@ -38,6 +39,8 @@ genome.string <- args[5]
 out.tab <- args[6]
 out.tab.gz <- args[7]
 n.cores <- as.integer(args[8])
+# auto: kalman for fits with a Matern kernel, per_site for Gaussian fits
+ab.estimator <- if (length(args) == 9) args[9] else 'auto'
 
 for (f in c(out.tab, out.tab.gz))
     if (file.exists(f))
@@ -48,7 +51,8 @@ suppressMessages(library(Rsamtools))
 suppressMessages(library(future))
 suppressMessages(library(progressr))
 plan(multicore, workers=n.cores)
-
+options(scan2.threads=n.cores)  # threaded r-scan2 code
+options(scan2.ab.estimator=ab.estimator)
 ab.fits <- get(load(abfits.path))
 
 sens.regions <- data.table::fread(bed.path)
@@ -57,22 +61,21 @@ sens.regions$end <- sens.regions$end - 1
 
 gr.sens.regions <- GenomicRanges::GRanges(seqnames=sens.regions$chr,
     ranges=IRanges::IRanges(start=sens.regions$start, end=sens.regions$end),
-    seqinfo=genome.string.to.seqinfo.object(genome.string))
+    seqinfo=genome_string_to_seqinfo_object(genome.string))
 
 # Don't want that many tiles here; each one causes two extra tabix reads.
-grs.for.para <- analysis.set.tiling.for.parallelization.helper(
+grs.for.para <- analysis_set_tiling_for_parallelization_helper(
     regions=GenomicRanges::reduce(gr.sens.regions),
     total.tiles=10)
 
 with_progress({
     handlers(handler_newline())
-    abmodel <- compute.spatial.sensitivity.abmodel(
+    abmodel <- compute_spatial_sensitivity_abmodel(
         single.cell.id=sc.sample,
         ab.fits=ab.fits,
         integrated.table.path=integrated.table.path,
         grs.for.sens=gr.sens.regions,
-        grs.for.parallelization=grs.for.para,
-        genome.string=genome.string)
+        grs.for.parallelization=grs.for.para)
 }, enable=TRUE)
 
 cat("Writing results to", out.tab, "\n")

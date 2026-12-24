@@ -76,6 +76,8 @@ rule tablefy_sites:
         "call_mutations/mmq{gatk_mmq}.log"
     benchmark:
         "call_mutations/benchmark_tablefy_sites_mmq{gatk_mmq}.txt"
+    params:
+        ref=config['ref']
     resources:
         # Max RSS=1.4 for a small test
         mem_mb=1000
@@ -86,14 +88,20 @@ rule tablefy_sites:
         # 
         # the awk script at the end translates missing AD counts (.) into zeroes. this
         # allows fread to read the column as an integer.
+        #
+        # Column 6, mutsig, is the site's mutation signature channel from the
+        # bcftools +mutsigs plugin (https://github.com/jluquette/bcftools-mutsigs):
+        # the SBS96 label for SNVs (G[C>T]T), the ID83 label for indels
+        # (1_Del_C_0), "." for none. r-scan2 converts them to its own labels.
         """
         ((bcftools query \
-            -f '#chr\\tpos\\tdbsnp\\trefnt\\taltnt[\\t%SAMPLE\\tref\\talt]\\n' \
+            -f '#chr\\tpos\\tdbsnp\\trefnt\\taltnt\\tmutsig[\\t%SAMPLE\\tref\\talt]\\n' \
             {input.bcf} || true) | head -1 ; \
-         bcftools query \
-            -f '%CHROM\\t%POS\\t%ID\\t%REF\\t%ALT[\\t%GT\\t%AD{{0}}\\t%AD{{1}}]\\n' \
-            {input.bcf}) \
-        | awk 'BEGIN {{ ORS=""; OFS="\\t"; }} {{ print $1, $2, $3, $4, $5; for (i = 6; i <= NF; i = i+1) {{ if ($i == "." && i > 6) $i=0; printf "\\t%s", $i; }} printf "\\n"; }}' \
+         bcftools +mutsigs {input.bcf} -Ou -- -f {params.ref} --info \
+         | bcftools query \
+            -f '%CHROM\\t%POS\\t%ID\\t%REF\\t%ALT\\t%INFO/SBS96\\t%INFO/ID83[\\t%GT\\t%AD{{0}}\\t%AD{{1}}]\\n' \
+            ) \
+        | awk 'BEGIN {{ ORS=""; OFS="\\t"; }} /^#/ {{ print; print "\\n"; next }} {{ print $1, $2, $3, $4, $5, ($6 != "." ? $6 : $7); for (i = 8; i <= NF; i = i+1) {{ if ($i == "." && i > 8) $i=0; printf "\\t%s", $i; }} printf "\\n"; }}' \
         | bgzip -c > {output.tab} 
         tabix -p vcf -S 1 {output.tab}
         """
@@ -103,7 +111,7 @@ rule scatter_compute_ab_ests_and_models:
     input:
         config_yaml='scan.yaml',
         inttab='call_mutations/integrated_table.tab.gz',
-        abfits=lambda wildcards: "ab_model" + ("_use_fit" if wildcards.sample in config['abmodel_use_fit'].keys() else ("" if config['abmodel_method'] == "grid_search" else "_gradient")) + "/{sample}/fits.rda"
+        abfits=lambda wildcards: "ab_model" + ("_use_fit" if wildcards.sample in config['abmodel_use_fit'].keys() else "") + "/{sample}/fits.rda"
     output:
         tab=temp('call_mutations/{sample}/ab_ests_and_models.{chrom}.tab'),
         tabgz=temp('call_mutations/{sample}/ab_ests_and_models.{chrom}.tab.gz'),
