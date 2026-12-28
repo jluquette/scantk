@@ -11,6 +11,9 @@ pub struct Rec<'a> {
     pub ad1: Vec<i32>,
     pub dp: i32,
     pub dp1: i32,
+    /// GT as written ("" when absent) and GQ (-1 when missing)
+    pub gt: &'a str,
+    pub gq: i32,
 }
 
 fn int(s: &str) -> i32 { s.parse::<i32>().unwrap_or(-1) }
@@ -28,7 +31,31 @@ pub fn parse(line: &[u8]) -> R<Rec<'_>> {
         pos, refa: f[3], alts: f[4].split(',').collect(),
         ad: list("AD"), ad1: list("AD_MMQ1"),
         dp: get("DP").map(int).unwrap_or(-1), dp1: get("DP_MMQ1").map(int).unwrap_or(-1),
+        gt: get("GT").unwrap_or(""), gq: get("GQ").map(int).unwrap_or(-1),
     })
+}
+
+/// Genotype codes for one catalog allele (collate's gtx column), from a VCF GT and the allele's
+/// 1-based index `i` in that record: 1 0/0; 2 one copy of the allele, the other reference; 3 two
+/// copies (or one, haploid); 4 no copy of the allele but another alt allele (0/2, 2/2); 5 the allele
+/// and another alt (1/2). NA (u32::MAX) for a no-call or an unparsable GT. `i` = 0 (the allele is
+/// not in the record) gives 1 for a reference genotype and 4 for any alt.
+pub const GT_NA: u32 = u32::MAX;
+pub fn gt_ext(gt: &str, i: usize) -> u32 {
+    let a: Vec<&str> = gt.split(|c| c == '/' || c == '|').collect();
+    if a.is_empty() || a.len() > 2 || a.iter().any(|x| x.is_empty() || *x == ".") { return GT_NA; }
+    let mut idx = Vec::with_capacity(2);
+    for x in &a { match x.parse::<usize>() { Ok(v) => idx.push(v), Err(_) => return GT_NA } }
+    let n = idx.iter().filter(|&&v| i > 0 && v == i).count();
+    let o = idx.iter().filter(|&&v| v != 0 && !(i > 0 && v == i)).count();
+    match (idx.len(), n, o) {
+        (2, 0, 0) | (1, 0, 0) => 1,
+        (2, 1, 0) => 2,
+        (2, 2, 0) | (1, 1, 0) => 3,
+        (_, 0, _) => 4,
+        (2, 1, 1) => 5,
+        _ => GT_NA,
+    }
 }
 
 /// The sample name: the 10th column of the #CHROM line.
@@ -76,5 +103,13 @@ mod tests {
         let r = parse(b"22\t100\t.\tC\tT,<NON_REF>\t50\t.\t.\tGT:AD:AD_MMQ1:DP:DP_MMQ1:GQ:PL\t0/1:5,3,0:6,3,0:8:9:40:1,2,3").unwrap();
         assert_eq!((r.pos, r.ad.clone(), r.ad1.clone(), r.dp, r.dp1), (100, vec![5, 3, 0], vec![6, 3, 0], 8, 9));
         assert_eq!(r.alts, vec!["T", "<NON_REF>"]);
+        assert_eq!((r.gt, r.gq), ("0/1", 40));
+    }
+    #[test]
+    fn gtx() {
+        assert_eq!(gt_ext("0/0", 1), 1); assert_eq!(gt_ext("0|1", 1), 2); assert_eq!(gt_ext("1/1", 1), 3);
+        assert_eq!(gt_ext("0/2", 1), 4); assert_eq!(gt_ext("2/2", 1), 4); assert_eq!(gt_ext("1/2", 2), 5);
+        assert_eq!(gt_ext("./.", 1), GT_NA); assert_eq!(gt_ext("1", 1), 3); assert_eq!(gt_ext("0", 1), 1);
+        assert_eq!(gt_ext("0/1", 0), 4); assert_eq!(gt_ext("0/0", 0), 1);
     }
 }

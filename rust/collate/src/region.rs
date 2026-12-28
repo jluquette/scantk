@@ -37,6 +37,9 @@ pub const SRC_GVCF: u32 = 1;
 pub const SRC_EVIDENCE: u32 = 2;
 pub const SRC_TARGETED: u32 = 3;
 pub const SRC_REASSEMBLY: u32 = 4;
+/// EXPERIMENT (SCANTK_COLLATE_BULK_SNV=rea): the bulk's counts from combine's locus metrics, where
+/// combine rescored the bulk at an SNV but emitted no record.
+pub const SRC_REASSEMBLY_METRICS: u32 = 5;
 
 pub struct Region { pub chrom: String, pub start: u32, pub end: u32 }
 
@@ -58,7 +61,7 @@ impl Region {
 }
 
 pub struct Opts {
-    pub region: String, pub out: String, pub reference: String, pub bulks: Vec<String>, pub cells: Vec<String>,
+    pub region: String, pub out: String, pub reference: String, pub bulks: Vec<Spec>, pub cells: Vec<Spec>,
     pub threads: usize, pub command: String,
     pub alpha_screen: f64, pub alpha_gain: f64, pub alpha_near: f64,
     pub calibrate: Option<(u32, String)>,
@@ -69,16 +72,63 @@ pub struct Opts {
     pub min_cell_alt_reads: u32,
 }
 
+/// A sample on the command line: its CREV (GVCFs, evidence, noise table, depth tracks) and, optionally,
+/// where its reads come from instead of the CREV's reads.cram: a CRAM or BAM path (index next to it),
+/// or a crev: member URL (crev:FILE.crev!/MEMBER, index MEMBER.crai or MEMBER.bai in the same CREV),
+/// e.g. the donor's own CRAMs, or the I reads an earlier run kept for a panel sample.
+#[derive(Clone)]
+pub struct Spec { pub crev: String, pub reads: Option<String> }
+
+impl Spec {
+    /// "CREV" or "CREV<TAB>READS" (a line of --cells-file or --bulks-file).
+    pub fn parse(line: &str) -> R<Spec> {
+        let f: Vec<&str> = line.split('\t').map(str::trim).filter(|x| !x.is_empty()).collect();
+        match f.len() {
+            1 => Ok(Spec { crev: f[0].into(), reads: None }),
+            2 => Ok(Spec { crev: f[0].into(), reads: Some(f[1].into()) }),
+            _ => Err(format!("expected CREV or CREV<TAB>READS, not {:?}", line)),
+        }
+    }
+}
+
 struct Sample { path: String, role: &'static str, name: String, gvcfs: Vec<String>, evidence: Option<String>, size: u64, manifest_sha: String,
+                /// the sample's reads: for htslib (with ##idx##) and for scantk combine; the --cells-file/--bulks-file
+                /// override, if any (None: the CREV's reads.cram)
+                reads_hts: String, reads_url: String, reads_override: Option<String>,
                 /// contigs with a depth track (depth/CHROM.u16.gz, made by crev make and pack); None: no tracks
                 depth: Option<HashSet<String>> }
 
 #[derive(Clone, Copy)]
-struct Counts { dp: u32, dp1: u32, refc: u32, alt: u32, ref1: u32, alt1: u32 }
+struct Counts { dp: u32, dp1: u32, refc: u32, alt: u32, ref1: u32, alt1: u32, gt: u32 }
 
 fn na(x: i32) -> u32 { if x < 0 { NA } else { x as u32 } }
 
-fn open_sample(path: &str, role: &'static str) -> R<Sample> {
+/// The reads of a sample: (htslib URL with its index, URL for scantk combine).
+fn reads_urls(crev: &str, reads: Option<&str>) -> R<(String, String)> {
+    match reads {
+        None => Ok((format!("crev:{p}!/reads.cram##idx##crev:{p}!/reads.cram.crai", p = crev), member_url(crev, "reads.cram"))),
+        Some(r) if r.starts_with("crev:") => {
+            let (file, member) = r[5..].split_once("!/").ok_or_else(|| format!("{}: a crev: reads URL needs !/MEMBER", r))?;
+            let idx = if member.ends_with(".cram") { format!("{}.crai", member) } else if member.ends_with(".bam") { format!("{}.bai", member) }
+                      else { return Err(format!("{}: reads member must end in .cram or .bam", r)); };
+            let members = zip_list(file)?;
+            for m in [member, idx.as_str()] { if !members.iter().any(|x| x == m) { return Err(format!("{}: no member {}", file, m)); } }
+            Ok((format!("{}##idx##crev:{}!/{}", r, file, idx), r.to_string()))
+        }
+        Some(r) => {
+            if !(r.ends_with(".cram") || r.ends_with(".bam")) { return Err(format!("{}: reads must be a .cram or .bam file", r)); }
+            std::fs::metadata(r).map_err(|e| format!("{}: {}", r, e))?;
+            let idx = [format!("{}.crai", r), format!("{}.bai", r), format!("{}.csi", r),
+                       format!("{}.crai", r.trim_end_matches(".cram")), format!("{}.bai", r.trim_end_matches(".bam"))];
+            let i = idx.iter().find(|x| std::path::Path::new(x).exists()).ok_or_else(|| format!("{}: no index (.crai, .bai or .csi) next to it", r))?;
+            Ok((format!("{}##idx##{}", r, i), r.to_string()))
+        }
+    }
+}
+
+fn open_sample(spec: &Spec, role: &'static str) -> R<Sample> {
+    let path = spec.crev.as_str();
+    let (reads_hts, reads_url) = reads_urls(path, spec.reads.as_deref())?;
     let members = zip_list(path)?;
     let have: HashSet<&str> = members.iter().map(|s| s.as_str()).collect();
     let mut gvcfs: Vec<String> = members.iter()
@@ -104,7 +154,7 @@ fn open_sample(path: &str, role: &'static str) -> R<Sample> {
         .filter_map(|m| m.strip_prefix("depth/").and_then(|c| c.strip_suffix(".u16.gz")))
         .filter(|c| have.contains(format!("depth/{}.u16.gz.gzi", c).as_str())).map(|c| c.to_string()).collect();
     let depth = if tracks.is_empty() { None } else { Some(tracks) };
-    Ok(Sample { path: path.into(), role, name, gvcfs, evidence, size, manifest_sha, depth })
+    Ok(Sample { path: path.into(), role, name, gvcfs, evidence, size, manifest_sha, depth, reads_hts, reads_url, reads_override: spec.reads.clone() })
 }
 
 /// The reference around the region: base(pos) for pos in [beg, beg + len).
@@ -239,7 +289,7 @@ fn pass1(s: &Sample, reg: &Region, q: &Region, seq: &Seq, model: Option<&Model>,
                 let at = |v: &Vec<i32>, j: usize| v.get(j).copied().unwrap_or(-1);
                 named.entry(k).or_insert(Counts {
                     dp: na(r.dp), dp1: na(r.dp1), refc: na(at(&r.ad, 0)), alt: na(at(&r.ad, i + 1)),
-                    ref1: na(at(&r.ad1, 0)), alt1: na(at(&r.ad1, i + 1)),
+                    ref1: na(at(&r.ad1, 0)), alt1: na(at(&r.ad1, i + 1)), gt: gvcf::gt_ext(r.gt, i + 1),
                 });
             }
         }
@@ -293,7 +343,10 @@ fn has_real_alt(line: &[u8]) -> bool {
 }
 
 /// What a sample's GVCF says at a position: for alleles it does not name, and for the test.
-struct PosInfo { dp: u32, dp1: u32, refc: u32, ref1: u32, nonref: u32, nonref1: u32, anyalt: u32, rate: f64 }
+/// gt: the genotype code (gvcf::gt_ext) for an allele the record does not name, as GenotypeGVCFs
+/// would give it from this one sample: a call record's GT (1 if reference, 4 if it has an alt); a
+/// reference block's 0/0 only when GQ > 0 (GenotypeGVCFs no-calls GQ 0 blocks), else NA.
+struct PosInfo { dp: u32, dp1: u32, refc: u32, ref1: u32, nonref: u32, nonref1: u32, anyalt: u32, rate: f64, gt: u32 }
 
 /// Pass 2: the sample's GVCF records at the given positions.
 fn pass2(s: &Sample, q: &Region, positions: &HashSet<u32>, seq: &Seq, model: Option<&Model>) -> R<HashMap<u32, PosInfo>> {
@@ -316,6 +369,7 @@ fn pass2(s: &Sample, q: &Region, positions: &HashSet<u32>, seq: &Seq, model: Opt
             info.insert(p, PosInfo {
                 dp: na(r.dp), dp1: na(r.dp1), refc: na(at(&r.ad, Some(0))), ref1: na(at(&r.ad1, Some(0))),
                 nonref: na(at(&r.ad, nr)), nonref1: na(at(&r.ad1, nr)), anyalt, rate,
+                gt: if r.alts.iter().any(|a| is_real(a)) { gvcf::gt_ext(r.gt, 0) } else if r.gq > 0 { gvcf::gt_ext(r.gt, 0) } else { NA },
             });
         }
     }
@@ -364,7 +418,7 @@ pub fn run(o: &Opts) -> R<()> {
     let seq = Seq { beg: sb, s: fa.fetch(&reg.chrom, sb as u64, (reg.end + 1).min(clen) as u64)? };
     drop(fa);
 
-    let specs: Vec<(&String, &'static str)> = o.bulks.iter().map(|p| (p, "bulk")).chain(o.cells.iter().map(|p| (p, "cell"))).collect();
+    let specs: Vec<(&Spec, &'static str)> = o.bulks.iter().map(|p| (p, "bulk")).chain(o.cells.iter().map(|p| (p, "cell"))).collect();
     let samples: Vec<Sample> = par_map(specs.len(), o.threads, |i| open_sample(specs[i].0, specs[i].1)).into_iter().collect::<R<_>>()?;
     let mut seen = HashSet::new();
     for s in &samples { if !seen.insert(s.name.clone()) { return Err(format!("two samples are named {} (the second: {})", s.name, s.path)); } }
@@ -484,7 +538,7 @@ pub fn run(o: &Opts) -> R<()> {
     let rea = if o.reassembly != "none" {
         let _ = std::fs::remove_dir_all(&rdir);
         std::fs::create_dir_all(&rdir).map_err(|e| format!("{}: {}", rdir, e))?;
-        let inputs: Vec<reassembly::Input> = samples.iter().map(|s| reassembly::Input { name: &s.name, crev: &s.path, gvcfs: &s.gvcfs }).collect();
+        let inputs: Vec<reassembly::Input> = samples.iter().map(|s| reassembly::Input { name: &s.name, crev: &s.path, reads: &s.reads_url, gvcfs: &s.gvcfs }).collect();
         let always: Vec<String> = samples.iter().filter(|s| s.role == "bulk").map(|s| s.name.clone()).collect();
         let r = reassembly::run(&reassembly::Cfg { java_options: o.combine_java.clone(), pad: 1000,
             dbsnp: o.dbsnp.clone().ok_or("--reassembly needs --dbsnp (scantk combine's rescoring)")?,
@@ -512,15 +566,25 @@ pub fn run(o: &Opts) -> R<()> {
     let res = (|| -> R<(usize, String, usize)> {
         let agg = Mutex::new((vec![0u32; n], vec![0u32; n], vec![0u64; n], vec![0u32; n]));
         let all_targeted = std::env::var("SCANTK_COLLATE_ALL_TARGETED").map(|v| v == "1").unwrap_or(false);
+        // Bulk SNV counts where the bulk's GVCF names no call (ireads-experiments.md section 28): default
+        // rea = no <NON_REF> floor at SNVs + combine's rescored bulk counts; bq10 = the floor dropped only;
+        // off = before 2026-12-27 (the floor at every allele).
+        let bulk_snv = std::env::var("SCANTK_COLLATE_BULK_SNV").unwrap_or_else(|_| "rea".into());
+        if !["off", "bq10", "rea"].contains(&bulk_snv.as_str()) { return Err(format!("SCANTK_COLLATE_BULK_SNV: off, bq10 or rea, not {}", bulk_snv)); }
+        let bulk_snv = if bulk_snv == "off" { "" } else { bulk_snv.as_str() };
+        // EXPERIMENT (section 29): SCANTK_COLLATE_PAIR_ONCE=1 counts overlapping mates once in the targeted
+        // pass (targeted.c) and takes those counts for the bulk's reference-block positions and for cells'
+        // evidence-table sites.
+        let pair_once = std::env::var("SCANTK_COLLATE_PAIR_ONCE").map(|v| v == "1").unwrap_or(false);
         par_map(samples.len(), o.threads, |i| -> R<()> {
             let s = &samples[i];
             let (named, evid, _) = &p1[i];
             let info = &p2[i];
             // C3: the targeted pass over the sample's reads at every catalog site
             let tsites: Vec<(u32, &str, &str)> = keys.iter().map(|k| (k.pos, k.refa.as_str(), k.alt.as_str())).collect();
-            let tg = ffi::targeted(&s.path, &o.reference, &reg.chrom, &tsites)?;
+            let tg = ffi::targeted(&s.reads_hts, &o.reference, &reg.chrom, &tsites).map_err(|e| format!("{}: {}", s.name, e))?;
             let nt = TARGETED_COLS.len();
-            let mut c: Vec<Vec<u32>> = vec![Vec::with_capacity(n); 13];
+            let mut c: Vec<Vec<u32>> = vec![Vec::with_capacity(n); 15];
             for (j, k) in keys.iter().enumerate() {
                 let t = &tg[j * nt..(j + 1) * nt];
                 let mut v = if let Some(x) = named.get(k) {
@@ -546,7 +610,15 @@ pub fn run(o: &Opts) -> R<()> {
                     // a reference block with <NON_REF> reads at MAPQ >= 1 only: those from the pileup
                     v[5] = t[5];
                 }
-                if s.role == "bulk" && !all_targeted && !named.contains_key(k) {
+                if pair_once && !all_targeted && t[3] != NA && !named.contains_key(k)
+                    && (v[6] == SRC_EVIDENCE || (s.role == "bulk" && v[6] == SRC_GVCF)) {
+                    v = [t[0], t[1], t[2], t[3], t[4], t[5], SRC_TARGETED];
+                }
+                // EXPERIMENT (ireads-experiments.md section 28): SCANTK_COLLATE_BULK_SNV=bq10 drops the
+                // <NON_REF> floor below at the bulk's SNV alleles (the targeted pass's base quality >= 10
+                // counts stand); =rea also takes combine's rescored bulk counts where it emitted no record.
+                let is_snv = gvcf::muttype(k) == "snv";
+                if s.role == "bulk" && !all_targeted && !named.contains_key(k) && !(bulk_snv != "" && is_snv) {
                     // The bulk's alt counts at an allele its GVCF does not name are at least its
                     // <NON_REF> reads there: the pileup misses reads that HaplotypeCaller would realign
                     // to the allele (an insertion shown as mismatches at read starts). Conservative:
@@ -558,12 +630,26 @@ pub fn run(o: &Opts) -> R<()> {
                     }
                 }
                 let mut gt = NA;
+                // gtx: every sample's genotype for the allele. Where the joint reassembly scored the
+                // sample, its call (gtx_src 4); else (or where it no-calls: gtx_src 3) what GenotypeGVCFs
+                // would pass through from the sample's own GVCF: the call record naming the allele
+                // (gtx_src 1) or the record at the position (gtx_src 2; see PosInfo.gt).
+                let own = if let Some(x) = named.get(k) { (x.gt, 1) } else if let Some(pi) = info.get(&k.pos) { (pi.gt, 2) } else { (NA, NA) };
+                let (mut gtx, mut gtx_src) = own;
                 if let Some(x) = rea.as_ref().and_then(|r| r.counts.get(k)).and_then(|v| v[i]) {
                     // C4: the joint reassembly's counts (MAPQ >= 1 ones kept from above if it has none)
                     v = [x[0], x[1], x[2], x[3], if x[4] == NA { v[4] } else { x[4] }, if x[5] == NA { v[5] } else { x[5] }, SRC_REASSEMBLY];
                     gt = x[6];
+                    if x[7] != NA { gtx = x[7]; gtx_src = 4; } else { gtx_src = 3; }
+                }
+                if bulk_snv == "rea" && s.role == "bulk" && is_snv && v[6] != SRC_REASSEMBLY {
+                    if let Some(b) = rea.as_ref().and_then(|r| r.bulk_after.get(&(s.name.clone(), k.clone()))) {
+                        v[0] = b[2]; v[2] = b[0]; v[3] = b[1]; v[6] = SRC_REASSEMBLY_METRICS;
+                    }
                 }
                 c[12].push(gt);
+                c[13].push(gtx);
+                c[14].push(gtx_src);
                 for (col, x) in c.iter_mut().zip(v) { col.push(x); }
                 for (q, x) in t[6..].iter().enumerate() { c[7 + q].push(*x); }
             }
@@ -574,7 +660,7 @@ pub fn run(o: &Opts) -> R<()> {
                     if c[3][j] != NA && c[3][j] > 0 { g.1[j] += 1; g.2[j] += c[3][j] as u64; g.3[j] = g.3[j].max(c[3][j]); }
                 }
             }
-            let names = ["dp", "dp1", "ref", "alt", "ref1", "alt1", "src", "cig_m", "cig_id", "cig_hs", "cig_other", "cig_dp", "gt"];
+            let names = ["dp", "dp1", "ref", "alt", "ref1", "alt1", "src", "cig_m", "cig_id", "cig_hs", "cig_other", "cig_dp", "gt", "gtx", "gtx_src"];
             let b = Block { sample: s.name.clone(), role: s.role.into(), n_sites: n as u64, sites_sha256: sha.clone(),
                             columns: names.iter().map(|x| x.to_string()).zip(c).collect() };
             b.write(&format!("{}/{}.bin", tmp, s.name))
@@ -635,6 +721,7 @@ pub fn run(o: &Opts) -> R<()> {
             ("samples", J::Arr(samples.iter().map(|s| J::obj(vec![
                 ("name", J::s(&s.name)), ("role", J::s(s.role)), ("member", J::s(&format!("samples/{}.bin", s.name))),
                 ("crev", J::s(&s.path)), ("crev_size", J::n(s.size)), ("crev_manifest_sha256", J::s(&s.manifest_sha)),
+                ("reads", J::s(s.reads_override.as_deref().unwrap_or("crev reads.cram"))),
                 ("gvcfs", J::Arr(s.gvcfs.iter().map(|g| J::s(g)).collect())),
             ])).collect())),
             ("stages", J::obj(vec![
@@ -659,7 +746,8 @@ pub fn run(o: &Opts) -> R<()> {
                         ("locus_metrics", J::s("reassembly/locus_metrics.tsv: one row per union allele, what activity, assembly and PairHMM scoring used and got"))]),
                     None => J::Null }), ("panel", J::Null),
                 ("nearmiss", J::obj(vec![("rows", J::n(nearmiss.len() as u64))])),
-                ("bulk_nonref", J::s("bulk alt and alt1 at alleles the bulk's GVCF does not name: at least its <NON_REF> reads there")),
+                ("bulk_nonref", J::s("bulk alt and alt1 at indel alleles the bulk's GVCF does not name (every allele with SCANTK_COLLATE_BULK_SNV=off): at least its <NON_REF> reads there; SNVs: the targeted counts, or combine's rescored bulk counts (src 5) where it scored the bulk and emitted no record")),
+                ("genotypes", J::s("gtx (every sample, every allele; PROTOTYPE 2026-12-26): 1 0/0, 2 0/1, 3 1/1, 4 another alt allele only, 5 this and another alt, NA no call. gtx_src: 4 the joint reassembly's call; else what GenotypeGVCFs would pass through from the sample's own GVCF: 1 its call record naming the allele, 2 the record at the position (a reference block counts only with GQ > 0), 3 = reassembly scored the sample but no-called, then as 1/2")),
                 ("depth_profile", J::s(if tracks { "depth/CELL.tsv.gz: positions by (cell depth, bulk depth), from the CREVs' depth tracks (samtools depth -a --min-MQ 60 --excl-flags UNMAP,SECONDARY,QCFAIL,DUP,SUPPLEMENTARY), clamped at 500; bulks summed" }
                     else { "depth/CELL.tsv.gz: positions by (cell DP, bulk DP), GVCF DP (a CREV has no depth tracks), clamped at 500; bulks summed" })),
             ])),
@@ -683,6 +771,10 @@ pub fn run(o: &Opts) -> R<()> {
         Ok((n, sha, dropped))
     })();
     let _ = std::fs::remove_dir_all(&tmp);
+    // experiments: SCANTK_COLLATE_KEEP_METRICS=1 keeps only combine's locus metrics, as OUT.locus_metrics.tsv
+    if std::env::var_os("SCANTK_COLLATE_KEEP_METRICS").is_some() {
+        let _ = std::fs::copy(format!("{}/locus_metrics.tsv", rdir), format!("{}.locus_metrics.tsv", o.out));
+    }
     if std::env::var_os("SCANTK_COLLATE_KEEP").is_none() { let _ = std::fs::remove_dir_all(&rdir); }   // debugging: keep combine's files
     if res.is_err() { let _ = std::fs::remove_file(format!("{}.part", o.out)); }
     let (n, _, dropped) = res?;

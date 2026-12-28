@@ -212,10 +212,9 @@ impl Drop for Fasta { fn drop(&mut self) { unsafe { sk_fai_destroy(self.0) } } }
 /// Values per site from `targeted`, in this order.
 pub const TARGETED_COLS: [&str; 11] = ["dp", "dp1", "ref", "alt", "ref1", "alt1", "cig_m", "cig_id", "cig_hs", "cig_other", "cig_dp"];
 
-/// collate's targeted pass (c/collate/targeted.c) over a CREV's reads at the given sites, sorted by
-/// position: TARGETED_COLS values per site, u32::MAX for NA.
-pub fn targeted(crev: &str, reference: &str, chrom: &str, sites: &[(u32, &str, &str)]) -> R<Vec<u32>> {
-    let reads = format!("crev:{p}!/reads.cram##idx##crev:{p}!/reads.cram.crai", p = crev);
+/// collate's targeted pass (c/collate/targeted.c) over a sample's reads at the given sites, sorted by
+/// position: TARGETED_COLS values per site, u32::MAX for NA. reads: an htslib URL with its index (##idx##).
+pub fn targeted(reads: &str, reference: &str, chrom: &str, sites: &[(u32, &str, &str)]) -> R<Vec<u32>> {
     let pos: Vec<u32> = sites.iter().map(|x| x.0).collect();
     let refs: Vec<CString> = sites.iter().map(|x| cs(x.1)).collect::<R<_>>()?;
     let alts: Vec<CString> = sites.iter().map(|x| cs(x.2)).collect::<R<_>>()?;
@@ -229,7 +228,7 @@ pub fn targeted(crev: &str, reference: &str, chrom: &str, sites: &[(u32, &str, &
     };
     if r != 0 {
         let m = unsafe { CStr::from_ptr(err.as_ptr()) }.to_string_lossy().into_owned();
-        return Err(format!("{}: {}", crev, m));
+        return Err(format!("{}: {}", reads, m));
     }
     Ok(out)
 }

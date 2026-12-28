@@ -23,7 +23,12 @@ record. The catalog holds the alleles any GVCF calls and the sites the sharing t
 more cells show non-reference reads than their noise tables (scantk pack) allow.\n\
   -T, --reference FILE   reference FASTA (with .fai)\n\
   -b, --bulk FILE        a bulk's CREV (from scantk bulk); repeatable\n\
-  --cells-file FILE      cell CREVs, one path per line (with or instead of CELL.crev arguments)\n\
+  --cells-file FILE      cell CREVs, one per line (with or instead of CELL.crev arguments); a line may\n\
+                         be CREV<TAB>READS: the cell's reads come from READS instead of the CREV's\n\
+                         reads.cram (a .cram or .bam path with its index next to it, or a crev: URL\n\
+                         crev:FILE.crev!/MEMBER.cram with MEMBER.cram.crai in that CREV); GVCFs,\n\
+                         evidence, noise table and depth tracks still come from the CREV\n\
+  --bulks-file FILE      bulk CREVs, the same way (with or instead of -b)\n\
   -@, --threads N        samples read in parallel (default 1)\n\
   --alpha-gain P         sharing p-value at or below which a position's alleles join the catalog [1e-6]\n\
   --alpha-near P         ... at or below which a position not gained is kept as a near miss [1e-4]\n\
@@ -58,7 +63,7 @@ fn region_main(args: &[String]) -> ffi::R<()> {
         match args[i].as_str() {
             "-r" | "--region" => o.region = val(&mut i)?,
             "-o" | "--output" => o.out = val(&mut i)?,
-            "-b" | "--bulk" => o.bulks.push(val(&mut i)?),
+            "-b" | "--bulk" => o.bulks.push(region::Spec { crev: val(&mut i)?, reads: None }),
             "-T" | "--reference" => o.reference = val(&mut i)?,
             "--alpha-gain" => o.alpha_gain = val(&mut i)?.parse().map_err(|_| "--alpha-gain: not a number")?,
             "--alpha-near" => o.alpha_near = val(&mut i)?.parse().map_err(|_| "--alpha-near: not a number")?,
@@ -78,14 +83,16 @@ fn region_main(args: &[String]) -> ffi::R<()> {
             "--combine-java-options" => o.combine_java = val(&mut i)?,
             "--dbsnp" => o.dbsnp = Some(val(&mut i)?),
             "-@" | "--threads" => o.threads = val(&mut i)?.parse().map_err(|_| "--threads: not a number")?,
-            "--cells-file" => {
+            "--cells-file" | "--bulks-file" => {
                 let f = val(&mut i)?;
                 let t = std::fs::read_to_string(&f).map_err(|e| format!("{}: {}", f, e))?;
-                o.cells.extend(t.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).map(String::from));
+                let v = t.lines().filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#'))
+                    .map(|l| region::Spec::parse(l).map_err(|e| format!("{}: {}", f, e))).collect::<ffi::R<Vec<_>>>()?;
+                if args[i - 1] == "--cells-file" { o.cells.extend(v) } else { o.bulks.extend(v) }
             }
             "-h" | "--help" => { println!("{}", USAGE); return Ok(()); }
             a if a.starts_with('-') => return Err(format!("unknown option {}\n{}", a, USAGE)),
-            a => o.cells.push(a.into()),
+            a => o.cells.push(region::Spec { crev: a.into(), reads: None }),
         }
         i += 1;
     }

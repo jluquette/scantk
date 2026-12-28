@@ -19,7 +19,7 @@ use std::collections::HashMap;
 use std::process::Command;
 
 use crate::block::NA;
-use crate::ffi::{indexed_url, member_url, tbx_index_vcf, BgzfWriter, Tbx, R};
+use crate::ffi::{indexed_url, tbx_index_vcf, BgzfWriter, Tbx, R};
 use crate::gvcf::{self, Key};
 use crate::region::par_map;
 
@@ -50,17 +50,24 @@ fn mode_args(cfg: &Cfg) -> R<Vec<String>> {
     };
     let mut out: Vec<String> = a.drain(..).map(String::from).collect();
     if ["h2", "e1", "e2", "e3", "s0", "s1", "s2"].contains(&cfg.mode.as_str()) { for s in &cfg.always { out.extend(["--always-sample".into(), s.clone()]); } }
+    // EXPERIMENT (ireads-experiments.md section 29): SCANTK_COLLATE_BULK_SUB=1 has combine report the bulk's
+    // counts at indel-interval loci it emits no record for (locus metrics bulk_*_after; read by the bulk SNV rule)
+    if std::env::var("SCANTK_COLLATE_BULK_SUB").map(|v| v == "1").unwrap_or(false) { out.push("--bulk-subthreshold-counts".into()); }
     Ok(out)
 }
 
-/// A sample as combine sees it: name, CREV path, GVCF members (hc/*.g.vcf.gz).
-pub struct Input<'a> { pub name: &'a str, pub crev: &'a str, pub gvcfs: &'a [String] }
+/// A sample as combine sees it: name, CREV path, its reads (a path or crev: URL), GVCF members (hc/*.g.vcf.gz).
+pub struct Input<'a> { pub name: &'a str, pub crev: &'a str, pub reads: &'a str, pub gvcfs: &'a [String] }
 
 /// Per allele, per sample (Input order): dp, dp1, ref, alt, ref1, alt1, gt (1 0/0, 2 het, 3 hom
-/// alt for the allele; NA otherwise). NA where combine gives no value.
-pub type Counts = HashMap<Key, Vec<Option<[u32; 7]>>>;
+/// alt for the allele; NA otherwise), gtx (gvcf::gt_ext's codes, which also cover genotypes with
+/// another alt allele). NA where combine gives no value.
+pub type Counts = HashMap<Key, Vec<Option<[u32; 8]>>>;
 
-pub struct Out { pub counts: Counts, pub records: usize, pub seconds: f64, pub command: String, pub log: String, pub metrics: String }
+pub struct Out { pub counts: Counts, pub records: usize, pub seconds: f64, pub command: String, pub log: String, pub metrics: String,
+                 /// From combine's locus metrics: (bulk, allele) -> the bulk's MAPQ 60 [ref, alt, dp] after
+                 /// rescoring, where combine scored the bulk at the allele (emitted or not).
+                 pub bulk_after: HashMap<(String, Key), [u32; 3]> }
 
 /// The settings that let every sample take part (see ScantkCombine's options): the max preset
 /// (--max-haplotypes 128, --skip-identical-haplotypes false, no screen, no read gate, --min-finder-pl
@@ -121,7 +128,7 @@ pub fn run(cfg: &Cfg, reference: &str, chrom: &str, start: u32, end: u32, clen: 
     let metrics = format!("{}/locus_metrics.tsv", dir);
     let mut args: Vec<String> = vec!["combine".into(), "--java-options".into(), cfg.java_options.clone()];
     for (inp, s) in inputs.iter().zip(&slices) {
-        args.extend(["--gvcf".into(), s.clone(), "--cell-reads".into(), member_url(inp.crev, "reads.cram")]);
+        args.extend(["--gvcf".into(), s.clone(), "--cell-reads".into(), inp.reads.to_string()]);
         if let Some(d) = &cfg.events_dir {
             let e = format!("{}/{}.events.tsv", d, inp.name);
             if !std::path::Path::new(&e).exists() { return Err(format!("{}: not found (--indel-events-dir)", e)); }
@@ -179,7 +186,7 @@ pub fn run(cfg: &Cfg, reference: &str, chrom: &str, start: u32, end: u32, clen: 
         for (ai, alt) in f[4].split(',').enumerate() {
             if !gvcf::is_real(alt) { continue; }
             let key = gvcf::normalize(pos, f[3], alt);
-            let mut v: Vec<Option<[u32; 7]>> = vec![None; inputs.len()];
+            let mut v: Vec<Option<[u32; 8]>> = vec![None; inputs.len()];
             for (k, c) in col_of.iter().enumerate() {
                 let g: Vec<&str> = f[c.unwrap()].split(':').collect();
                 let get = |i: Option<usize>| i.and_then(|i| g.get(i).copied()).unwrap_or(".");
@@ -188,12 +195,25 @@ pub fn run(cfg: &Cfg, reference: &str, chrom: &str, start: u32, end: u32, clen: 
                 let (r, a) = (ad.first().map_or(NA, |x| num(x)), ad.get(ai + 1).map_or(NA, |x| num(x)));
                 if r == NA || a == NA || get(iscr) == "1" { continue; }   // SCR: not scored; other counts stay
                 let (r1, a1) = (ad1.first().map_or(NA, |x| num(x)), ad1.get(ai + 1).map_or(NA, |x| num(x)));
-                v[k] = Some([num(get(idp)), num(get(idp1)), r, a, r1, a1, gt_code(get(igt), ai + 1)]);
+                v[k] = Some([num(get(idp)), num(get(idp1)), r, a, r1, a1, gt_code(get(igt), ai + 1), gvcf::gt_ext(get(igt), ai + 1)]);
             }
             counts.insert(key, v);
         }
     }
-    Ok(Out { counts, records, seconds: t0.elapsed().as_secs_f64(), command, log, metrics })
+    let mut bulk_after = HashMap::new();
+    if let Ok(m) = std::fs::read_to_string(&metrics) {
+        let mut col: HashMap<&str, usize> = HashMap::new();
+        for l in m.lines() {
+            let f: Vec<&str> = l.split('\t').collect();
+            if col.is_empty() { for (i, x) in f.iter().enumerate() { col.insert(x, i); } continue; }
+            let g = |k: &str| col.get(k).and_then(|&i| f.get(i).copied()).unwrap_or(".");
+            let (r, a, d) = (num(g("bulk_ref_after")), num(g("bulk_alt_after")), num(g("bulk_dp_after")));
+            let Ok(pos) = g("pos").parse::<u32>() else { continue };
+            if r == NA || a == NA || g("bulk") == "." { continue; }
+            bulk_after.insert((g("bulk").to_string(), gvcf::normalize(pos, g("ref"), g("alt"))), [r, a, d]);
+        }
+    }
+    Ok(Out { counts, records, seconds: t0.elapsed().as_secs_f64(), command, log, metrics, bulk_after })
 }
 
 #[cfg(test)]

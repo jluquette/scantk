@@ -272,6 +272,32 @@ public final class ScantkCombine extends GATKTool {
                     + "--screen-ref-gq. May be given more than once", optional = true)
     public List<String> alwaysSamples = new ArrayList<>();
 
+    @Argument(fullName = "bulk-subthreshold-counts",
+              doc = "Experimental (ireads-experiments.md section 29): the indel stage also reports calls below "
+                    + "--indel-min-qual, and each --always-sample sample's AD at their alleles goes to --locus-metrics "
+                    + "(bulk_*_after) for loci inside indel intervals. Output records are unchanged", optional = true)
+    public boolean bulkSubthresholdCounts = false;
+
+    /** HaplotypeCaller arguments of the indel stage. */
+    private String indelHcExtra() {
+        return "--max-num-haplotypes-in-population " + maxHaplotypes
+                + (bulkSubthresholdCounts ? " --standard-min-confidence-threshold-for-calling 0" : "");
+    }
+
+    /** An allele trimmed to its shortest form: common suffix, then common prefix (one base kept). */
+    private static String normKey(final String sample, int pos, String ref, String alt) {
+        while (ref.length() > 1 && alt.length() > 1 && ref.charAt(ref.length() - 1) == alt.charAt(alt.length() - 1)) {
+            ref = ref.substring(0, ref.length() - 1);
+            alt = alt.substring(0, alt.length() - 1);
+        }
+        while (ref.length() > 1 && alt.length() > 1 && ref.charAt(0) == alt.charAt(0)) {
+            ref = ref.substring(1);
+            alt = alt.substring(1);
+            pos++;
+        }
+        return sample + "\t" + pos + "\t" + ref + "\t" + alt;
+    }
+
     @Argument(fullName = "rescore-assembly",
               doc = "Rescoring a cell where its GVCF lacks a union allele: none (its reads scored against the reference "
                     + "with the union alleles inserted one at a time, no assembly) or pooled (assembly from its own reads, "
@@ -761,6 +787,8 @@ public final class ScantkCombine extends GATKTool {
         final List<SimpleInterval> indelIntervals = new ArrayList<>();
         final List<Set<String>> screen = new ArrayList<>();
         final List<VariantContext> indelCalls = new ArrayList<>();
+        /** --bulk-subthreshold-counts: always-sample [ref, alt, dp] at indel-stage alleles, by normKey */
+        final Map<String, int[]> bulkSub = new HashMap<>();
         /** --reassembly-genotyping patch: the pooled assembly of each region */
         final List<ScantkHaplotypeReuse.Region> pooled = new ArrayList<>();
         /** --min-cell-alt-reads: alleles dropped at each position */
@@ -1929,7 +1957,10 @@ public final class ScantkCombine extends GATKTool {
                         status = !noIndel && w.insideIndel(p) ? "indel_interval"
                                 : lacking == 0 && !bulkLacking ? "not_lacked" : r != null ? "rescored" : "lacked_not_rescored";
                     }
-                    final int[] b = s.bulk == null ? null : adOf(by.get(s.bulk).override.get(p), s.ref, s.alt);
+                    int[] b = s.bulk == null ? null : adOf(by.get(s.bulk).override.get(p), s.ref, s.alt);
+                    if (b == null && s.bulk != null && bulkSubthresholdCounts && "indel_interval".equals(status)) {
+                        b = w.bulkSub.get(normKey(s.bulk, p, s.ref, s.alt));
+                    }
                     final String na = ".";
                     final List<Object> row = new ArrayList<>(Arrays.asList(w.iv.getContig(), p, s.ref, s.alt,
                             s.ref.length() == s.alt.length() ? "snv" : "indel", status,
@@ -2416,6 +2447,24 @@ public final class ScantkCombine extends GATKTool {
         final long t0 = System.nanoTime();
         try {
             for (final VariantContext vc : caller.apply(region)) {
+                if (bulkSubthresholdCounts && w.insideIndel(vc.getStart())) {
+                    for (final String bs : alwaysSamples) {
+                        final Genotype g = vc.getGenotype(bs);
+                        if (g == null || !g.hasAD()) {
+                            continue;
+                        }
+                        final int[] ad = g.getAD();
+                        final String r0 = vc.getReference().getBaseString();
+                        for (int ai = 1; ai < vc.getNAlleles() && ai < ad.length; ai++) {
+                            final Allele al = vc.getAlternateAllele(ai - 1);
+                            if (al.isSymbolic() || al.equals(Allele.SPAN_DEL)) {
+                                continue;
+                            }
+                            w.bulkSub.put(normKey(bs, vc.getStart(), r0, al.getBaseString()),
+                                    new int[] {ad[0], ad[ai], g.hasDP() ? g.getDP() : -1});
+                        }
+                    }
+                }
                 if (vc.getPhredScaledQual() >= indelMinQual && w.insideIndel(vc.getStart())) {
                     final VariantContextBuilder b = new VariantContextBuilder(
                             screened.isEmpty() ? vc : homRefFromGvcf(vc, screened, cursors));
@@ -2799,7 +2848,7 @@ public final class ScantkCombine extends GATKTool {
             }
             HcArgs onceScoreArgs = null;
             if (!noIndel && patchMode()) {
-                indelArgs = parseHcArgs("--max-num-haplotypes-in-population " + maxHaplotypes);
+                indelArgs = parseHcArgs(indelHcExtra());
                 indelEngine = engine(indelArgs, all.getHeader());
                 for (final Work w : works) {
                     indels(w, indelEngine, indelArgs, all, cells);
@@ -2859,7 +2908,7 @@ public final class ScantkCombine extends GATKTool {
             }
             if (once) {
                 if (!noIndel) {
-                    indelArgs = parseHcArgs("--max-num-haplotypes-in-population " + maxHaplotypes);
+                    indelArgs = parseHcArgs(indelHcExtra());
                     indelEngine = engine(indelArgs, all.getHeader());
                 }
                 decodeOnce(works, cells, all, onceScoreArgs, cellHeader, indelArgs, indelEngine);
@@ -2876,7 +2925,10 @@ public final class ScantkCombine extends GATKTool {
             if (minCellAltReads > 0) {
                 logger.info(String.format("scantk combine: --min-cell-alt-reads %d dropped %d union alleles", minCellAltReads, locusDropped));
             }
-            if (locusMetrics != null) {
+            // --bulk-subthreshold-counts fills metrics from the indel stage, so outside decode-once the
+            // metrics wait for it; otherwise they are written here, as before.
+            final boolean metricsAfterIndel = bulkSubthresholdCounts && !once && !noIndel && !patchMode();
+            if (locusMetrics != null && !metricsAfterIndel) {
                 writeMetrics(works, cells);
             }
             if (once) {
@@ -2884,12 +2936,15 @@ public final class ScantkCombine extends GATKTool {
                     works.forEach(w -> w.indelIntervals.clear());
                 }
             } else if (!noIndel && !patchMode()) {
-                indelArgs = parseHcArgs("--max-num-haplotypes-in-population " + maxHaplotypes);
+                indelArgs = parseHcArgs(indelHcExtra());
                 indelEngine = engine(indelArgs, all.getHeader());
                 for (final Work w : works) {
                     indels(w, indelEngine, indelArgs, all, cells);
                 }
                 clock.lap("indel");
+                if (locusMetrics != null && metricsAfterIndel) {
+                    writeMetrics(works, cells);
+                }
             } else {
                 works.forEach(w -> w.indelIntervals.clear());
             }
