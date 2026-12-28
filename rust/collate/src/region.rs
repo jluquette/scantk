@@ -572,10 +572,9 @@ pub fn run(o: &Opts) -> R<()> {
         let bulk_snv = std::env::var("SCANTK_COLLATE_BULK_SNV").unwrap_or_else(|_| "rea".into());
         if !["off", "bq10", "rea"].contains(&bulk_snv.as_str()) { return Err(format!("SCANTK_COLLATE_BULK_SNV: off, bq10 or rea, not {}", bulk_snv)); }
         let bulk_snv = if bulk_snv == "off" { "" } else { bulk_snv.as_str() };
-        // EXPERIMENT (section 29): SCANTK_COLLATE_PAIR_ONCE=1 counts overlapping mates once in the targeted
-        // pass (targeted.c) and takes those counts for the bulk's reference-block positions and for cells'
-        // evidence-table sites.
-        let pair_once = std::env::var("SCANTK_COLLATE_PAIR_ONCE").map(|v| v == "1").unwrap_or(false);
+        // SCANTK_COLLATE_PAIR_ONCE=1 (off by default): one count per read pair in the targeted pass
+        // (targeted.c, counts and CIGAR counts) and in combine (--count-pairs-once). The cells' and bulks'
+        // GVCF and evidence counts are one per pair only if their scantk hc and pack ran with --count-pairs-once.
         par_map(samples.len(), o.threads, |i| -> R<()> {
             let s = &samples[i];
             let (named, evid, _) = &p1[i];
@@ -609,10 +608,6 @@ pub fn run(o: &Opts) -> R<()> {
                 } else if v[6] == SRC_GVCF && v[5] == NA && t[5] != NA {
                     // a reference block with <NON_REF> reads at MAPQ >= 1 only: those from the pileup
                     v[5] = t[5];
-                }
-                if pair_once && !all_targeted && t[3] != NA && !named.contains_key(k)
-                    && (v[6] == SRC_EVIDENCE || (s.role == "bulk" && v[6] == SRC_GVCF)) {
-                    v = [t[0], t[1], t[2], t[3], t[4], t[5], SRC_TARGETED];
                 }
                 // EXPERIMENT (ireads-experiments.md section 28): SCANTK_COLLATE_BULK_SNV=bq10 drops the
                 // <NON_REF> floor below at the bulk's SNV alleles (the targeted pass's base quality >= 10

@@ -238,3 +238,95 @@ int pile_read(faidx_t *fai, const char *tool, const char *chrom, const bam1_t *b
     return 0;
 }
 
+/* ---- One count per read pair (off by default: scantk pack --count-pairs-once, collate SCANTK_COLLATE_PAIR_ONCE=1).
+ * At each site, a read whose mate is mapped to the same contig keeps what it added (its contribution).
+ * When its mate adds to the same site: the same contribution is not counted again; a different one
+ * keeps the mate with the higher base quality at the site, and neither on a tie. */
+
+uint64_t qhash(const char *s)
+{
+    uint64_t h = 1469598103934665603ULL;
+    for (; *s; s++) { h ^= (unsigned char)*s; h *= 1099511628211ULL; }
+    return h;
+}
+
+static void contrib_free(contrib_t *c)
+{
+    for (int j = 0; j < c->nind; j++) { free(c->ind[j].ref); free(c->ind[j].alt); }
+    free(c->ind); c->ind = NULL; c->nind = 0;
+}
+
+void pend_free(pend_t *p)
+{
+    if (!p) return;
+    for (size_t i = 0; i < p->n; i++) contrib_free(&p->v[i]);
+    free(p->v); p->v = NULL; p->n = p->m = 0;
+}
+
+/* Base quality at 0-based reference position rp, or -1 if the read has no base there. */
+static int qual_at(const bam1_t *b, long long rp)
+{
+    const uint32_t *cig = bam_get_cigar(b);
+    long long r = b->core.pos, q = 0;
+    for (uint32_t k = 0; k < b->core.n_cigar; k++) {
+        int op = bam_cigar_op(cig[k]); long long L = bam_cigar_oplen(cig[k]);
+        if (op == BAM_CMATCH || op == BAM_CEQUAL || op == BAM_CDIFF) {
+            if (rp >= r && rp < r + L) return bam_get_qual(b)[q + (rp - r)];
+            r += L; q += L;
+        } else if (op == BAM_CINS || op == BAM_CSOFT_CLIP) q += L;
+        else if (op == BAM_CDEL || op == BAM_CREF_SKIP) { if (rp >= r && rp < r + L) return -1; r += L; }
+    }
+    return -1;
+}
+
+static int contrib_same(const contrib_t *a, const contrib_t *b)
+{
+    for (int i = 0; i < 4; i++) if (a->cnt[i] != b->cnt[i]) return 0;
+    if (a->iref[0] != b->iref[0] || a->iref[1] != b->iref[1] || a->nind != b->nind) return 0;
+    for (int j = 0; j < a->nind; j++)
+        if (a->ind[j].anchor != b->ind[j].anchor || strcmp(a->ind[j].ref, b->ind[j].ref) || strcmp(a->ind[j].alt, b->ind[j].alt)) return 0;
+    return 1;
+}
+
+/* Add (sign 1) or remove (sign -1) a contribution from a site's counts. */
+static void contrib_apply(trig_t *t, const contrib_t *c, int sign)
+{
+    for (int i = 0; i < 4; i++) t->cnt[i] += sign * c->cnt[i];
+    t->iref[0] += sign * c->iref[0]; t->iref[1] += sign * c->iref[1];
+    for (int j = 0; j < c->nind; j++) {
+        if (sign > 0) { add_indel(t, c->ind[j].anchor, c->ind[j].ref, c->ind[j].alt); continue; }
+        for (int k = 0; k < t->nind; k++)
+            if (t->ind[k].anchor == c->ind[j].anchor && strcmp(t->ind[k].ref, c->ind[j].ref) == 0 && strcmp(t->ind[k].alt, c->ind[j].alt) == 0) { t->ind[k].n--; break; }
+    }
+}
+
+/* pile_read with one count per pair (see above). */
+int pile_pair(faidx_t *fai, const char *tool, const char *chrom, const bam1_t *b, trig_t *t, pend_t *pd)
+{
+    uint16_t f = b->core.flag;
+    if (!(f & BAM_FPAIRED) || (f & BAM_FMUNMAP) || b->core.mtid != b->core.tid) return pile_read(fai, tool, chrom, b, t);
+    trig_t s; memset(&s, 0, sizeof s); s.pos = t->pos; s.refb = t->refb;
+    if (pile_read(fai, tool, chrom, b, &s) < 0) { for (int j = 0; j < s.nind; j++) { free(s.ind[j].ref); free(s.ind[j].alt); } free(s.ind); return -1; }
+    contrib_t c; memset(&c, 0, sizeof c);
+    memcpy(c.cnt, s.cnt, sizeof c.cnt); memcpy(c.iref, s.iref, sizeof c.iref);
+    c.nind = s.nind; c.ind = s.nind ? calloc(s.nind, sizeof *c.ind) : NULL;
+    for (int j = 0; j < s.nind; j++) { c.ind[j].anchor = s.ind[j].anchor; c.ind[j].ref = s.ind[j].ref; c.ind[j].alt = s.ind[j].alt; }
+    free(s.ind);
+    c.h = qhash(bam_get_qname(b)); c.q = qual_at(b, t->pos - 1);
+    size_t k = 0;
+    while (k < pd->n && pd->v[k].h != c.h) k++;
+    if (k == pd->n) {   /* first of the pair here: count it, remember it */
+        contrib_apply(t, &c, 1);
+        if (pd->n == pd->m) { pd->m = pd->m ? 2 * pd->m : 8; pd->v = realloc(pd->v, pd->m * sizeof *pd->v); }
+        pd->v[pd->n++] = c;
+        return 0;
+    }
+    contrib_t *e = &pd->v[k];
+    if (!contrib_same(&c, e)) {
+        if (c.q > e->q) { contrib_apply(t, e, -1); contrib_apply(t, &c, 1); }
+        else if (c.q == e->q) contrib_apply(t, e, -1);
+    }
+    contrib_free(&c); contrib_free(e);
+    pd->v[k] = pd->v[--pd->n];
+    return 0;
+}

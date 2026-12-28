@@ -108,6 +108,13 @@ public final class ScantkHC extends AssemblyRegionWalker {
               optional = true)
     public Integer callMmq = null;
 
+    @Argument(fullName = "count-pairs-once",
+              doc = "AD and DP (and AD_MMQn/DP_MMQn) count the two mates of an overlapping read pair once: the same "
+                    + "allele once; different alleles, the mate with the higher confidence (reference records: base "
+                    + "quality), neither on a tie. Calls, genotypes and likelihoods are unchanged. Needs --call-mmq. "
+                    + "Default off: every read counts, as GATK and classic SCAN2", optional = true)
+    public boolean countPairsOnce = false;
+
     @Argument(fullName = "low-mmq-scoring-min",
               doc = "With --call-mmq: lowest mapping quality of the reads scored for AD_MMQn/DP_MMQn. Default: "
                     + "--mapping-quality-threshold-for-genotyping (20), which is what GATK counts in AD and DP "
@@ -369,6 +376,12 @@ public final class ScantkHC extends AssemblyRegionWalker {
 
     private void makeBranches() {
         final int base = baseMinimumMappingQuality();
+        if (countPairsOnce) {
+            if (callMmq == null) {
+                throw new UserException.BadInput("--count-pairs-once needs --call-mmq");
+            }
+            org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkPairs.ON = true;
+        }
         if (callMmq != null) {
             if (!mmqOutputs.isEmpty()) {
                 throw new UserException.BadInput("--call-mmq cannot be combined with --mmq-output");
@@ -599,6 +612,9 @@ public final class ScantkHC extends AssemblyRegionWalker {
         }
         if (lowMmq >= 0) {
             logger.info("AD_MMQ" + lowMmq + ": " + org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkLowMq.summary());
+        }
+        if (countPairsOnce) {
+            logger.info("--count-pairs-once: " + org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkPairs.summary());
         }
     }
 

@@ -155,6 +155,8 @@ public class HaplotypeCallerGenotypingEngine extends GenotypingEngine<StandardCa
         final SortedSet<Integer> eventStarts = EventMap.getEventStartPositions(haplotypes);
         // SCANTK: I reads (ScantkIReads; records only when scantk turned it on for this region)
         ScantkIReads.record(readLikelihoods);
+        // SCANTK: --count-pairs-once (ScantkPairs): the realigned reads the reference model will use
+        ScantkLowMq.genotyping(readLikelihoods, activeRegionWindow);
 
         // Walk along each position in the key set and create each event to be outputted
         final Set<Haplotype> calledHaplotypes = new HashSet<>();
@@ -276,6 +278,8 @@ public class HaplotypeCallerGenotypingEngine extends GenotypingEngine<StandardCa
 
                 VariantContext annotatedCall = makeAnnotatedCall(ref, refLoc, tracker, header, mergedVC,
                         mergedAllelesListSizeBeforePossibleTrimming, readAlleleLikelihoods, call, annotationEngine, preFilteringAlleleLikelihoods);
+                // SCANTK: --count-pairs-once (ScantkPairs; unchanged when off)
+                annotatedCall = ScantkPairs.annotateCall(annotatedCall, call, readAlleleLikelihoods);
                 // SCANTK: lower-MAPQ reads scored against the same haplotypes (AD_MMQn/DP_MMQn)
                 annotatedCall = ScantkLowMq.annotateCall(annotatedCall, call, alleleMapper, variantCallingRelevantOverlap,
                         readQualifiesForGenotypingPredicate, emitReferenceConfidence, haplotypes, refLoc, activeRegionWindow);

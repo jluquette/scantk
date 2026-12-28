@@ -37,29 +37,33 @@ static void usage(FILE *f)
         "CREV member (crev:FILE!/reads.cram##idx##crev:FILE!/reads.cram.crai).\n"
         "  -T, --reference FILE   reference FASTA for CRAM input\n"
         "  --chrom, --start, --end  as count_cigars.py: sites on CHR in the 0-based,\n"
-        "                         half-open interval [start, end)\n");
+        "                         half-open interval [start, end)\n"
+        "  --count-pairs-once     the two mates of a read pair count once at a site (the first seen)\n"
+        "                         [off: every read counts, as count_cigars.py]\n");
 }
 
 int count_cigars_main(int argc, char **argv)
 {
-    enum { OPT_CHROM = 1000, OPT_START, OPT_END };
+    enum { OPT_CHROM = 1000, OPT_START, OPT_END, OPT_PAIRS };
     static const struct option lopts[] = {
         {"reference", required_argument, NULL, 'T'},
         {"chrom", required_argument, NULL, OPT_CHROM},
         {"start", required_argument, NULL, OPT_START},
         {"end", required_argument, NULL, OPT_END},
+        {"count-pairs-once", no_argument, NULL, OPT_PAIRS},
         {"help", no_argument, NULL, 'h'},
         {NULL, 0, NULL, 0}
     };
     const char *ref = NULL, *chrom = NULL;
     hts_pos_t start = 0, end = HTS_POS_MAX;
-    int have_start = 0, have_end = 0, c;
+    int have_start = 0, have_end = 0, pairs = 0, c;
     while ((c = getopt_long(argc, argv, "T:h", lopts, NULL)) >= 0) {
         switch (c) {
         case 'T': ref = optarg; break;
         case OPT_CHROM: chrom = optarg; break;
         case OPT_START: start = strtoll(optarg, NULL, 10); have_start = 1; break;
         case OPT_END: end = strtoll(optarg, NULL, 10); have_end = 1; break;
+        case OPT_PAIRS: pairs = 1; break;
         case 'h': usage(stdout); return 0;
         default: usage(stderr); return 2;
         }
@@ -86,11 +90,12 @@ int count_cigars_main(int argc, char **argv)
     FILE *out = NULL;
     bam1_t *b = bam_init1();
     kstring_t line = {0};
+    uint64_t *seen = NULL; size_t nseen = 0, mseen = 0;   /* --count-pairs-once: names counted at this site */
 
     if (!(sf = sam_open(reads, "r"))) { tool_err("count-cigars", "cannot open %s", reads); goto done; }
     if (ref && hts_set_fai_filename(sf, ref) < 0) { tool_err("count-cigars", "cannot use reference %s", ref); goto done; }
     /* Only these fields are used; CRAM then skips decoding bases and qualities. */
-    hts_set_opt(sf, CRAM_OPT_REQUIRED_FIELDS, SAM_RNAME | SAM_POS | SAM_FLAG | SAM_MAPQ | SAM_CIGAR);
+    hts_set_opt(sf, CRAM_OPT_REQUIRED_FIELDS, SAM_RNAME | SAM_POS | SAM_FLAG | SAM_MAPQ | SAM_CIGAR | (pairs ? SAM_QNAME | SAM_RNEXT : 0));
     if (!(hdr = sam_hdr_read(sf))) { tool_err("count-cigars", "cannot read the header of %s", reads); goto done; }
     if (!(idx = sam_index_load(sf, reads))) { tool_err("count-cigars", "cannot load the index of %s", reads); goto done; }
     if (!(tf = hts_open(sites, "r")) || !(tbx = tbx_index_load(sites))) {
@@ -124,6 +129,7 @@ int count_cigars_main(int argc, char **argv)
         hts_itr_t *itr = sam_itr_queryi(idx, tid, pos, pos + 1);
         if (!itr) { tool_err("count-cigars", "cannot query %s at %s:%lld", reads, ctg, pos); goto done; }
         long long match = 0, indel = 0, clip = 0, other = 0, dp = 0;
+        nseen = 0;
         int rr;
         while ((rr = sam_itr_next(sf, itr, b)) >= 0) {
             uint16_t f = b->core.flag;
@@ -132,6 +138,16 @@ int count_cigars_main(int argc, char **argv)
             if (b->core.qual < 60 ||
                 (f & (BAM_FDUP | BAM_FQCFAIL | BAM_FSECONDARY | BAM_FSUPPLEMENTARY)))
                 continue;
+            if (pairs && (f & BAM_FPAIRED) && !(f & BAM_FMUNMAP) && b->core.mtid == b->core.tid) {
+                /* --count-pairs-once: the first mate at a site counts, its mate does not */
+                uint64_t h = 1469598103934665603ULL;
+                for (const char *q = bam_get_qname(b); *q; q++) { h ^= (unsigned char)*q; h *= 1099511628211ULL; }
+                size_t k = 0;
+                while (k < nseen && seen[k] != h) k++;
+                if (k < nseen) continue;
+                if (nseen == mseen) { mseen = mseen ? 2 * mseen : 64; seen = realloc(seen, mseen * sizeof *seen); }
+                seen[nseen++] = h;
+            }
             const uint32_t *cig = bam_get_cigar(b);
             for (uint32_t k = 0; k < b->core.n_cigar; k++) {
                 switch (bam_cigar_op(cig[k])) {
@@ -162,5 +178,6 @@ int count_cigars_main(int argc, char **argv)
     if (sf) sam_close(sf);
     bam_destroy1(b);
     free(line.s);
+    free(seen);
     return ret;
 }

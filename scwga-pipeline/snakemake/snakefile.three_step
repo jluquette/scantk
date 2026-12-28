@@ -72,6 +72,9 @@ TS_BULK_CREV = TS + "/bulk/" + TS_BULK + ".crev"
 TS_CHRS = [ str(c) for c in config['chrs'] ]
 TS_HC_ARGS = "--dont-use-soft-clipped-bases --minimum-mapping-quality 1 --call-mmq 60 " \
              "--min-base-quality-score 10 --emit-ref-confidence BP_RESOLUTION"
+# config three_step_count_pairs_once: overlapping mates count once in hc, bulk, pack and collate
+TS_PAIRS = "--count-pairs-once" if config.get('three_step_count_pairs_once', False) else ""
+TS_COLLATE_ENV = "SCANTK_COLLATE_PAIR_ONCE=1 " if config.get('three_step_count_pairs_once', False) else ""
 
 
 rule three_step_bulk_crev:
@@ -114,7 +117,7 @@ rule three_step_bulk:
         """
         scantk bulk -R {input.ref} -I {input.bam} --crev {input.crev} -L {wildcards.chr} \
             --dbsnp {input.dbsnp} --eagle-ref {input.eagle_ref} --genetic-map {input.genmap} \
-            --wait 3600 --java-options "-Xmx$(({resources.mem_mb} - 1500))M" >& {log}
+            --wait 3600 {TS_PAIRS} --java-options "-Xmx$(({resources.mem_mb} - 1500))M" >& {log}
         """
 
 
@@ -142,7 +145,7 @@ rule three_step_hc:
     shell:
         """
         scantk hc --java-options "-Xmx$(({resources.mem_mb} - 1500))M" -R {input.ref} -I {input.bam} \
-            --dbsnp {input.dbsnp} {TS_HC_ARGS} -L {params.L} --bulk {input.bulk} -O {output.gvcf} >& {log}
+            --dbsnp {input.dbsnp} {TS_HC_ARGS} {TS_PAIRS} -L {params.L} --bulk {input.bulk} -O {output.gvcf} >& {log}
         """
 
 
@@ -167,7 +170,7 @@ rule three_step_pack:
     resources:
         mem_mb=2000
     shell:
-        "scantk pack {params.partial} -@ {threads} -T {input.ref} -b {input.bulk} {params.gvcfs} -o {output.crev} {input.bam} >& {log}"
+        "scantk pack {params.partial} {TS_PAIRS} -@ {threads} -T {input.ref} -b {input.bulk} {params.gvcfs} -o {output.crev} {input.bam} >& {log}"
 
 
 rule three_step_collate_region:
@@ -194,7 +197,7 @@ rule three_step_collate_region:
         mem_mb=8000
     shell:
         """
-        scantk collate region -@ {threads} -T {input.ref} -r {params.region} -o {output} \
+        {TS_COLLATE_ENV}scantk collate region -@ {threads} -T {input.ref} -r {params.region} -o {output} \
             --reassembly {params.reassembly} --dbsnp {input.dbsnp} --combine-java-options "-Xmx{params.xmx}M" \
             -b {input.bulk} {input.cells} >& {log}
         """
@@ -215,7 +218,7 @@ rule three_step_collate_gather:
         TS + "/collate/{chr}.gather.benchmark.txt"
     threads: 1
     resources:
-        mem_mb=2000
+        mem_mb=8000   # Eagle on a whole chromosome: chr1 peaked at 5.2 GB (2000 was OOM-killed)
     shell:
         """
         scantk collate gather -o {output} --eagle-ref {input.eagle_ref} --genetic-map {input.genmap} \

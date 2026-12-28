@@ -5,6 +5,7 @@
 #       --eagle-ref 'PANEL_{chrom}.bcf' --genetic-map MAP.txt.gz
 #       [--dbsnp DBSNP.vcf.gz] [--min-dp 11] [--qual-quantile 0.05] [--min-gq 30]
 #       [--gvcf EXISTING.g.vcf.gz] [--wait SECONDS] [--keep-temp DIR] [--java-options "..."]
+#       [--count-pairs-once]   (scantk hc --count-pairs-once; off by default)
 #
 # For each chromosome:
 #   1. scantk hc on the bulk: a GVCF with a record at every position (MAPQ 60 calls, with the
@@ -35,7 +36,7 @@ die() { echo "scantk bulk: $*" >&2; exit 2; }
 warn() { echo "scantk bulk: WARNING: $*" >&2; }
 SCANTK=$(dirname "$0")/../bin/scantk
 
-REF= BAM= CREV= EAGLE_REF= GMAP= DBSNP= GVCF= KEEP= JOPTS= WAIT=3600
+REF= BAM= CREV= EAGLE_REF= GMAP= DBSNP= GVCF= KEEP= JOPTS= WAIT=3600 PAIRS=
 MIN_DP=11 QUANT=0.05 MIN_GQ=30
 CHROMS=()
 while [ $# -gt 0 ]; do
@@ -54,6 +55,7 @@ while [ $# -gt 0 ]; do
         --wait) WAIT=$2; shift 2 ;;
         --keep-temp) KEEP=$2; shift 2 ;;
         --java-options) JOPTS=$2; shift 2 ;;
+        --count-pairs-once) PAIRS=--count-pairs-once; shift ;;
         -h|--help) sed -n '2,/^set -euo/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) die "unknown argument: $1 (see scantk bulk --help)" ;;
     esac
@@ -84,7 +86,7 @@ for L in "${CHROMS[@]}"; do
         "$SCANTK" hc ${JOPTS:+--java-options "$JOPTS"} -R "$REF" -I "$BAM" -L "$L" \
             --dont-use-soft-clipped-bases ${DBSNP:+--dbsnp "$DBSNP"} \
             --minimum-mapping-quality 1 --call-mmq 60 --min-base-quality-score 10 \
-            --emit-ref-confidence BP_RESOLUTION -O "$W/g.vcf.gz" > "$W/hc.log" 2>&1 \
+            --emit-ref-confidence BP_RESOLUTION ${PAIRS:+$PAIRS} -O "$W/g.vcf.gz" > "$W/hc.log" 2>&1 \
             || { tail -20 "$W/hc.log" >&2; die "scantk hc failed on $L"; }
     fi
 
@@ -137,7 +139,7 @@ for L in "${CHROMS[@]}"; do
     tabix -f -p vcf "$W/genotyped.vcf.gz" 2> /dev/null || true
     cig=()
     if [ -n "$BAM" ]; then
-        "$SCANTK" count-cigars -T "$REF" "$BAM" "$W/phased.tsv.gz" "$W/cigars.tsv"
+        "$SCANTK" count-cigars ${PAIRS:+$PAIRS} -T "$REF" "$BAM" "$W/phased.tsv.gz" "$W/cigars.tsv"
         bgzip -c "$W/cigars.tsv" > "$W/cigars.tsv.gz"
         tabix -s 1 -b 2 -e 2 -S 1 "$W/cigars.tsv.gz"
         cig=("bulk/$tag.cigars.tsv.gz=$W/cigars.tsv.gz" "bulk/$tag.cigars.tsv.gz.tbi=$W/cigars.tsv.gz.tbi")

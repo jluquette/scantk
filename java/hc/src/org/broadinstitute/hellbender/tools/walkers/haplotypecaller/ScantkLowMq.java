@@ -109,6 +109,11 @@ public final class ScantkLowMq {
         List<Haplotype> scoredFor;
         SimpleInterval scoredSpan;
         AlleleLikelihoods<GATKRead, Haplotype> scored;  // realigned, as the engine's genotyping likelihoods
+        // ScantkPairs.ON: the engine's own (calling-MAPQ) reads, for reference records
+        List<GATKRead> highRaw;                 // the region's reads before the engine call (copies)
+        AssemblyRegion highPrepared;
+        List<GATKRead> highGeno;                // the engine's realigned genotyping reads (one sample)
+        SimpleInterval highWindow;
 
         State(final Config cfg, final List<GATKRead> raw, final AssemblyRegion region) {
             this.cfg = cfg;
@@ -124,20 +129,32 @@ public final class ScantkLowMq {
 
         AssemblyRegion prepared() {
             if (prepared == null) {
-                final HaplotypeCallerEngine e = e();
-                final HaplotypeCallerArgumentCollection a = e.hcArgs;
-                prepared = new AssemblyRegion(span, padded, active, e.readsHeader);
-                for (final GATKRead r : raw) {
-                    if (padded.overlaps(r)) {
-                        prepared.add(r);
-                    }
-                }
-                AssemblyBasedCallerUtils.finalizeRegion(prepared, a.assemblerArgs.errorCorrectReads,
-                        a.dontUseSoftClippedBases, (byte) (a.minBaseQualityScore - 1), e.readsHeader, e.samplesList,
-                        !a.doNotCorrectOverlappingBaseQualities, a.softClipLowQualityEnds,
-                        a.overrideSoftclipFragmentCheck, a.pileupDetectionArgs.usePileupDetection);
+                prepared = prepare(raw);
             }
             return prepared;
+        }
+
+        AssemblyRegion highPrepared() {
+            if (highPrepared == null) {
+                highPrepared = prepare(highRaw);
+            }
+            return highPrepared;
+        }
+
+        private AssemblyRegion prepare(final List<GATKRead> reads) {
+            final HaplotypeCallerEngine e = e();
+            final HaplotypeCallerArgumentCollection a = e.hcArgs;
+            final AssemblyRegion out = new AssemblyRegion(span, padded, active, e.readsHeader);
+            for (final GATKRead r : reads) {
+                if (padded.overlaps(r)) {
+                    out.add(r);
+                }
+            }
+            AssemblyBasedCallerUtils.finalizeRegion(out, a.assemblerArgs.errorCorrectReads,
+                    a.dontUseSoftClippedBases, (byte) (a.minBaseQualityScore - 1), e.readsHeader, e.samplesList,
+                    !a.doNotCorrectOverlappingBaseQualities, a.softClipLowQualityEnds,
+                    a.overrideSoftclipFragmentCheck, a.pileupDetectionArgs.usePileupDetection);
+            return out;
         }
 
         /** HaplotypeCallerEngine.filterNonPassingReads, with this class's scoring threshold. */
@@ -214,13 +231,31 @@ public final class ScantkLowMq {
 
     /** Before an engine call: the region's lower-MAPQ reads (sorted; not modified). */
     public static void begin(final Config cfg, final List<GATKRead> low, final AssemblyRegion region) {
-        STATE.set(new State(cfg, low, region));
+        final State st = new State(cfg, low, region);
+        if (ScantkPairs.ON) {
+            st.highRaw = new ArrayList<>(region.getReads().size());
+            for (final GATKRead r : region.getReads()) {
+                st.highRaw.add(r.copy());
+            }
+        }
+        STATE.set(st);
         regions++;
         lowReads += low.size();
     }
 
     public static void clear() {
         STATE.remove();
+        ScantkPairs.clearHigh();
+    }
+
+    /** ScantkPairs.ON: the engine's realigned genotyping reads and window (single-sample engines). */
+    static void genotyping(final AlleleLikelihoods<GATKRead, Haplotype> readLikelihoods, final SimpleInterval window) {
+        final State s = STATE.get();
+        if (!ScantkPairs.ON || s == null || readLikelihoods.numberOfSamples() != 1) {
+            return;
+        }
+        s.highGeno = new ArrayList<>(readLikelihoods.sampleEvidence(0));
+        s.highWindow = window;
     }
 
     /**
@@ -251,6 +286,9 @@ public final class ScantkLowMq {
         final boolean genotyped = anyVariant && s.scored != null;
         Map<Integer, ReadPileup> inWindow = null;
         Map<Integer, ReadPileup> unaligned = null;
+        final boolean pairs = ScantkPairs.ON && s.highRaw != null;
+        final boolean hGenotyped = pairs && anyVariant && s.highGeno != null;
+        Map<Integer, ReadPileup> hIn = null, hOut = null;
         final List<VariantContext> out = new ArrayList<>(calls.size());
         for (final VariantContext vc : calls) {
             if (!isRefRecord(vc)) {
@@ -270,7 +308,23 @@ public final class ScantkLowMq {
                 }
                 low = unaligned.get(p);
             }
-            out.add(addRef(vc, s.cfg, low, refBase(vc)));
+            if (pairs) {
+                final ReadPileup high;
+                if (hGenotyped && s.highWindow.getStart() <= p && p <= s.highWindow.getEnd()) {
+                    if (hIn == null) {
+                        hIn = pileups(s, new ArrayList<>(s.highGeno), s.highWindow);
+                    }
+                    high = hIn.get(p);
+                } else {
+                    if (hOut == null) {
+                        hOut = pileups(s, s.passing(s.highPrepared().getReads()), s.span);
+                    }
+                    high = hOut.get(p);
+                }
+                out.add(addRefPairs(vc, s.cfg, high, low, refBase(vc)));
+            } else {
+                out.add(addRef(vc, s.cfg, low, refBase(vc)));
+            }
             refRecords++;
         }
         return out;
@@ -305,6 +359,59 @@ public final class ScantkLowMq {
             next = libs.hasNext() ? libs.next() : null;
         }
         return out;
+    }
+
+    private static int[] refVsAny(final Config cfg, final ReadPileup pileup, final byte refBase) {
+        if (pileup == null || pileup.isEmpty()) {
+            return new int[] {0, 0};
+        }
+        final ReferenceConfidenceResult r = cfg.engine.referenceConfidenceModel.calcGenotypeLikelihoodsOfRefVsAny(
+                cfg.engine.hcArgs.standardArgs.genotypeArgs.samplePloidy, pileup, refBase,
+                (byte) 6 /* ReferenceConfidenceModel.BASE_QUAL_THRESHOLD */, null, true);
+        return r.getAD();
+    }
+
+    private static ReadPileup union(final ReadPileup a, final ReadPileup b) {
+        if (a == null || a.isEmpty()) {
+            return b;
+        }
+        if (b == null || b.isEmpty()) {
+            return a;
+        }
+        final List<org.broadinstitute.hellbender.utils.pileup.PileupElement> l = new ArrayList<>(a.size() + b.size());
+        a.forEach(l::add);
+        b.forEach(l::add);
+        return new ReadPileup(a.getLocation(), l);
+    }
+
+    /**
+     * ScantkPairs.ON reference record: AD and DP corrected to one count per pair (the engine's counts minus
+     * the difference between every read and once per pair in its reads' pileup), and AD_MMQn/DP_MMQn from
+     * the union of both read sets, once per pair.
+     */
+    private static VariantContext addRefPairs(final VariantContext vc, final Config cfg, final ReadPileup high,
+                                              final ReadPileup low, final byte refBase) {
+        final int[] a = refVsAny(cfg, high, refBase);
+        final int[] b = high == null ? new int[] {0, 0} : refVsAny(cfg, ScantkPairs.oncePerPair(high), refBase);
+        final int dupHigh = high == null ? 0 : ScantkPairs.pairs(high);
+        final ReadPileup u = union(high, low);
+        final int[] bu = u == null ? new int[] {0, 0} : refVsAny(cfg, ScantkPairs.oncePerPair(u), refBase);
+        final GenotypesContext gs = GenotypesContext.create(vc.getNSamples());
+        for (final Genotype g : vc.getGenotypes()) {
+            final int[] ad = g.hasAD() ? g.getAD() : new int[] {0, 0};
+            if (ad[0] != a[0] || ad[1] != a[1]) {
+                ScantkPairs.refMismatch++;
+            }
+            final int[] nad = {Math.max(0, ad[0] - (a[0] - b[0])), Math.max(0, ad[1] - (a[1] - b[1]))};
+            ScantkPairs.collapsed += (a[0] - b[0]) + (a[1] - b[1]);
+            final int dp = g.hasDP() ? Math.max(0, g.getDP() - dupHigh) : nad[0] + nad[1];
+            final int addR = bu[0] - b[0], addN = bu[1] - b[1];
+            gs.add(new GenotypeBuilder(g).AD(nad).DP(dp)
+                    .attribute(cfg.adKey, Arrays.asList(nad[0] + addR, nad[1] + addN))
+                    .attribute(cfg.dpKey, dp + addR + addN).make());
+        }
+        ScantkPairs.refRecords++;
+        return new VariantContextBuilder(vc).genotypes(gs).make();
     }
 
     /** Reference record: the reference model's {ref, non-ref} counts of the pileup, added to AD and DP. */
@@ -372,6 +479,26 @@ public final class ScantkLowMq {
         }
         final GenotypesContext gs = GenotypesContext.create(annotatedCall.getNSamples());
         for (final Genotype g : annotatedCall.getGenotypes()) {
+            if (ScantkPairs.ON) {
+                // one per pair across both read sets: the call's (already once-per-pair) AD plus what the
+                // lower-MAPQ reads add to the calling-MAPQ reads' once-per-pair counts
+                final List<ScantkPairs.Fr> hi = ScantkPairs.high(g.getSampleName());
+                final List<ScantkPairs.Fr> un = new ArrayList<>(hi);
+                un.addAll(ScantkPairs.best(sub, g.getSampleName()));
+                final int n = callAlleles.size();
+                final int[] bh = ScantkPairs.count(hi, callAlleles, true), bu = ScantkPairs.count(un, callAlleles, true);
+                final int[] ad = g.hasAD() && g.getAD().length == n ? g.getAD() : new int[n];
+                final List<Integer> mm = new ArrayList<>(n);
+                int low = 0;
+                for (int i = 0; i < n; i++) {
+                    final int c = bu[i] - bh[i];
+                    low += c;
+                    mm.add(ad[i] + c);
+                }
+                final int dp = g.hasDP() ? g.getDP() : Arrays.stream(ad).sum();
+                gs.add(new GenotypeBuilder(g).attribute(s.cfg.adKey, mm).attribute(s.cfg.dpKey, dp + low).make());
+                continue;
+            }
             final Map<Allele, Integer> counts = new HashMap<>();
             for (final AlleleLikelihoods<GATKRead, Allele>.BestAllele ba : sub.bestAllelesBreakingTies(g.getSampleName())) {
                 if (ba.isInformative()) {

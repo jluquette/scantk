@@ -53,6 +53,8 @@ fn mode_args(cfg: &Cfg) -> R<Vec<String>> {
     // EXPERIMENT (ireads-experiments.md section 29): SCANTK_COLLATE_BULK_SUB=1 has combine report the bulk's
     // counts at indel-interval loci it emits no record for (locus metrics bulk_*_after; read by the bulk SNV rule)
     if std::env::var("SCANTK_COLLATE_BULK_SUB").map(|v| v == "1").unwrap_or(false) { out.push("--bulk-subthreshold-counts".into()); }
+    // SCANTK_COLLATE_PAIR_ONCE=1 (off by default): combine counts overlapping mates of a pair once
+    if std::env::var("SCANTK_COLLATE_PAIR_ONCE").map(|v| v == "1").unwrap_or(false) { out.push("--count-pairs-once".into()); }
     Ok(out)
 }
 

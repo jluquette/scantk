@@ -2,6 +2,7 @@
 #ifndef SCANTK_GVCF_PILE_H
 #define SCANTK_GVCF_PILE_H
 
+#include <stdint.h>
 #include <htslib/faidx.h>
 #include <htslib/hts.h>
 #include <htslib/kstring.h>
@@ -68,5 +69,14 @@ char *ref_seq(faidx_t *fai, const char *chrom, long long beg0, long long end0); 
 int add_indel(trig_t *t, long long anchor, const char *ref, const char *alt);
 /* Add one read (already filtered) to a position's counts: anchors pos-1 and pos. */
 int pile_read(faidx_t *fai, const char *tool, const char *chrom, const bam1_t *b, trig_t *t);
+
+/* One count per read pair (gvcf_pile.c): per site, the pending first mates. */
+typedef struct { long long anchor; char *ref, *alt; } cind_t;
+typedef struct { uint64_t h; int q; int cnt[4], iref[2]; int nind; cind_t *ind; } contrib_t;
+typedef struct { contrib_t *v; size_t n, m; } pend_t;
+uint64_t qhash(const char *s);
+void pend_free(pend_t *p);
+/* pile_read, but a read's mate (same name) adds to a site only once; free pd when the site is done. */
+int pile_pair(faidx_t *fai, const char *tool, const char *chrom, const bam1_t *b, trig_t *t, pend_t *pd);
 
 #endif

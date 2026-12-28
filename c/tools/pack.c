@@ -69,6 +69,7 @@ typedef struct {
     /* from the worker */
     trigs_t T;
     char **pv;              /* per position: the GVCF's call at pos-1 ("REF\tALTS"), or NULL */
+    pend_t *pd;             /* --count-pairs-once: per position, first mates pending (main thread) */
     int done, err;
     /* main thread */
     int piled;
@@ -77,7 +78,7 @@ typedef struct {
 typedef struct {
     job_t *J; int nj;
     int *tid2job, ntid;
-    int pmin, partial, ahead, remove_gvcfs;
+    int pmin, partial, ahead, remove_gvcfs, pairs_once;
     /* workers */
     pthread_mutex_t mu; pthread_cond_t cv;
     int next, cur, stop;
@@ -116,6 +117,9 @@ static void usage(FILE *f)
         "      --pileup-min-alt INT positions with at least this many <NON_REF> reads are piled up,\n"
         "                           and alleles with at least this many reads are kept [2]\n"
         "      --partial            do not require whole chromosomes (for tests)\n"
+        "      --count-pairs-once   evidence counts: overlapping mates of a read pair count once at a\n"
+        "                           position (same allele: once; different: the higher base quality;\n"
+        "                           a tie: neither) [off: every read counts, as classic SCAN2]\n"
         "      --remove-gvcfs       after the CREV is in place, check that its copy of each GVCF and\n"
         "                           index matches the file byte for byte, then delete the originals\n"
         "                           (nothing is deleted if pack fails or any copy differs)\n");
@@ -371,8 +375,9 @@ static int finish_job(pack_t *P, int k)
     for (size_t ti = 0; ti < T->n; ti++) {
         for (int q = 0; q < T->v[ti].nind; q++) { free(T->v[ti].ind[q].ref); free(T->v[ti].ind[q].alt); }
         free(T->v[ti].ind); free(j->pv[ti]);
+        if (j->pd) pend_free(&j->pd[ti]);
     }
-    free(T->v); free(j->pv); T->v = NULL; j->pv = NULL; T->n = T->m = 0;
+    free(T->v); free(j->pv); free(j->pd); T->v = NULL; j->pv = NULL; j->pd = NULL; T->n = T->m = 0;
     j->piled = 1;
     return ret;
 }
@@ -406,9 +411,13 @@ static int on_read(void *ctx, const sam_hdr_t *hdr, const bam1_t *b)
     trigs_t *T = &P->J[k].T;
     long long rs = b->core.pos, re = bam_endpos(b);   /* [rs, re), 0-based */
     /* positions whose anchors (pos-2, pos-1, 0-based) overlap the read: pos in [rs+1, re+1] */
-    while (P->lo < T->n && T->v[P->lo].pos < rs + 1) P->lo++;
-    for (size_t i = P->lo; i < T->n && T->v[i].pos <= re + 1; i++)
-        if (pile_read(P->fai, TOOL, P->J[k].chrom, b, &T->v[i]) < 0) return -1;
+    job_t *j = &P->J[k];
+    if (P->pairs_once && !j->pd && T->n && !(j->pd = calloc(T->n, sizeof *j->pd))) { tool_err(TOOL, "out of memory"); return -1; }
+    while (P->lo < T->n && T->v[P->lo].pos < rs + 1) { if (j->pd) pend_free(&j->pd[P->lo]); P->lo++; }
+    for (size_t i = P->lo; i < T->n && T->v[i].pos <= re + 1; i++) {
+        if (j->pd) { if (pile_pair(P->fai, TOOL, j->chrom, b, &T->v[i], &j->pd[i]) < 0) return -1; }
+        else if (pile_read(P->fai, TOOL, j->chrom, b, &T->v[i]) < 0) return -1;
+    }
     return 0;
 }
 
@@ -422,7 +431,8 @@ static int on_done(void *ctx, const sam_hdr_t *hdr, kstring_t *m)
     tbx_conf_t conf = tbx_conf_vcf;
     conf.preset = TBX_GENERIC; conf.sc = 1; conf.bc = 2; conf.ec = 2; conf.meta_char = '#'; conf.line_skip = 0;
     if (tbx_index_build(P->ev_path, 0, &conf) < 0) { tool_err(TOOL, "cannot index %s", P->ev_path); return -1; }
-    ksprintf(m, "  \"pack\": {\"pileup_min_alt\": %d, \"whole_chromosomes\": %s, \"gvcfs\": {", P->pmin, P->partial ? "false" : "true");
+    ksprintf(m, "  \"pack\": {\"pileup_min_alt\": %d, \"whole_chromosomes\": %s, %s\"gvcfs\": {", P->pmin, P->partial ? "false" : "true",
+             P->pairs_once ? "\"count_pairs_once\": true, " : "");
     for (int k = 0; k < P->nj; k++) {
         ksprintf(m, "%s\"%s\": [", k ? ", " : "", P->J[k].chrom);
         for (int q = 0; q < P->J[k].nparts; q++) ksprintf(m, "%s\"hc/%s\"", q ? ", " : "", base_name(P->J[k].parts[q].path));
@@ -463,12 +473,12 @@ static int add_members(void *ctx, crev_zip *z)
 
 int pack_main(int argc, char **argv)
 {
-    enum { OPT_PMIN = 1, OPT_PARTIAL, OPT_REMOVE };   /* -b: --bulk */
+    enum { OPT_PMIN = 1, OPT_PARTIAL, OPT_REMOVE, OPT_PAIRS };   /* -b: --bulk */
     static const struct option lopts[] = {
         {"reference", required_argument, NULL, 'T'}, {"gvcf", required_argument, NULL, 'g'},
         {"output", required_argument, NULL, 'o'}, {"threads", required_argument, NULL, '@'},
         {"scheme", required_argument, NULL, 's'}, {"pileup-min-alt", required_argument, NULL, OPT_PMIN},
-        {"partial", no_argument, NULL, OPT_PARTIAL},
+        {"partial", no_argument, NULL, OPT_PARTIAL}, {"count-pairs-once", no_argument, NULL, OPT_PAIRS},
         {"remove-gvcfs", no_argument, NULL, OPT_REMOVE}, {"bulk", required_argument, NULL, 'b'}, {"help", no_argument, NULL, 'h'}, {NULL, 0, NULL, 0}
     };
     const char *ref = NULL, *out = NULL;
@@ -493,6 +503,7 @@ int pack_main(int argc, char **argv)
             break;
         case OPT_PMIN: P.pmin = atoi(optarg); if (P.pmin < 1) { tool_err(TOOL, "--pileup-min-alt must be at least 1"); return 2; } break;
         case OPT_PARTIAL: P.partial = 1; break;
+        case OPT_PAIRS: P.pairs_once = 1; break;
         case OPT_REMOVE: P.remove_gvcfs = 1; break;
         case 'h': usage(stdout); free(P.gvcf_paths); free(P.bulks); return 0;
         default: usage(stderr); free(P.gvcf_paths); free(P.bulks); return 2;
@@ -619,8 +630,9 @@ int pack_main(int argc, char **argv)
         for (size_t ti = 0; ti < j->T.n; ti++) {
             for (int q = 0; q < j->T.v[ti].nind; q++) { free(j->T.v[ti].ind[q].ref); free(j->T.v[ti].ind[q].alt); }
             free(j->T.v[ti].ind); free(j->pv[ti]);
+            if (j->pd) pend_free(&j->pd[ti]);
         }
-        free(j->T.v); free(j->pv); free(j->parts); free(j->chrom);
+        free(j->T.v); free(j->pv); free(j->pd); free(j->parts); free(j->chrom);
     }
     if (P.noise_path) unlink(P.noise_path);
     if (P.germ_path) unlink(P.germ_path);

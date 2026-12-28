@@ -5,7 +5,8 @@
 #      at the sites its evidence table gave (src 2 in the normal file) equal the evidence table:
 #      the two use the same pileup rules.
 # Usage: check_targeted.sh NORMAL.collate ALL_TARGETED.collate REF.fa NAME=CREV ...
-# SCANTK: the scantk command (default: scantk on PATH).
+# SCANTK: the scantk command (default: scantk on PATH). COUNT_CIGARS_ARGS: extra count-cigars options
+# (--count-pairs-once for a SCANTK_COLLATE_PAIR_ONCE=1 file).
 set -euo pipefail
 SCANTK=${SCANTK:-$(cd "$(dirname "$0")/../.." && pwd)/bin/scantk}
 [ $# -ge 4 ] || { echo "usage: check_targeted.sh NORMAL.collate ALL_TARGETED.collate REF.fa NAME=CREV ..." >&2; exit 2; }
@@ -16,7 +17,7 @@ bgzip -c "$W/sites.tab" > "$W/sites.tab.gz" && tabix -s1 -b2 -e2 "$W/sites.tab.g
 cig=0 ev=0
 for spec in "$@"; do
     name=${spec%%=*} crev=${spec#*=}
-    "$SCANTK" count-cigars -T "$ref" "$("$SCANTK" crev url "$crev")" "$W/sites.tab.gz" "$W/cc.$name" >/dev/null
+    "$SCANTK" count-cigars ${COUNT_CIGARS_ARGS:-} -T "$ref" "$("$SCANTK" crev url "$crev")" "$W/sites.tab.gz" "$W/cc.$name" >/dev/null
     # collate's block: one row per site (several alleles may share a position; their CIGAR counts are equal)
     "$SCANTK" collate view --sample "$name" "$cf" | awk -F'\t' '!/^#/ {print $1 "\t" $2 "\t" $12 "\t" $13 "\t" $14 "\t" $15 "\t" $16}' | uniq > "$W/cg.$name"
     [ "$(cut -f1,2 "$W/cg.$name" | uniq -d | wc -l)" -eq 0 ] || { echo "check_targeted: $name: alleles at one position have different CIGAR counts"; exit 1; }

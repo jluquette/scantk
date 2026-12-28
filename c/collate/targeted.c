@@ -13,6 +13,8 @@
  * CIGAR counts follow scantk count-cigars (SCAN2's count_cigars.py) exactly: reads with MAPQ >= 60
  * and none of duplicate, QC-fail, secondary or supplementary, overlapping the 0-based interval
  * [pos, pos + 1) where pos is the site's (1-based) position; operations counted, not lengths.
+ * SCANTK_COLLATE_PAIR_ONCE=1 (off by default): one count per read pair, for alleles (gvcf_pile.c, pile_pair)
+ * and CIGAR counts (the first mate seen at a site counts; its mate does not).
  */
 #define _POSIX_C_SOURCE 200809L
 #include <stdarg.h>
@@ -28,6 +30,17 @@
 #include "../tools/gvcf_pile.h"
 
 #define NA UINT32_MAX
+
+/* CIGAR counts, one per pair: per site, the names (hashes) of first mates already counted. */
+typedef struct { uint64_t *h; size_t n, m; } hset_t;
+static int hset_take(hset_t *s, uint64_t h)   /* 1: h was there (removed); 0: added */
+{
+    for (size_t i = 0; i < s->n; i++) if (s->h[i] == h) { s->h[i] = s->h[--s->n]; return 1; }
+    if (s->n == s->m) { s->m = s->m ? 2 * s->m : 8; s->h = realloc(s->h, s->m * sizeof *s->h); }
+    s->h[s->n++] = h;
+    return 0;
+}
+static void hset_free(hset_t *s) { free(s->h); s->h = NULL; s->n = s->m = 0; }
 enum { O_DP, O_DP1, O_REF, O_ALT, O_REF1, O_ALT1, O_CM, O_CID, O_CHS, O_COTHER, O_CDP, NOUT };
 
 static _Thread_local char g_err[1024];
@@ -80,102 +93,6 @@ static void resolve(const trig_t *t, const char *ref, const char *alt, uint32_t 
 }
 
 
-/* ---- EXPERIMENT (SCANTK_COLLATE_PAIR_ONCE=1; ireads-experiments.md section 29): one count per read pair.
- * At each site, a read whose mate is mapped to the same contig keeps what it added (its contribution).
- * When its mate adds to the same site: the same contribution is not counted again; a different one
- * keeps the mate with the higher base quality at the site, and neither on a tie. */
-typedef struct { long long anchor; char *ref, *alt; } cind_t;
-typedef struct { uint64_t h; int q; int cnt[4], iref[2]; int nind; cind_t *ind; } contrib_t;
-typedef struct { contrib_t *v; size_t n, m; } pend_t;
-
-static uint64_t qhash(const char *s)
-{
-    uint64_t h = 1469598103934665603ULL;
-    for (; *s; s++) { h ^= (unsigned char)*s; h *= 1099511628211ULL; }
-    return h;
-}
-
-static void contrib_free(contrib_t *c)
-{
-    for (int j = 0; j < c->nind; j++) { free(c->ind[j].ref); free(c->ind[j].alt); }
-    free(c->ind); c->ind = NULL; c->nind = 0;
-}
-
-static void pend_free(pend_t *p)
-{
-    if (!p) return;
-    for (size_t i = 0; i < p->n; i++) contrib_free(&p->v[i]);
-    free(p->v); p->v = NULL; p->n = p->m = 0;
-}
-
-/* Base quality at 0-based reference position rp, or -1 if the read has no base there. */
-static int qual_at(const bam1_t *b, long long rp)
-{
-    const uint32_t *cig = bam_get_cigar(b);
-    long long r = b->core.pos, q = 0;
-    for (uint32_t k = 0; k < b->core.n_cigar; k++) {
-        int op = bam_cigar_op(cig[k]); long long L = bam_cigar_oplen(cig[k]);
-        if (op == BAM_CMATCH || op == BAM_CEQUAL || op == BAM_CDIFF) {
-            if (rp >= r && rp < r + L) return bam_get_qual(b)[q + (rp - r)];
-            r += L; q += L;
-        } else if (op == BAM_CINS || op == BAM_CSOFT_CLIP) q += L;
-        else if (op == BAM_CDEL || op == BAM_CREF_SKIP) { if (rp >= r && rp < r + L) return -1; r += L; }
-    }
-    return -1;
-}
-
-static int contrib_same(const contrib_t *a, const contrib_t *b)
-{
-    for (int i = 0; i < 4; i++) if (a->cnt[i] != b->cnt[i]) return 0;
-    if (a->iref[0] != b->iref[0] || a->iref[1] != b->iref[1] || a->nind != b->nind) return 0;
-    for (int j = 0; j < a->nind; j++)
-        if (a->ind[j].anchor != b->ind[j].anchor || strcmp(a->ind[j].ref, b->ind[j].ref) || strcmp(a->ind[j].alt, b->ind[j].alt)) return 0;
-    return 1;
-}
-
-/* Add (sign 1) or remove (sign -1) a contribution from a site's counts. */
-static void contrib_apply(trig_t *t, const contrib_t *c, int sign)
-{
-    for (int i = 0; i < 4; i++) t->cnt[i] += sign * c->cnt[i];
-    t->iref[0] += sign * c->iref[0]; t->iref[1] += sign * c->iref[1];
-    for (int j = 0; j < c->nind; j++) {
-        if (sign > 0) { add_indel(t, c->ind[j].anchor, c->ind[j].ref, c->ind[j].alt); continue; }
-        for (int k = 0; k < t->nind; k++)
-            if (t->ind[k].anchor == c->ind[j].anchor && strcmp(t->ind[k].ref, c->ind[j].ref) == 0 && strcmp(t->ind[k].alt, c->ind[j].alt) == 0) { t->ind[k].n--; break; }
-    }
-}
-
-/* pile_read with one count per pair (see above). */
-static int pile_pair(faidx_t *fai, const char *chrom, const bam1_t *b, trig_t *t, pend_t *pd)
-{
-    uint16_t f = b->core.flag;
-    if (!(f & BAM_FPAIRED) || (f & BAM_FMUNMAP) || b->core.mtid != b->core.tid) return pile_read(fai, "collate", chrom, b, t);
-    trig_t s; memset(&s, 0, sizeof s); s.pos = t->pos; s.refb = t->refb;
-    if (pile_read(fai, "collate", chrom, b, &s) < 0) { for (int j = 0; j < s.nind; j++) { free(s.ind[j].ref); free(s.ind[j].alt); } free(s.ind); return -1; }
-    contrib_t c; memset(&c, 0, sizeof c);
-    memcpy(c.cnt, s.cnt, sizeof c.cnt); memcpy(c.iref, s.iref, sizeof c.iref);
-    c.nind = s.nind; c.ind = s.nind ? calloc(s.nind, sizeof *c.ind) : NULL;
-    for (int j = 0; j < s.nind; j++) { c.ind[j].anchor = s.ind[j].anchor; c.ind[j].ref = s.ind[j].ref; c.ind[j].alt = s.ind[j].alt; }
-    free(s.ind);
-    c.h = qhash(bam_get_qname(b)); c.q = qual_at(b, t->pos - 1);
-    size_t k = 0;
-    while (k < pd->n && pd->v[k].h != c.h) k++;
-    if (k == pd->n) {   /* first of the pair here: count it, remember it */
-        contrib_apply(t, &c, 1);
-        if (pd->n == pd->m) { pd->m = pd->m ? 2 * pd->m : 8; pd->v = realloc(pd->v, pd->m * sizeof *pd->v); }
-        pd->v[pd->n++] = c;
-        return 0;
-    }
-    contrib_t *e = &pd->v[k];
-    if (!contrib_same(&c, e)) {
-        if (c.q > e->q) { contrib_apply(t, e, -1); contrib_apply(t, &c, 1); }
-        else if (c.q == e->q) contrib_apply(t, e, -1);
-    }
-    contrib_free(&c); contrib_free(e);
-    pd->v[k] = pd->v[--pd->n];
-    return 0;
-}
-
 /* n sites sorted by pos (1-based; several alleles may share a position); out has NOUT values per
  * site (NA = UINT32_MAX). reads: an htslib URL with its index (##idx##). Returns 0, or -1 with a
  * message in err. */
@@ -190,6 +107,7 @@ int sk_targeted(const char *reads, const char *refpath, const char *chrom, size_
     trig_t *t60 = NULL, *t1 = NULL;
     long long (*cg)[5] = NULL;
     pend_t *p60 = NULL, *p1 = NULL;
+    hset_t *hc = NULL;
     const char *po = getenv("SCANTK_COLLATE_PAIR_ONCE");
     int pair_once = po && strcmp(po, "1") == 0;
     g_err[0] = 0;
@@ -200,7 +118,7 @@ int sk_targeted(const char *reads, const char *refpath, const char *chrom, size_
     u = malloc(n * sizeof *u);
     for (size_t i = 0; i < n; i++) if (nu == 0 || u[nu - 1] != pos[i]) u[nu++] = pos[i];
     t60 = calloc(nu, sizeof *t60); t1 = calloc(nu, sizeof *t1); cg = calloc(nu, sizeof *cg);
-    if (pair_once) { p60 = calloc(nu, sizeof *p60); p1 = calloc(nu, sizeof *p1); }
+    if (pair_once) { p60 = calloc(nu, sizeof *p60); p1 = calloc(nu, sizeof *p1); hc = calloc(nu, sizeof *hc); }
     if (!(fai = fai_load(refpath))) { snprintf(g_err, sizeof g_err, "cannot load the reference %s", refpath); goto done; }
     for (size_t i = 0; i < nu; i++) {
         char *s = ref_seq(fai, chrom, (long long)u[i] - 1, (long long)u[i] - 1);
@@ -225,11 +143,13 @@ int sk_targeted(const char *reads, const char *refpath, const char *chrom, size_
         int q = b->core.qual;
         if (q < 1) continue;
         long long rs = b->core.pos, re = bam_endpos(b);   /* [rs, re), 0-based */
-        while (lo < nu && (long long)u[lo] < rs) { if (pair_once) { pend_free(&p60[lo]); pend_free(&p1[lo]); } lo++; }
+        while (lo < nu && (long long)u[lo] < rs) { if (pair_once) { pend_free(&p60[lo]); pend_free(&p1[lo]); hset_free(&hc[lo]); } lo++; }
         const uint32_t *cig = bam_get_cigar(b);
+        int mated = pair_once && (f & BAM_FPAIRED) && !(f & BAM_FMUNMAP) && b->core.mtid == b->core.tid;
+        uint64_t qh = mated ? qhash(bam_get_qname(b)) : 0;
         for (size_t i = lo; i < nu && (long long)u[i] <= re + 1; i++) {
             long long p = u[i];
-            if (q >= 60 && p < re) {   /* count-cigars: overlaps [p, p + 1) */
+            if (q >= 60 && p < re && !(mated && hset_take(&hc[i], qh))) {   /* count-cigars: overlaps [p, p + 1) */
                 for (uint32_t k = 0; k < b->core.n_cigar; k++) {
                     int op = bam_cigar_op(cig[k]);
                     if (op == BAM_CMATCH) cg[i][0]++;
@@ -242,8 +162,8 @@ int sk_targeted(const char *reads, const char *refpath, const char *chrom, size_
             if (f & BAM_FUNMAP) continue;
             if (p >= rs + 1) {   /* pile_read's anchors overlap the read */
                 if (pair_once) {
-                    if (q >= 60 && pile_pair(fai, chrom, b, &t60[i], &p60[i]) < 0) goto done;
-                    if (pile_pair(fai, chrom, b, &t1[i], &p1[i]) < 0) goto done;
+                    if (q >= 60 && pile_pair(fai, "collate", chrom, b, &t60[i], &p60[i]) < 0) goto done;
+                    if (pile_pair(fai, "collate", chrom, b, &t1[i], &p1[i]) < 0) goto done;
                 } else {
                     if (q >= 60 && pile_read(fai, "collate", chrom, b, &t60[i]) < 0) goto done;
                     if (pile_read(fai, "collate", chrom, b, &t1[i]) < 0) goto done;
@@ -272,6 +192,7 @@ int sk_targeted(const char *reads, const char *refpath, const char *chrom, size_
     free_trigs(t60, nu); free_trigs(t1, nu);
     if (p60) { for (size_t i = 0; i < nu; i++) pend_free(&p60[i]); free(p60); }
     if (p1) { for (size_t i = 0; i < nu; i++) pend_free(&p1[i]); free(p1); }
+    if (hc) { for (size_t i = 0; i < nu; i++) hset_free(&hc[i]); free(hc); }
     free(cg); free(u);
     return ret;
 }

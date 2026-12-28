@@ -2301,3 +2301,43 @@ stored, never re-derived from W (rerunning hc for every panel cell on every use 
 - Decisions taken while Joe was away: Lodato 1b per-cell runs have no --bulk; one shared all-sample joint
   run is the classic panel for each donor; queued an Umbreit scaling test (I-reads joint at 10/21/41
   cells) and Lodato 1b over the whole of chr22 after the 10 Mb run.
+
+## 2026-12-27 (Joe away 8-10 h): one count per read pair, everywhere, off by default
+
+Joe: fix the double counting of overlapping mates everywhere it affects counts, off by default (it moves us away
+from classic, but is correct: alt=1 is likely noise, alt=2 much rarer). CIGAR counts too.
+- One switch per tool, all off by default: `scantk hc --count-pairs-once` (needs --call-mmq), `scantk bulk
+  --count-pairs-once` (passes to hc), `scantk pack --count-pairs-once`, `scantk combine --count-pairs-once`;
+  collate `SCANTK_COLLATE_PAIR_ONCE=1` (targeted pass alleles and CIGAR counts + combine). Pipeline option: not yet.
+- C (gvcf_pile.c pile_pair, shared by pack and targeted.c): read-name hash per site (Joe's suggestion): the mate's
+  same contribution is not counted again; a different one keeps the higher base quality, neither on a tie.
+  CIGAR counts: the first mate at a site counts, its mate does not.
+- Java (ScantkPairs; hooks in the shadowed HaplotypeCallerGenotypingEngine and ScantkLowMq): no read trimming.
+  Variant records: per-read best alleles grouped by name (same allele once; different: higher likelihood margin;
+  tie: neither); the engine's AD/DP corrected by (every read - once per pair) computed from its own annotation
+  likelihoods. Reference records: the reference model's pileup with each pair's bases made one. AD_MMQ1/DP_MMQ1:
+  once per pair across both MAPQ sets. Self-check: every-read recomputation equals the engine's AD in 757/757 and
+  663/663 variant records and ~499k/499k reference records (500 kb, bulk and one cell), 340/340 in combine.
+- Default off is byte-identical (hc GVCF, I reads, collate region output vs the previous build).
+- Decided while away: removed section 29's bulk ref-block swap in collate (with hc counting once, the GVCF counts
+  are already right); combine --bulk-subthreshold-counts doc corrected (it changes output records).
+- Running: chr22 test runs/exact250/pairs (all 39 samples' hc/bulk/pack with the switch, collate colIgPP);
+  chr1 three-step pipeline for 4643 (runs/lodato_chr1/three_step_4643; pair rule off; no panel: the pipeline
+  has none yet).
+
+### 2026-12-27 midday (Joe away): chr1 classic done, pair test done
+- chr22 pair test (runs/exact250/pairs, colIgPP) finished; results in ireads-experiments.md section 30.
+- chr1 classic call_mutations finished for 1465 (16 cells), 4638 (10), 4643 (10): every scan2_object.rda written.
+  Only `call_mutations_benchmarks` fails: collect_benchmarks.sh needs `shyaml`, and ~/.local/bin/shyaml points at
+  /usr/bin/python, which lacks the module (no env has it). Not installed (download needs Joe's OK). CPU from sacct
+  instead (all steps of every SLURM job in run+resume+resume2 logs, failed/OOM attempts included):
+  1465 1,133,379 s; 4638 960,032 s; 4643 993,431 s.
+- chr1 three-step 4643: scantk bulk chr1 done (8,966 CPU s); 10 hc jobs running.
+- chr1 three-step 4643 done (ireads-experiments.md section 31). gather was OOM-killed at the 2000 MB rule default
+  (Eagle whole chr1, peak 5.2 GB); resumed with tools/lodato_chr1_threestep_resume.sh (gather 24000 MB). To do:
+  raise three_step_collate_gather mem_mb (8000?) after Joe agrees. Indels: no passes because csf.test is NA
+  without a panel.
+- Pipeline: `scan2 config --three-step-count-pairs-once` (config three_step_count_pairs_once, default false) adds
+  --count-pairs-once to scantk bulk/hc/pack and SCANTK_COLLATE_PAIR_ONCE=1 to collate region. Dry runs (off/on,
+  chr1 4643 config) show the flags only when on. Also raised three_step_collate_gather mem_mb 2000 → 8000 (Eagle
+  whole chr1 peaked at 5.2 GB). Not yet run for real with the option on.

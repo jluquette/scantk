@@ -275,8 +275,14 @@ public final class ScantkCombine extends GATKTool {
     @Argument(fullName = "bulk-subthreshold-counts",
               doc = "Experimental (ireads-experiments.md section 29): the indel stage also reports calls below "
                     + "--indel-min-qual, and each --always-sample sample's AD at their alleles goes to --locus-metrics "
-                    + "(bulk_*_after) for loci inside indel intervals. Output records are unchanged", optional = true)
+                    + "(bulk_*_after) for loci inside indel intervals. Changes output records too: calling at confidence 0 keeps alleles HC "
+                    + "would trim, which changes other samples' counts at those sites (section 29)", optional = true)
     public boolean bulkSubthresholdCounts = false;
+
+    @Argument(fullName = "count-pairs-once",
+              doc = "AD and DP (and AD_MMQn/DP_MMQn) count the two mates of an overlapping read pair once (as scantk hc "
+                    + "--count-pairs-once). Default off: every read counts, as GATK and classic SCAN2", optional = true)
+    public boolean countPairsOnce = false;
 
     /** HaplotypeCaller arguments of the indel stage. */
     private String indelHcExtra() {
@@ -2734,6 +2740,9 @@ public final class ScantkCombine extends GATKTool {
 
     @Override
     public void traverse() {
+        if (countPairsOnce) {
+            org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkPairs.ON = true;
+        }
         if (gvcfs.isEmpty()) {
             throw new UserException.BadInput("give each cell's GVCF with --gvcf");
         }
@@ -3006,6 +3015,9 @@ public final class ScantkCombine extends GATKTool {
         if (lowMmq != null) {
             logger.info("scantk combine: " + org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkLowMq.adKey(lowMmq) + ": " + org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkLowMq.summary()
                     + "; GVCF-genotyped records without (allele mismatch) " + lowMismatch);
+            if (countPairsOnce) {
+                logger.info("scantk combine: --count-pairs-once: " + org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkPairs.summary());
+            }
         }
         if (screenRefGq > 0) {
             logger.info(String.format("scantk combine: cell-regions screened out of joint genotyping %d of %d",
