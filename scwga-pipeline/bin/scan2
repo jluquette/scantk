@@ -42,6 +42,7 @@ scan2_param_defaults = {
     'three_step_region_mb': 10,   # --pipeline three_step: collate region size
     'three_step_test_region': None,   # tests only: hc, pack and collate on CHROM:START-END
     'three_step_keep_gvcfs': False,   # --pipeline three_step: keep each cell's hc GVCFs after pack copies them into its CREV
+    'three_step_hc_chunk_mb': 10,   # --pipeline three_step: scantk hc job size (canonical pieces from 1 on each chromosome); 0 = whole chromosomes
     'three_step_count_pairs_once': False,   # --pipeline three_step: overlapping mates count once (hc, bulk, pack, collate)
     'crev': False,          # make CREV files; depth, binned counts and CIGAR counts read them
     'hc_input': 'bam',      # what scantk hc reads: bam or crev
@@ -1247,6 +1248,10 @@ if __name__ == "__main__":
     config_parser.add_argument('--three-step-keep-gvcfs', action='store_true', default=None,
         help='--pipeline three_step: keep each cell\'s scantk hc GVCFs after scantk pack has copied '
              'them into the cell\'s CREV (by default they are deleted then: the CREV holds the same bytes).')
+    config_parser.add_argument('--three-step-hc-chunk-mb', type=int, default=None, metavar='INT',
+        help='--pipeline three_step: run scantk hc as one job per INT Mb piece of each chromosome (pieces '
+             'start at 1 on every chromosome, so every run uses the same pieces), then join the GVCFs; '
+             '0 = one job per whole chromosome. [10]')
     config_parser.add_argument('--three-step-count-pairs-once', action='store_true', default=None,
         help='--pipeline three_step: count the two mates of an overlapping read pair once in every '
              'read count (scantk hc, bulk, pack and collate --count-pairs-once). Correct, but moves counts '

@@ -23,6 +23,9 @@
 import os
 
 TS = "three_step"
+
+wildcard_constraints:
+    chunk="[0-9]+"
 TS_REGION_BP = int(config.get('three_step_region_mb', 10)) * 1000000
 
 
@@ -56,6 +59,26 @@ def ts_regions(chrom):
 
 def ts_region_names(chrom):
     return [ "{:04d}".format(i) for i in range(len(ts_regions(chrom))) ]
+
+
+# scantk hc runs as one job per chunk (config three_step_hc_chunk_mb, default 10: the canonical pieces
+# CHROM:1-10000000, CHROM:10000001-20000000, ... of every run, so chunk-edge effects are the same across
+# runs; scan2/tools/chunks/hs37d5.10mb.txt lists them). 0 = one job per whole chromosome. The chunks'
+# GVCFs are concatenated per chromosome; the bulk's become scantk bulk --gvcf.
+TS_HC_CHUNK_BP = int(config.get('three_step_hc_chunk_mb', 10)) * 1000000
+
+
+def ts_hc_chunks(chrom):
+    if TS_TEST is not None:
+        return [ TS_TEST ]
+    if TS_HC_CHUNK_BP <= 0:
+        return [ str(chrom) ]
+    n = TS_LENGTHS[str(chrom)]
+    return [ "{}:{}-{}".format(chrom, s, min(s + TS_HC_CHUNK_BP - 1, n)) for s in range(1, n + 1, TS_HC_CHUNK_BP) ]
+
+
+def ts_hc_chunk_names(chrom):
+    return [ "{:03d}".format(i) for i in range(len(ts_hc_chunks(chrom))) ]
 
 
 def ts_gvcf_out(path):
@@ -103,9 +126,14 @@ rule three_step_bulk:
         ref=config['ref'],
         dbsnp=config['dbsnp'],
         eagle_ref=lambda wildcards: ts_eagle_ref(wildcards.chr),
-        genmap=config['eagle_genmap']
+        genmap=config['eagle_genmap'],
+        gvcf=lambda wildcards: [ TS + "/bulk/hc/" + wildcards.chr + ".g.vcf.gz" ] if TS_HC_CHUNK_BP > 0 and TS_TEST is None else [],
+        # the index too: both are temp() outputs of the join, kept until this rule has read them
+        gvcf_tbi=lambda wildcards: [ TS + "/bulk/hc/" + wildcards.chr + ".g.vcf.gz.tbi" ] if TS_HC_CHUNK_BP > 0 and TS_TEST is None else []
     output:
         done=touch(TS + "/bulk/{chr}.done")
+    params:
+        gvcf=lambda wildcards, input: ('--gvcf ' + input.gvcf[0]) if len(input.gvcf) > 0 else ''
     log:
         TS + "/bulk/{chr}.log"
     benchmark:
@@ -115,13 +143,55 @@ rule three_step_bulk:
         mem_mb=6000
     shell:
         """
-        scantk bulk -R {input.ref} -I {input.bam} --crev {input.crev} -L {wildcards.chr} \
+        scantk bulk -R {input.ref} -I {input.bam} --crev {input.crev} -L {wildcards.chr} {params.gvcf} \
             --dbsnp {input.dbsnp} --eagle-ref {input.eagle_ref} --genetic-map {input.genmap} \
             --wait 3600 {TS_PAIRS} --java-options "-Xmx$(({resources.mem_mb} - 1500))M" >& {log}
         """
 
 
-rule three_step_hc:
+# The bulk's scantk hc in chunks (as scantk bulk's own hc: same arguments, no --bulk); joined, it is
+# scantk bulk's --gvcf.
+rule three_step_bulk_hc_chunk:
+    input:
+        bam=config['bulk_bam'],
+        ref=config['ref'],
+        dbsnp=config['dbsnp']
+    output:
+        gvcf=temp(TS + "/bulk/hc/{chr}.chunk{chunk}.g.vcf.gz"),
+        tbi=temp(TS + "/bulk/hc/{chr}.chunk{chunk}.g.vcf.gz.tbi")
+    params:
+        L=lambda wildcards: ts_hc_chunks(wildcards.chr)[int(wildcards.chunk)]
+    log:
+        TS + "/bulk/hc/{chr}.chunk{chunk}.log"
+    benchmark:
+        TS + "/bulk/hc/{chr}.chunk{chunk}.benchmark.txt"
+    threads: 1
+    resources:
+        mem_mb=4500
+    shell:
+        """
+        scantk hc --java-options "-Xmx$(({resources.mem_mb} - 1500))M" -R {input.ref} -I {input.bam} \
+            --dbsnp {input.dbsnp} {TS_HC_ARGS} {TS_PAIRS} -L {params.L} -O {output.gvcf} >& {log}
+        """
+
+
+rule three_step_bulk_hc_join:
+    input:
+        gvcfs=lambda wildcards: expand(TS + "/bulk/hc/{chr}.chunk{chunk}.g.vcf.gz", chr=wildcards.chr,
+            chunk=ts_hc_chunk_names(wildcards.chr)),
+        tbis=lambda wildcards: expand(TS + "/bulk/hc/{chr}.chunk{chunk}.g.vcf.gz.tbi", chr=wildcards.chr,
+            chunk=ts_hc_chunk_names(wildcards.chr))
+    output:
+        gvcf=temp(TS + "/bulk/hc/{chr}.g.vcf.gz"),
+        tbi=temp(TS + "/bulk/hc/{chr}.g.vcf.gz.tbi")
+    threads: 1
+    resources:
+        mem_mb=2000
+    shell:
+        "bcftools concat -Oz -o {output.gvcf} {input.gvcfs} && tabix -f -p vcf {output.gvcf}"
+
+
+rule three_step_hc_chunk:
     input:
         bam=lambda wildcards: config['sc_bams'][wildcards.sample],
         ref=config['ref'],
@@ -129,16 +199,14 @@ rule three_step_hc:
         bulk=TS_BULK_CREV,
         bulk_done=TS + "/bulk/{chr}.done"
     output:
-        # pack copies them into the cell's CREV, the only place later rules read them from; Snakemake
-        # deletes them once every pack job that needs them is done (config three_step_keep_gvcfs keeps them)
-        gvcf=ts_gvcf_out(TS + "/hc/{sample}/{chr}.g.vcf.gz"),
-        tbi=ts_gvcf_out(TS + "/hc/{sample}/{chr}.g.vcf.gz.tbi")
+        gvcf=temp(TS + "/hc/{sample}/{chr}.chunk{chunk}.g.vcf.gz"),
+        tbi=temp(TS + "/hc/{sample}/{chr}.chunk{chunk}.g.vcf.gz.tbi")
     params:
-        L=lambda wildcards: TS_TEST if TS_TEST is not None else wildcards.chr
+        L=lambda wildcards: ts_hc_chunks(wildcards.chr)[int(wildcards.chunk)]
     log:
-        TS + "/hc/{sample}/{chr}.log"
+        TS + "/hc/{sample}/{chr}.chunk{chunk}.log"
     benchmark:
-        TS + "/hc/{sample}/{chr}.benchmark.txt"
+        TS + "/hc/{sample}/{chr}.chunk{chunk}.benchmark.txt"
     threads: 1
     resources:
         mem_mb=4500
@@ -146,6 +214,29 @@ rule three_step_hc:
         """
         scantk hc --java-options "-Xmx$(({resources.mem_mb} - 1500))M" -R {input.ref} -I {input.bam} \
             --dbsnp {input.dbsnp} {TS_HC_ARGS} {TS_PAIRS} -L {params.L} --bulk {input.bulk} -O {output.gvcf} >& {log}
+        """
+
+
+rule three_step_hc:
+    input:
+        gvcfs=lambda wildcards: expand(TS + "/hc/{sample}/{chr}.chunk{chunk}.g.vcf.gz", sample=wildcards.sample,
+            chr=wildcards.chr, chunk=ts_hc_chunk_names(wildcards.chr)),
+        tbis=lambda wildcards: expand(TS + "/hc/{sample}/{chr}.chunk{chunk}.g.vcf.gz.tbi", sample=wildcards.sample,
+            chr=wildcards.chr, chunk=ts_hc_chunk_names(wildcards.chr))
+    output:
+        # pack copies them into the cell's CREV, the only place later rules read them from; Snakemake
+        # deletes them once every pack job that needs them is done (config three_step_keep_gvcfs keeps them)
+        gvcf=ts_gvcf_out(TS + "/hc/{sample}/{chr}.g.vcf.gz"),
+        tbi=ts_gvcf_out(TS + "/hc/{sample}/{chr}.g.vcf.gz.tbi")
+    log:
+        TS + "/hc/{sample}/{chr}.log"
+    threads: 1
+    resources:
+        mem_mb=2000
+    shell:
+        """
+        if [ $(echo {input.gvcfs} | wc -w) -eq 1 ]; then cp {input.gvcfs} {output.gvcf} && cp {input.tbis} {output.tbi}
+        else bcftools concat -Oz -o {output.gvcf} {input.gvcfs} && tabix -f -p vcf {output.gvcf}; fi >& {log}
         """
 
 

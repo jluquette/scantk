@@ -2341,3 +2341,16 @@ from classic, but is correct: alt=1 is likely noise, alt=2 much rarer). CIGAR co
   --count-pairs-once to scantk bulk/hc/pack and SCANTK_COLLATE_PAIR_ONCE=1 to collate region. Dry runs (off/on,
   chr1 4643 config) show the flags only when on. Also raised three_step_collate_gather mem_mb 2000 → 8000 (Eagle
   whole chr1 peaked at 5.2 GB). Not yet run for real with the option on.
+
+### 2026-12-28: scantk hc in canonical 10 Mb chunks (Joe)
+- Joe: hc must not run as one whole-chromosome job; use 10 Mb pieces, the same pieces for every run (edge effects
+  then match). Canonical list: scan2/tools/chunks/hs37d5.10mb.txt (CHROM:1-10000000, ... per chromosome).
+- Pipeline: `scan2 config --three-step-hc-chunk-mb INT` (config three_step_hc_chunk_mb, DEFAULT 10; 0 = old
+  whole-chromosome jobs). New rules three_step_hc_chunk (per cell and piece) and three_step_bulk_hc_chunk +
+  three_step_bulk_hc_join (bulk pieces, joined, given to scantk bulk --gvcf); three_step_hc now concatenates
+  the pieces. Test-region mode: one piece (the region). Dry runs on the chr1 4643 config: 25 bulk + 250 cell pieces.
+- Runs: runs/lodato_chr1/three_step_4643_c10 (4643 rerun with pieces), runs/lodato_chr1/panel_4643 (I-read panel
+  for 4643 from 1465/4638, pieces; its collate uses the c10 CREVs). Old whole-chromosome panel attempt stopped
+  (kept in panel_4643/old_wholechr).
+- refine-genome: --panel (csf.test as r-scan2) and --amp MDA --ref (mda.indel.artifact.test from bcftools
+  +mutsigs ID83, alleles normalized first). Default output unchanged (checked byte-identical on 4643_neuron4).
