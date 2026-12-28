@@ -16,7 +16,10 @@
 # 0 as in SCAN2 without a panel, so indels are not passed), sex chromosome burdens.
 #
 # Usage: Rscript scantk-refine-genome.R --cell NAME --genome hs37d5|hg38 --out PREFIX
-#            [--target-fdr 0.01] [--snv-min-sc-alt 2 ...] CHROM:SCORES:ANNOT:DEPTH ...
+#            [--target-fdr 0.01] [--snv-min-sc-alt 2 ...] [--panel PANEL.tab.gz]
+#            [--amp PTA|MDA --ref FASTA [--mutsigs-bcftools BCFTOOLS]] CHROM:SCORES:ANNOT:DEPTH ...
+# --panel (make_panel.R's panel.tab.gz) sets the panel columns and csf.test as r-scan2 does; --amp MDA
+# computes mda.indel.artifact.test from bcftools +mutsigs ID83 channels. Without them, as before.
 # Writes PREFIX.calls.tsv (passing sites), PREFIX.burden.tsv, PREFIX.rda (the full table, the
 # FDR prior data and burden lists) and PREFIX.summary.tsv.
 
@@ -69,6 +72,48 @@ gatk <- rbindlist(lapply(parts, `[[`, 's'))
 # are 0, so call_mutations' rule suppresses all indels. The run's own count (cells + bulk with alt reads,
 # from collate) is kept as run.unique.cells; it is not a panel (Joe, 2026-12-20: match SCAN2).
 gatk[, c('unique.cells', 'unique.donors') := list(0L, 0L)]
+
+# --panel PANEL.tab.gz (make_panel.R output): as annotate_gatk_panel(), joined on (chr, pos), and
+# csf.test as compute_static_filters(): SNVs TRUE (panel.use=FALSE); indels absent from the panel
+# (panel.allow.missing=TRUE), or unique.donors <= 1, or max.out <= 2.
+if (!is.null(opt$panel)) {
+    panel <- fread(cmd=paste('gzip -dc', shQuote(opt$panel)), sep='\t', colClasses=list(character='#chr'))
+    setnames(panel, '#chr', 'chr')
+    pcols <- c('nalleles', 'unique.donors', 'unique.cells', 'unique.bulks', 'max.out', 'sum.out', 'sum.bulk')
+    gatk[, (pcols) := NA_integer_]
+    gatk[panel, on=.(chr, pos), (pcols) := mget(paste0('i.', pcols))]
+    gatk[, csf.test := muttype == 'snv' | is.na(unique.donors) | unique.donors <= 1 | max.out <= 2]
+    cat(sprintf('panel %s: %d rows; indel rows in panel %d of %d, csf.test FALSE %d\n', opt$panel, nrow(panel),
+        gatk[muttype == 'indel', sum(!is.na(unique.donors))], gatk[muttype == 'indel', .N],
+        gatk[muttype == 'indel', sum(!csf.test)]))
+}
+
+# --amp MDA: mda.indel.artifact.test as compute_static_filters(): the indel's ID83 channel (bcftools
+# +mutsigs, as classic's tablefy step; --ref FASTA, the plugin's bcftools from --mutsigs-bcftools or
+# $MUTSIGS_BCFTOOLS_DIR) is not one of r-scan2's mda.indel.artifact.mutsigs. hc-score leaves it NA.
+if (toupper(opt$amp %||% 'PTA') == 'MDA' && gatk[muttype == 'indel', .N] > 0) {
+    if (is.null(opt$ref)) stop('--amp MDA needs --ref FASTA (indel mutation signature channels)')
+    bt <- opt[['mutsigs-bcftools']] %||% file.path(Sys.getenv('MUTSIGS_BCFTOOLS_DIR'), 'bcftools')
+    ind <- unique(gatk[muttype == 'indel', .(chr, pos, refnt, altnt)])
+    vcf <- tempfile(fileext='.vcf')
+    writeLines(c('##fileformat=VCFv4.2', paste0('##contig=<ID=', unique(ind$chr), '>'),
+        '#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO'), vcf)
+    # ID = row number: the plugin needs left-aligned, trimmed alleles (some collate alleles are not), so
+    # bcftools norm first and map the channel back to the original allele through ID
+    ind[, id := .I]
+    fwrite(ind[, .(chr, pos, id, refnt, altnt, '.', '.', '.')], vcf, sep='\t', append=TRUE, col.names=FALSE)
+    ms <- fread(cmd=paste(shQuote(bt), 'norm -f', shQuote(opt$ref), '-c w -Ou', shQuote(vcf), '2>/dev/null |',
+        shQuote(bt), 'sort -Ou 2>/dev/null |', shQuote(bt), '+mutsigs -Ou -- -f', shQuote(opt$ref), '--info |',
+        shQuote(bt), "query -f '%ID\\t%INFO/ID83\\n'"), sep='\t', header=FALSE, col.names=c('id', 'mutsig'),
+        colClasses=list(character=2))
+    unlink(vcf)
+    if (nrow(ms) != nrow(ind)) stop('bcftools +mutsigs returned ', nrow(ms), ' rows for ', nrow(ind), ' indels')
+    ind[ms, on='id', mutsig := scan2:::mutsig_from_plugin(i.mutsig)]
+    gatk[ind, on=.(chr, pos, refnt, altnt), mutsig := i.mutsig]
+    gatk[muttype == 'indel', mda.indel.artifact.test := !(mutsig %in% scan2:::mda.indel.artifact.mutsigs)]
+    cat(sprintf('MDA indel artifact test: %d indel rows, %d FALSE\n', gatk[muttype == 'indel', .N],
+        gatk[muttype == 'indel', sum(!mda.indel.artifact.test)]))
+}
 
 # depth profile: autosomes summed, as digest_depth_profile()'s dptab (rows cell DP, columns bulk DP)
 chroms <- sapply(strsplit(inputs, ':', fixed=TRUE), `[`, 1)

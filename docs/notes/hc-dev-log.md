@@ -2354,3 +2354,14 @@ from classic, but is correct: alt=1 is likely noise, alt=2 much rarer). CIGAR co
   (kept in panel_4643/old_wholechr).
 - refine-genome: --panel (csf.test as r-scan2) and --amp MDA --ref (mda.indel.artifact.test from bcftools
   +mutsigs ID83, alleles normalized first). Default output unchanged (checked byte-identical on 4643_neuron4).
+
+## 2026-12-28: chr1 4643 c10 run and I-read panel results (ireads-experiments.md section 32)
+
+- 10 Mb hc pieces: same 323 call sites as the whole-chromosome run. Pipeline fixes made on the way: the joined bulk
+  GVCF index is now an input of `three_step_bulk` (it was a temp file deleted too early); pack needs 4000 MB for some
+  chr1 cells (default is 2000; raised in the launcher only, pipeline default still to change).
+- Panel collate in SLURM: `sbatch --wait` on a cancelled array returns 0, so Snakemake marked the rule done. The rule
+  now checks that every region's .collate exists. Waiting on another run is done by a local watcher, not a held array.
+- `scantk-refine-genome.R` gained `--panel`, `--amp MDA`, `--ref`, `--mutsigs-bcftools`; default output unchanged.
+- I-read panel: indels 21 of classic's 23 found, 22 extra (classic panel: 22 found, 72 extra). Most extras sit next to
+  germline variants that classic represents differently and have bulk alt 0.
