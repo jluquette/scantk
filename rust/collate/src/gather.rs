@@ -4,7 +4,7 @@
 //!   1. classifies germline sites: the bulk's genotype (bulk/CHROM.genotyped.vcf.gz in each bulk's
 //!      CREV) where it calls the allele; otherwise sharing across cells: at least --min-cells cells
 //!      covered, at least --cell-frac of them with alt reads, and alt reads in the bulk(s);
-//!   2. phases (libexec/scantk-phase: scantk bulk's filters and Eagle), optionally adding the
+//!   2. phases (libexec/scantk-phase: the phasing filters and Eagle), optionally adding the
 //!      cell-shared germline sites (--phase-cell-germline);
 //!   3. adds dbSNP IDs (--dbsnp);
 //!   4. appends gathered/sites.tsv.gz to each region file, row-aligned with its site block (its
@@ -114,7 +114,7 @@ pub fn run(args: &[String], command: String) -> R<()> {
     for b in &bulks {
         let member = format!("bulk/{}.genotyped.vcf.gz", c0);
         let mut t = Tbx::open(&indexed_url(&b.2, &member))
-            .map_err(|_| format!("{}: no {} (scantk bulk writes it)", b.2, member))?;
+            .map_err(|_| format!("{}: no {} (scantk pack --is-bulk writes it)", b.2, member))?;
         if t.query(&c0)? {
             while let Some(line) = t.next()? {
                 let line = std::str::from_utf8(line).map_err(|_| format!("{}: {} is not UTF-8", b.2, member))?;

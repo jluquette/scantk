@@ -1,7 +1,7 @@
 /* scantk hc-sites: pass 1 of rough calling, the cell's site table.
  *
  * Reads the cell's per-base GVCF (scantk hc, BP_RESOLUTION: one record per position), the
- * bulk's per-base GVCF and the bulk's phased hSNP table (scantk bulk), and writes one row
+ * bulk's per-base GVCF and the bulk's phased hSNP table, and writes one row
  * per site that pass 2 scores:
  *   - every allele the cell's GVCF calls (a real ALT, not <NON_REF>) with at least one alt read;
  *   - every hSNP in the phased table, whether or not the cell has alt reads there (D2: the

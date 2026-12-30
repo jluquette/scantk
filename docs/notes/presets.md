@@ -72,7 +72,7 @@ job logs record it.
 
 | subcommand | ref | dbsnp | eagle_ref, genetic_map |
 |---|---|---|---|
-| hc, bulk | -R | --dbsnp | |
+| hc | -R | --dbsnp | |
 | pack, crev make, count-cigars | -T | | |
 | collate region | -T | --dbsnp | |
 | collate gather | | --dbsnp | --eagle-ref, --genetic-map |

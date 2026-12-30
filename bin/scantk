@@ -3,7 +3,7 @@
 #
 #   scantk hc [--java-options "..."] [--bulk BULK.crev ...] <HaplotypeCaller-style arguments>
 #   scantk combine --gvcf G [--cell-reads crev:...] ...  joint phase of two-phase calling
-#   scantk bulk -R REF -I BULK.bam --crev BULK.crev -L CHROM ...  bulk GVCF, genotypes, forced sites (see --help)
+#   (scantk bulk was removed 2026-12-30: scantk pack --is-bulk genotypes the bulk)
 #   scantk pack -T REF -g CELL.g.vcf.gz [-g ...] -o CELL.crev CELL.bam  a cell's CREV: reads, GVCFs, pileup evidence
 #   scantk collate region -r REGION -o OUT.collate [-b BULK.crev] CELL.crev ...  step 2: one region across cells; view: print/check
 #   scantk collate gather -o CHROM.json REGION.collate ...  step 2: germline, phasing, dbSNP per chromosome
@@ -114,7 +114,7 @@ iv_bounds() {  # iv_bounds CHROM[:START[-END]]: "START END" (END 0: to the chrom
 }
 # scantk hc [--bulk BULK.crev ...] ARGS: --bulk (repeatable) forces the bulk's non-reference
 # sites into this sample's calling: the union of every bulk's bulk/CHROM.forced.vcf.gz (written by
-# scantk bulk) for the chromosomes named by -L goes to HaplotypeCaller's --alleles, so each site is
+# scantk pack --is-bulk) for the chromosomes named by -L goes to HaplotypeCaller's --alleles, so each site is
 # active and its alleles are assembled and scored even where this sample's own reads would not
 # trigger it. Needs -L, bcftools and tabix.
 #
@@ -184,8 +184,8 @@ hc_main() {
             if ! { unzip -p "$b" "bulk/$c.forced.vcf.gz" > "$W/$i.vcf.gz" 2> /dev/null && [ -s "$W/$i.vcf.gz" ]; }; then
                 local old; old=$(unzip -Z1 "$b" 2> /dev/null | grep "^bulk/${c}_[0-9].*\.forced\.vcf\.gz$" | head -1 || true)
                 rm -rf "$W"
-                [ -z "$old" ] || die "$b has $old: an older scantk bulk named a part of chromosome $c that way. Run scantk bulk again (current scantk names members by chromosome)."
-                die "$b has no bulk/$c.forced.vcf.gz: run scantk bulk -L $c on it first"
+                [ -z "$old" ] || die "$b has $old: an older scantk bulk named a part of chromosome $c that way. Pack the bulk again with scantk pack --is-bulk."
+                die "$b has no bulk/$c.forced.vcf.gz: pack the bulk with scantk pack --is-bulk (with a GVCF for $c)"
             fi
             # the part of the chromosome the bulk covers (bulk/CHROM.interval.txt; absent: the whole chromosome)
             local biv; biv=$(unzip -p "$b" "bulk/$c.interval.txt" 2> /dev/null | head -1 || true)
@@ -197,7 +197,7 @@ hc_main() {
                     read -r cs ce < <(iv_bounds "$L2")
                     if [ "$cs" -lt "$bs" ] || { [ "$be" -ne 0 ] && { [ "$ce" -eq 0 ] || [ "$ce" -gt "$be" ]; }; }; then
                         rm -rf "$W"
-                        die "the bulk $b covers only $biv (scantk bulk -L $biv), and -L $L2 reaches outside it. Give -L inside $biv, or run scantk bulk on all of chromosome $c."
+                        die "the bulk $b covers only $biv (its GVCF from scantk hc -L $biv), and -L $L2 reaches outside it. Give -L inside $biv, or pack the bulk with a GVCF for all of chromosome $c."
                     fi
                 done
             fi
@@ -278,10 +278,8 @@ case $cmd in
         exec "${SCANTK_RSCRIPT:-Rscript}" "$ROOT/libexec/scantk-refine-genome.R" "$@" ;;
     combine)
         run_java io.github.jluquette.scantk.hc.ScantkMain ScantkCombine "$@" ;;
-    bulk)  # the bulk's part of the three-step pipeline: GVCF, rough genotypes, forced sites, into its CREV
-        preset_opts "ref=-R" "dbsnp=--dbsnp" -- "$@"
-        preset_echo bulk ${PRESET_OPTS[@]+"${PRESET_OPTS[@]}"} "$@"
-        exec "$ROOT/libexec/scantk-bulk" ${PRESET_OPTS[@]+"${PRESET_OPTS[@]}"} "$@" ;;
+    bulk)
+        die "scantk bulk was removed (2026-12-30): pack the bulk with scantk pack --is-bulk -g BULK.g.vcf.gz -o BULK.crev BULK.cram (its GVCF from scantk hc on the CRAM); pack genotypes it and stores the bulk/ members" ;;
     hc)
         preset_opts "ref=-R,--reference" "dbsnp=--dbsnp,-D" -- "$@"
         preset_echo hc ${PRESET_OPTS[@]+"${PRESET_OPTS[@]}"} "$@"

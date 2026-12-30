@@ -138,7 +138,7 @@ fn open_sample(spec: &Spec, role: &'static str) -> R<Sample> {
         .filter(|m| m.starts_with("hc/") && m.ends_with(".vcf.gz") && have.contains(format!("{}.tbi", m).as_str()))
         .cloned().collect();
     gvcfs.sort();
-    if gvcfs.is_empty() { return Err(format!("{}: no indexed GVCF under hc/ (made by scantk pack, or scantk bulk for a bulk)", path)); }
+    if gvcfs.is_empty() { return Err(format!("{}: no indexed GVCF under hc/ (made by scantk pack)", path)); }
     // a bulk's evidence table (a bulk CREV from scantk pack has one) is not used: the bulk is counted from its GVCF
     // and reads as before bulks were packed (crev make CREVs had none), so packing the bulk changes no output
     let evidence = if role != "bulk" && have.contains("evidence.tsv.gz") && have.contains("evidence.tsv.gz.tbi") { Some("evidence.tsv.gz".to_string()) } else { None };
@@ -178,7 +178,7 @@ fn crev_scheme(path: &str) -> R<String> {
 }
 
 /// The sample's GVCFs have a record at the region's first and last positions (BP_RESOLUTION GVCFs have one
-/// at every position, so a GVCF made for part of the chromosome, by scantk hc -L or scantk bulk -L, may not).
+/// at every position, so a GVCF made for part of the chromosome, by scantk hc -L, may not).
 fn covers(s: &Sample, reg: &Region) -> R<()> {
     for pos in [reg.start, reg.end] {
         let mut found = false;
@@ -194,7 +194,7 @@ fn covers(s: &Sample, reg: &Region) -> R<()> {
         }
         if !found {
             return Err(format!("{} ({}): its GVCF has no record at {}:{}, so it does not cover the region {}:{}-{}. It was \
-                                made for part of {} (scantk hc -L or scantk bulk -L; scantk pack warned and recorded its \
+                                made for part of {} (scantk hc -L; scantk pack warned and recorded its \
                                 coverage). Give regions inside what every sample covers.",
                                s.name, s.path, reg.chrom, pos, reg.chrom, reg.start, reg.end, reg.chrom));
         }

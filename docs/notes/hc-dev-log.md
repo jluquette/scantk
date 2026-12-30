@@ -2474,3 +2474,18 @@ used for the run's own samples, and panel samples always use W CREVs. Before thi
 - Not changed: the reassembly step's reads now come from the CRAMs (all reads, including duplicates and MAPQ 0,
   which HaplotypeCaller's filters drop) instead of K CREVs; previously measured differences between the two are the
   ghost-record effect (downsampler order). A chr1 rerun would show the size on real data.
+
+## 2026-12-30: scantk bulk folded into scantk pack --is-bulk (Joe: option B)
+
+scantk bulk took no information that hc and pack had not already: it genotyped the GVCF pack had stored and
+appended bulk/ members to the CREV (crev add, a lock, a work directory). Option B, chosen for the no-temp-files and
+built-in-parallelism goals: pack --is-bulk starts libexec/scantk-bulk-genotype (GenotypeGVCFs, -@ chromosomes at
+once, own process group, stopped if pack fails) while it reads the CRAM, and writes bulk/CHROM.genotyped.vcf.gz,
+bulk/CHROM.forced.vcf.gz (+ .tbi) and bulk/CHROM.interval.txt (the GVCF's coverage, as hc -L names it) in its single
+archive write; manifest "bulk" section. --java-options for GenotypeGVCFs; -b refused with --is-bulk. GVCF parts of
+one chromosome are concatenated before genotyping (genotypes equal the whole GVCF's: test). Its genotyping files are
+still OUT.tmp.bulk.* next to the output like pack's other members (step (3), no temp files, is not done yet).
+scantk bulk now only says it was removed. The hc-on-K-CREV mode of scantk bulk is gone (exactness of CREV reads vs
+BAM stays covered by tests/e2e). Pipeline: three_step_bulk_pack runs pack --is-bulk; cells' hc depends only on the
+bulk CREV. Tests: hc_sites (members, genotypes == direct GenotypeGVCFs, parts == whole, interval, refusals).
+docs/walkthrough.md: the by-hand run, now in the repo (two 5 Mb regions, parallel hc/pack/collate/refine).

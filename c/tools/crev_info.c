@@ -1,6 +1,6 @@
 /* scantk crev info FILE.crev: print the CREV's manifest.json (its scheme,
  * format version, source, read counts, ...) for people, then every file in the CREV
- * (scantk bulk's, pack's and crev add's too); --json: the manifest as stored, for jq. */
+ * (pack's, pack --is-bulk's and crev add's too); --json: the manifest as stored, for jq. */
 #define _POSIX_C_SOURCE 200809L  /* pread() under -std=c11 on glibc */
 #include <errno.h>
 #include <fcntl.h>
@@ -105,7 +105,7 @@ static void jvalue(jcur *c, FILE *out, int indent)  /* a scalar or an array, on 
     }
 }
 
-/* The "files" section: every ZIP member, including those scantk bulk, pack and crev add write after
+/* The "files" section: every ZIP member, including those pack and crev add write after
  * crev make (the manifest's "members" names only the reads). Index files (.tbi .csi .crai .gzi of a
  * member present) are folded into their file's size. Top-level files one per line; a directory's
  * files one per line when it has at most 8, else a count with the first and last names. */
@@ -205,7 +205,7 @@ int crev_info_main(int argc, char **argv)
                 "Usage: scantk crev info [--json] FILE.crev\n\n"
                 "Prints what the CREV file's manifest records: format version, scheme, source\n"
                 "BAM, reference, read counts (kept, dropped, ghosts) and members, then every file\n"
-                "in it, including those scantk bulk, pack and crev add wrote, with sizes.\n"
+                "in it, including those pack and crev add wrote, with sizes.\n"
                 "  --json   the manifest itself (JSON), exactly as stored\n");
         return argc == 2 && (!strcmp(argv[1], "-h") || !strcmp(argv[1], "--help")) ? 0 : 2;
     }

@@ -84,7 +84,7 @@ int bg_load_bulk(const char *tool, char **bulks, int nb, const char *chrom, bsit
         htsFile *fp = hts_open(url.s, "r");
         tbx_t *tbx = fp ? tbx_index_load(url.s) : NULL;
         if (!tbx) {
-            tool_err(tool, "%s has no bulk/%s.genotyped.vcf.gz (scantk bulk writes it for each chromosome)", bulks[i], chrom);
+            tool_err(tool, "%s has no bulk/%s.genotyped.vcf.gz (scantk pack --is-bulk writes it for each chromosome)", bulks[i], chrom);
             if (fp) hts_close(fp);
             ret = -1; break;
         }

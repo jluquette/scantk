@@ -9,8 +9,8 @@
 #   - a cell GVCF missing the chromosome's end is refused, naming the first missing position;
 #   - --partial accepts it;
 #   - -r mini:1-20000 warns that the region is part of a chromosome;
-#   - scantk bulk from a ghost CREV (no BAM): GVCF records equal scantk hc on the BAM; -I refused
-#   - scantk bulk --gvcf: exactly its members (GVCF, genotyped and forced sites); scantk hc --bulk;
+#   - scantk pack --is-bulk: exactly its members (GVCF, genotyped and forced sites, interval), the
+#     genotypes equal GenotypeGVCFs run directly, GVCF parts == whole; scantk hc --bulk;
 #     then scantk pack and scantk collate on that bulk CREV.
 # Needs samtools, bgzip and tabix on PATH, and `make` run first. Exits 1 on failure.
 set -euo pipefail
@@ -74,62 +74,52 @@ $T hc-sites -c cell.g.vcf.gz -b bulk.g.vcf.gz -p phased.tsv.gz -r mini:1-20000 -
     || { cat sub.err; fail "sub-chromosome region refused"; }
 grep -q "WARNING: mini:1-20000 is part of a chromosome" sub.err || fail "no warning for a sub-chromosome region"
 
-# the bulk's CREV, then scantk bulk on it
-for s in bulk cell; do "$ROOT/bin/scantk" crev make -T ref.fa -o $s.crev $s.bam > crev_$s.log 2>&1 || fail "crev make $s"; done
-cp bulk.crev bulk_crev_only.crev
-"$ROOT/bin/scantk" bulk -R ref.fa --crev bulk.crev -L mini --gvcf bulk.g.vcf.gz --java-options "-Xmx1g" > bulk.log 2>&1 \
-    || { tail -20 bulk.log >&2; fail "scantk bulk"; }
+# the bulk's CREV: scantk pack --is-bulk. K here, because collate reads the run's bulk from it below
+# (the pipeline packs W and gives collate the CRAM); cell.crev (crev make) is for pack's reads check.
+"$ROOT/bin/scantk" crev make -T ref.fa -o cell.crev cell.bam > crev_cell.log 2>&1 || fail "crev make cell"
+bpack() { "$ROOT/bin/scantk" pack --is-bulk --java-options "-Xmx1g" -T ref.fa "$@"; }
+bpack -s K -g bulk.g.vcf.gz -o bulk.crev bulk.bam > bulk.log 2>&1 || { tail -20 bulk.log >&2; fail "pack --is-bulk"; }
 bm=$(unzip -l bulk.crev | awk '$4 ~ /^(hc|bulk)\// {print $4}' | sort | tr '\n' ' ')
-[ "$bm" = "bulk/mini.forced.vcf.gz bulk/mini.forced.vcf.gz.tbi bulk/mini.genotyped.vcf.gz bulk/mini.genotyped.vcf.gz.tbi bulk/mini.interval.txt hc/mini.g.vcf.gz hc/mini.g.vcf.gz.tbi " ] \
-    || fail "scantk bulk's members: $bm"
-cmp -s <(unzip -p bulk.crev hc/mini.g.vcf.gz) bulk.g.vcf.gz || fail "scantk bulk --gvcf changed the GVCF"
+[ "$bm" = "bulk/mini.forced.vcf.gz bulk/mini.forced.vcf.gz.tbi bulk/mini.genotyped.vcf.gz bulk/mini.genotyped.vcf.gz.tbi bulk/mini.interval.txt hc/bulk.g.vcf.gz hc/bulk.g.vcf.gz.tbi " ] \
+    || fail "pack --is-bulk's members: $bm"
+cmp -s <(unzip -p bulk.crev hc/bulk.g.vcf.gz) bulk.g.vcf.gz || fail "pack --is-bulk changed the GVCF"
+ls bulk.crev.tmp* > /dev/null 2>&1 && fail "pack --is-bulk left work files: $(ls bulk.crev.tmp*)"
 "$ROOT/bin/scantk" crev info bulk.crev > bulk.info.txt || fail "crev info on the bulk's CREV"
-for m in hc/mini.g.vcf.gz bulk/mini.genotyped.vcf.gz bulk/mini.forced.vcf.gz bulk/mini.interval.txt; do
+for m in hc/bulk.g.vcf.gz bulk/mini.genotyped.vcf.gz bulk/mini.forced.vcf.gz bulk/mini.interval.txt; do
     grep -q "^  $m " bulk.info.txt || { cat bulk.info.txt; fail "crev info does not list $m"; }; done
 unzip -p bulk.crev bulk/mini.genotyped.vcf.gz > bulk.geno.vcf.gz && tabix -p vcf bulk.geno.vcf.gz
 unzip -p bulk.crev bulk/mini.forced.vcf.gz > forced.vcf.gz && tabix -p vcf forced.vcf.gz
-[ "$(bcftools view -H forced.vcf.gz | wc -l)" -gt 0 ] || fail "scantk bulk: no forced sites"
+"$ROOT/bin/scantk" gatk GenotypeGVCFs --java-options "-Xmx1g" -R ref.fa -V bulk.g.vcf.gz -L mini -O direct.geno.vcf.gz > direct.log 2>&1 \
+    || { tail -20 direct.log >&2; fail "GenotypeGVCFs (direct)"; }
+cmp -s <(gzip -dc bulk.geno.vcf.gz | grep -v '^#') <(gzip -dc direct.geno.vcf.gz | grep -v '^#') \
+    || fail "pack --is-bulk: genotypes differ from GenotypeGVCFs run directly"
+[ "$(bcftools view -H forced.vcf.gz | wc -l)" -gt 0 ] || fail "pack --is-bulk: no forced sites"
 [ "$(bcftools view -H forced.vcf.gz | wc -l)" -eq "$(bcftools view -H --include 'GT="alt"' bulk.geno.vcf.gz | wc -l)" ] \
-    || fail "scantk bulk: forced sites are not the genotyped non-reference sites"
-# scantk bulk on part of the chromosome: members still named by chromosome, the interval recorded;
-# scantk hc --bulk refuses a -L outside it
-cp bulk_crev_only.crev bulkpart.crev
-"$ROOT/bin/scantk" bulk -R ref.fa --crev bulkpart.crev -L mini:1-30000 --gvcf bulk.g.vcf.gz --java-options "-Xmx1g" > bulkpart.log 2>&1 \
-    || { tail -20 bulkpart.log >&2; fail "scantk bulk -L mini:1-30000"; }
-grep -q "WARNING: mini:1-30000 is part of a chromosome" bulkpart.log || fail "scantk bulk: no warning for part of a chromosome"
-[ "$(unzip -p bulkpart.crev bulk/mini.interval.txt)" = "mini:1-30000" ] || fail "scantk bulk: interval not recorded"
-unzip -l bulkpart.crev | grep -q " bulk/mini.forced.vcf.gz$" || fail "scantk bulk -L part: members not named by chromosome"
-[ "$(unzip -p bulk.crev bulk/mini.interval.txt)" = "mini" ] || fail "scantk bulk -L mini: interval not recorded"
+    || fail "pack --is-bulk: forced sites are not the genotyped non-reference sites"
+[ "$(unzip -p bulk.crev bulk/mini.interval.txt)" = "mini" ] || fail "pack --is-bulk: interval mini not recorded"
+# two GVCF parts (W, the default): the same genotypes as the whole GVCF
+gpart() { (gzip -dc bulk.g.vcf.gz | grep '^#'; gzip -dc bulk.g.vcf.gz | grep -v '^#' | awk -F'\t' -v a=$1 -v b=$2 '$2 >= a && $2 <= b') \
+          | bgzip > $3 && tabix -p vcf $3; }
+gpart 1 25000 bulkp1.g.vcf.gz; gpart 25001 $LEN bulkp2.g.vcf.gz; gpart 1 30000 bulkpart.g.vcf.gz
+bpack -@ 2 -g bulkp1.g.vcf.gz -g bulkp2.g.vcf.gz -o bulkw.crev bulk.bam > bulkw.log 2>&1 || { tail -20 bulkw.log >&2; fail "pack --is-bulk on two parts"; }
+unzip -p bulkw.crev manifest.json | tr -d ' \n' | grep -q '"scheme":"W"' || fail "pack --is-bulk: default scheme is not W"
+for m in forced genotyped; do
+    cmp -s <(unzip -p bulkw.crev bulk/mini.$m.vcf.gz | gzip -dc | grep -v '^#') <(unzip -p bulk.crev bulk/mini.$m.vcf.gz | gzip -dc | grep -v '^#') \
+        || fail "pack --is-bulk on two GVCF parts: bulk/mini.$m.vcf.gz differs from the whole GVCF's"
+done
+# part of the chromosome: members still named by chromosome, the interval recorded; scantk hc --bulk
+# refuses a -L outside it
+bpack -g bulkpart.g.vcf.gz -o bulkpart.crev bulk.bam > bulkpart.log 2>&1 || { tail -20 bulkpart.log >&2; fail "pack --is-bulk on mini:1-30000"; }
+[ "$(unzip -p bulkpart.crev bulk/mini.interval.txt)" = "mini:1-30000" ] || fail "pack --is-bulk: interval mini:1-30000 not recorded"
+unzip -l bulkpart.crev | grep -q " bulk/mini.forced.vcf.gz$" || fail "pack --is-bulk on part: members not named by chromosome"
 if "$ROOT/bin/scantk" hc -R ref.fa -I cell.bam -L mini:20001-40000 --bulk bulkpart.crev -O out.g.vcf.gz > hcout.log 2>&1; then
     fail "hc --bulk accepted -L outside the bulk's interval"; fi
 grep -q "covers only mini:1-30000" hcout.log || { cat hcout.log; fail "hc --bulk outside the interval: wrong message"; }
-if "$ROOT/bin/scantk" bulk -R ref.fa --crev bulkpart.crev -L mini:1-100 -L mini:200-300 --gvcf bulk.g.vcf.gz > two.log 2>&1; then
-    fail "scantk bulk accepted two -L on one chromosome"; fi
-# scantk bulk without --gvcf reads the bulk from its CREV (no -I since 2026-12-30): from a CREV with ghost
-# records, the GVCF's records equal scantk hc on the BAM
-"$ROOT/bin/scantk" crev make --ghosts -T ref.fa -o bulkg.crev bulk.bam > crev_bulkg.log 2>&1 || fail "crev make --ghosts bulk"
-"$ROOT/bin/scantk" bulk -R ref.fa --crev bulkg.crev -L mini --java-options "-Xmx1g" > bulkg.log 2>&1 \
-    || { tail -20 bulkg.log >&2; fail "scantk bulk (reads from the CREV)"; }
-cmp -s <(unzip -p bulkg.crev hc/mini.g.vcf.gz | gzip -dc | grep -v '^#') <(gzip -dc bulk.g.vcf.gz | grep -v '^#') \
-    || fail "scantk bulk from a ghost CREV: GVCF records differ from scantk hc on the BAM"
-if "$ROOT/bin/scantk" bulk -R ref.fa -I bulk.bam --crev bulkg.crev -L mini > bulkI.log 2>&1; then fail "scantk bulk accepted -I"; fi
-grep -q -- "-I was removed" bulkI.log || { cat bulkI.log; fail "scantk bulk -I: wrong message"; }
-# the pipeline's bulk (2026-12-30): scantk pack (W, the default) on the bulk's BAM with its GVCF, then
-# scantk bulk --gvcf: the GVCF pack stored is not stored again, and the bulk's sites equal bulk.crev's
-"$ROOT/bin/scantk" pack -T ref.fa -g bulk.g.vcf.gz -o bulkw.crev bulk.bam > bulkw_pack.log 2>&1 || { cat bulkw_pack.log; fail "pack on the bulk"; }
-cp bulkw.crev bulkw2.crev
-"$ROOT/bin/scantk" bulk -R ref.fa --crev bulkw.crev -L mini --gvcf bulk.g.vcf.gz --java-options "-Xmx1g" > bulkw.log 2>&1 \
-    || { tail -20 bulkw.log >&2; fail "scantk bulk on a packed (W) CREV"; }
-[ "$(unzip -Z1 bulkw.crev | grep -c '^hc/.*\.vcf\.gz$')" -eq 1 ] || { unzip -Z1 bulkw.crev; fail "scantk bulk stored the packed GVCF twice"; }
-for m in forced genotyped; do
-    cmp -s <(unzip -p bulkw.crev bulk/mini.$m.vcf.gz | gzip -dc | grep -v '^#') <(unzip -p bulk.crev bulk/mini.$m.vcf.gz | gzip -dc | grep -v '^#') \
-        || fail "scantk bulk on the packed CREV: bulk/mini.$m.vcf.gz differs from the crev make one"
-done
-if "$ROOT/bin/scantk" bulk -R ref.fa --crev bulkw2.crev -L mini > bulkwr.log 2>&1; then fail "scantk bulk ran hc on W reads"; fi
-grep -q "holds W reads" bulkwr.log || { cat bulkwr.log; fail "scantk bulk on W reads: wrong message"; }
-if "$ROOT/bin/scantk" bulk -R ref.fa --crev bulkw2.crev -L mini --gvcf cell.g.vcf.gz > bulkwg.log 2>&1; then
-    fail "scantk bulk accepted a --gvcf other than the one pack stored"; fi
-grep -q "differs from it" bulkwg.log || { cat bulkwg.log; fail "scantk bulk, other --gvcf: wrong message"; }
+# refusals: --is-bulk with -b; scantk bulk (removed)
+if bpack -b bulk.crev -g bulk.g.vcf.gz -o bad.crev bulk.bam > isb.log 2>&1; then fail "pack accepted --is-bulk with -b"; fi
+grep -q "not packed against another bulk" isb.log || { cat isb.log; fail "pack --is-bulk -b: wrong message"; }
+if "$ROOT/bin/scantk" bulk --crev bulk.crev -L mini > bulkrm.log 2>&1; then fail "scantk bulk still runs"; fi
+grep -q "scantk bulk was removed" bulkrm.log || { cat bulkrm.log; fail "scantk bulk: wrong message"; }
 # scantk hc --bulk: the bulk's non-reference sites forced into the cell
 hc forced_bulk cell.bam -L mini --bulk bulk.crev &
 hc forced_two cell.bam -L mini --bulk bulk.crev --bulk bulk.crev &

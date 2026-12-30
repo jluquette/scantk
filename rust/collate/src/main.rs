@@ -23,7 +23,7 @@ region file OUT.collate: the site catalog, one row-aligned count block per sampl
 record. The catalog holds the alleles any GVCF calls and the sites the sharing test gains: where\n\
 more cells show non-reference reads than their noise tables (scantk pack) allow.\n\
   -T, --reference FILE   reference FASTA (with .fai)\n\
-  -b, --bulk FILE        a bulk's CREV (from scantk bulk); repeatable\n\
+  -b, --bulk FILE        a bulk's CREV (scantk pack --is-bulk); repeatable\n\
   --cells-file FILE      cell CREVs, one per line (with or instead of CELL.crev arguments); a line may\n\
                          be CREV<TAB>READS: the cell's reads come from READS instead of the CREV's\n\
                          reads.cram (a .cram or .bam path with its index next to it, or a crev: URL\n\

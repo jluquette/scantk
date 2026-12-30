@@ -8,6 +8,11 @@
  *   evidence.tsv.gz(.tbi)              the pileup evidence table (below)
  *   stats/noise.tsv.gz                 background: <NON_REF> reads at reference-block positions
  *   stats/germline.tsv.gz              background: the cell at the bulk's variant sites (--bulk)
+ *   bulk/CHROM.genotyped.vcf.gz(.tbi)  --is-bulk (the donor's bulk): GenotypeGVCFs on its GVCF, per
+ *   bulk/CHROM.forced.vcf.gz(.tbi)       chromosome; its non-reference sites (forced into each cell's
+ *   bulk/CHROM.interval.txt              scantk hc --bulk); the part of CHROM the GVCF covers.
+ *                                      Genotyping runs (libexec/scantk-bulk-genotype, -@ chromosomes
+ *                                      at once) while the reads are read. (Was scantk bulk.)
  *
  * The background tables (pack_bg.h) are counted while the GVCFs are read, genome-wide, so that
  * collate's region jobs need no minimum region size to learn what noise and germline variants
@@ -37,6 +42,9 @@
 #define _POSIX_C_SOURCE 200809L
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
+#include <sys/types.h>
+#include <sys/wait.h>
 #include <getopt.h>
 #include <pthread.h>
 #include <stdint.h>
@@ -98,6 +106,9 @@ typedef struct {
     char **bulks; int nbulk;
     bgacc_t bg;
     char *noise_path, *germ_path;
+    /* --is-bulk: the genotyping (libexec/scantk-bulk-genotype), running while the reads are read */
+    int is_bulk; const char *jopts;
+    pid_t geno_pid; char *geno_prefix;
 } pack_t;
 
 static void usage(FILE *f)
@@ -105,7 +116,7 @@ static void usage(FILE *f)
     fprintf(f,
         "Usage: scantk pack [-@ THREADS] -T REF.fa -g SAMPLE.g.vcf.gz [-g ...] -o SAMPLE.crev SAMPLE.cram\n"
         "\n"
-        "Writes a sample's CREV file (a cell's, or a bulk's before scantk bulk) in one pass over its\n"
+        "Writes a sample's CREV file (a cell's, or with --is-bulk the bulk's) in one pass over its\n"
         "coordinate-sorted CRAM or BAM: its reads (as scantk crev make keeps them, W qualities by\n"
         "default), its GVCFs, and the pileup evidence table: alleles the reads show at\n"
         "reference-block positions of its GVCF that the GVCF does not name. The CREV is the\n"
@@ -117,7 +128,7 @@ static void usage(FILE *f)
         "  -o, --output FILE        the CREV file to write; written whole, then renamed into place\n"
         "  -@, --threads INT        threads: GVCF readers, and htslib's for the reads [0: one reader]\n"
         "  -s, --scheme NAME        base qualities in the CREV: K (unchanged), W0 or W (see crev make) [W]\n"
-        "  -b, --bulk FILE          the individual's bulk CREV (scantk bulk); repeatable. For the\n"
+        "  -b, --bulk FILE          the individual's bulk CREV (scantk pack --is-bulk); repeatable. For the\n"
         "                           background tables: noise leaves out positions near the bulks'\n"
         "                           variant sites, and the germline table counts the cell at them\n"
         "      --pileup-min-alt INT positions with at least this many <NON_REF> reads are piled up,\n"
@@ -128,7 +139,13 @@ static void usage(FILE *f)
         "                           a tie: neither) [off: every read counts, as classic SCAN2]\n"
         "      --remove-gvcfs       after the CREV is in place, check that its copy of each GVCF and\n"
         "                           index matches the file byte for byte, then delete the originals\n"
-        "                           (nothing is deleted if pack fails or any copy differs)\n");
+        "                           (nothing is deleted if pack fails or any copy differs)\n"
+        "      --is-bulk            this sample is the donor's bulk: also genotype its GVCFs\n"
+        "                           (GenotypeGVCFs, -@ chromosomes at once, while the reads are read)\n"
+        "                           and store bulk/CHROM.genotyped.vcf.gz, bulk/CHROM.forced.vcf.gz\n"
+        "                           (its non-reference sites: scantk hc --bulk forces them into each\n"
+        "                           cell) and bulk/CHROM.interval.txt. Not with -b\n"
+        "      --java-options S     with --is-bulk: java options for GenotypeGVCFs\n");
 }
 
 static const char *base_name(const char *p)
@@ -431,10 +448,68 @@ static int on_read(void *ctx, const sam_hdr_t *hdr, const bam1_t *b)
     return 0;
 }
 
+/* --is-bulk: start libexec/scantk-bulk-genotype on the GVCFs (CHROM=PART[,PART...]), in its own process group */
+static int geno_start(pack_t *P, const char *ref, const char *out, int jobs)
+{
+    char exe[4096];
+    ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
+    if (n <= 0) { tool_err(TOOL, "cannot find scantk-tools' own path (for --is-bulk)"); return -1; }
+    exe[n] = 0;
+    char *sl = strrchr(exe, '/'); if (sl) *sl = 0;          /* ROOT/build */
+    kstring_t helper = {0}, pre = {0}, js = {0};
+    ksprintf(&helper, "%s/../libexec/scantk-bulk-genotype", exe);
+    ksprintf(&pre, "%s.tmp.bulk", out);
+    ksprintf(&js, "%d", jobs > 0 ? jobs : 1);
+    char **av = calloc((size_t)(P->nj + 12), sizeof *av);
+    kstring_t *specs = calloc((size_t)P->nj, sizeof *specs);
+    int a = 0;
+    av[a++] = helper.s; av[a++] = "-R"; av[a++] = (char *)ref; av[a++] = "-o"; av[a++] = pre.s; av[a++] = "-j"; av[a++] = js.s;
+    if (P->jopts) { av[a++] = "--java-options"; av[a++] = (char *)P->jopts; }
+    for (int k = 0; k < P->nj; k++) {
+        ksprintf(&specs[k], "%s=", P->J[k].chrom);
+        for (int q = 0; q < P->J[k].nparts; q++) ksprintf(&specs[k], "%s%s", q ? "," : "", P->J[k].parts[q].path);
+        av[a++] = specs[k].s;
+    }
+    av[a] = NULL;
+    fflush(NULL);
+    pid_t pid = fork();
+    if (pid == 0) {
+        setpgid(0, 0);
+        execv(av[0], av);
+        fprintf(stderr, "scantk pack: cannot run %s: %s\n", av[0], strerror(errno));
+        _exit(127);
+    }
+    for (int k = 0; k < P->nj; k++) free(specs[k].s);
+    free(specs); free(av); free(helper.s); free(js.s);
+    if (pid < 0) { tool_err(TOOL, "cannot start the bulk's genotyping: %s", strerror(errno)); free(pre.s); return -1; }
+    setpgid(pid, pid);
+    P->geno_pid = pid; P->geno_prefix = pre.s;
+    return 0;
+}
+
+/* wait for the genotyping; 0 if it succeeded */
+static int geno_wait(pack_t *P)
+{
+    int st = 0;
+    if (P->geno_pid <= 0) return 0;
+    while (waitpid(P->geno_pid, &st, 0) < 0 && errno == EINTR) ;
+    P->geno_pid = 0;
+    if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) { tool_err(TOOL, "genotyping the bulk failed (messages above)"); return -1; }
+    return 0;
+}
+
+/* --is-bulk: the part of chromosome k its GVCF covers, as scantk hc -L names it */
+static void geno_interval(const job_t *j, kstring_t *s)
+{
+    if (j->cov_first == 1 && j->cov_last == j->length) kputs(j->chrom, s);
+    else ksprintf(s, "%s:%lld-%lld", j->chrom, j->cov_first, j->cov_last);
+}
+
 static int on_done(void *ctx, const sam_hdr_t *hdr, kstring_t *m)
 {
     pack_t *P = ctx;
     (void)hdr;
+    if (P->is_bulk && geno_wait(P) < 0) return -1;
     if (finish_before(P, P->nj) < 0) return -1;
     if (bgzf_close(P->ev) < 0) { P->ev = NULL; tool_err(TOOL, "cannot finish %s", P->ev_path); return -1; }
     P->ev = NULL;
@@ -462,6 +537,15 @@ static int on_done(void *ctx, const sam_hdr_t *hdr, kstring_t *m)
     ksprintf(m, "], \"exclusion_bp\": %d, \"reference_block_positions\": %lld, \"excluded_near_bulk_sites\": %lld, "
              "\"no_context\": %lld, \"bulk_sites\": %lld, \"germline_sites\": %lld, \"germline_unresolved\": %lld, " BG_BINS_JSON "}},\n",
              P->nbulk ? BG_EXCLUDE_BP : 0, P->bg.n_block, P->bg.n_excluded, P->bg.n_noctx, P->bg.n_bulk_sites, P->bg.n_germ, P->bg.n_germ_unresolved);
+    if (P->is_bulk) {
+        kputs("  \"bulk\": {\"genotyper\": \"GATK GenotypeGVCFs\", \"intervals\": {", m);
+        for (int k = 0; k < P->nj; k++) {
+            kstring_t iv = {0}; geno_interval(&P->J[k], &iv);
+            ksprintf(m, "%s\"%s\": \"%s\"", k ? ", " : "", P->J[k].chrom, iv.s);
+            free(iv.s);
+        }
+        kputs("}},\n", m);
+    }
     return 0;
 }
 
@@ -482,19 +566,34 @@ static int add_members(void *ctx, crev_zip *z)
         kputs(".tbi", &a);
         if (ret == 0 && crev_zip_add_file(z, a.s, b.s) < 0) ret = -1;
     }
+    for (int k = 0; P->is_bulk && k < P->nj && ret == 0; k++) {
+        static const char *kinds[] = {"genotyped.vcf.gz", "genotyped.vcf.gz.tbi", "forced.vcf.gz", "forced.vcf.gz.tbi"};
+        for (int q = 0; q < 4 && ret == 0; q++) {
+            a.l = 0; b.l = 0;
+            ksprintf(&a, "bulk/%s.%s", P->J[k].chrom, kinds[q]);
+            ksprintf(&b, "%s.%s.%s", P->geno_prefix, P->J[k].chrom, kinds[q]);
+            if (crev_zip_add_file(z, a.s, b.s) < 0) ret = -1;
+        }
+        a.l = 0; b.l = 0;
+        ksprintf(&a, "bulk/%s.interval.txt", P->J[k].chrom);
+        geno_interval(&P->J[k], &b); kputc('\n', &b);
+        if (ret == 0 && crev_zip_add_bytes(z, a.s, b.s, b.l) < 0) ret = -1;
+    }
     free(a.s); free(b.s);
     return ret;
 }
 
 int pack_main(int argc, char **argv)
 {
-    enum { OPT_PMIN = 1, OPT_PARTIAL, OPT_REMOVE, OPT_PAIRS };   /* -b: --bulk */
+    enum { OPT_PMIN = 1, OPT_PARTIAL, OPT_REMOVE, OPT_PAIRS, OPT_ISBULK, OPT_JOPTS };   /* -b: --bulk */
     static const struct option lopts[] = {
         {"reference", required_argument, NULL, 'T'}, {"gvcf", required_argument, NULL, 'g'},
         {"output", required_argument, NULL, 'o'}, {"threads", required_argument, NULL, '@'},
         {"scheme", required_argument, NULL, 's'}, {"pileup-min-alt", required_argument, NULL, OPT_PMIN},
         {"partial", no_argument, NULL, OPT_PARTIAL}, {"count-pairs-once", no_argument, NULL, OPT_PAIRS},
-        {"remove-gvcfs", no_argument, NULL, OPT_REMOVE}, {"bulk", required_argument, NULL, 'b'}, {"help", no_argument, NULL, 'h'}, {NULL, 0, NULL, 0}
+        {"remove-gvcfs", no_argument, NULL, OPT_REMOVE}, {"bulk", required_argument, NULL, 'b'},
+        {"is-bulk", no_argument, NULL, OPT_ISBULK}, {"java-options", required_argument, NULL, OPT_JOPTS},
+        {"help", no_argument, NULL, 'h'}, {NULL, 0, NULL, 0}
     };
     const char *ref = NULL, *out = NULL;
     int threads = 0, scheme = 2, c;   /* W */
@@ -520,11 +619,15 @@ int pack_main(int argc, char **argv)
         case OPT_PARTIAL: P.partial = 1; break;
         case OPT_PAIRS: P.pairs_once = 1; break;
         case OPT_REMOVE: P.remove_gvcfs = 1; break;
+        case OPT_ISBULK: P.is_bulk = 1; break;
+        case OPT_JOPTS: P.jopts = optarg; break;
         case 'h': usage(stdout); free(P.gvcf_paths); free(P.bulks); return 0;
         default: usage(stderr); free(P.gvcf_paths); free(P.bulks); return 2;
         }
     }
     if (!ref || !out || !P.ngvcf || optind != argc - 1) { usage(stderr); free(P.gvcf_paths); free(P.bulks); return 2; }
+    if (P.is_bulk && P.nbulk) { tool_err(TOOL, "--is-bulk and -b: a bulk is not packed against another bulk"); free(P.gvcf_paths); free(P.bulks); return 2; }
+    if (P.jopts && !P.is_bulk) { tool_err(TOOL, "--java-options is for --is-bulk (the bulk's GenotypeGVCFs)"); free(P.gvcf_paths); free(P.bulks); return 2; }
     const char *in = argv[optind];
     int ret = 1, nworkers = threads > 0 ? threads : 1, started = 0;
     pthread_t *th = NULL;
@@ -598,6 +701,7 @@ int pack_main(int argc, char **argv)
     }
     if (!(P.fai = fai_load(ref))) { tool_err(TOOL, "cannot load the index of %s", ref); goto done; }
     P.ref_path = ref;
+    if (P.is_bulk && geno_start(&P, ref, out, nworkers) < 0) goto done;
     if (bg_acc_init(&P.bg) < 0) { tool_err(TOOL, "out of memory"); goto done; }
     {
         kstring_t t = {0};
@@ -639,6 +743,16 @@ int pack_main(int argc, char **argv)
     if (P.ev_path) {
         unlink(P.ev_path);
         kstring_t t = {0}; ksprintf(&t, "%s.tbi", P.ev_path); unlink(t.s); free(t.s);
+    }
+    if (P.geno_pid > 0) {   /* pack failed while the genotyping ran: stop it */
+        kill(-P.geno_pid, SIGTERM);
+        int st; while (waitpid(P.geno_pid, &st, 0) < 0 && errno == EINTR) ;
+    }
+    if (P.geno_prefix) {
+        static const char *kinds[] = {"genotyped.vcf.gz", "genotyped.vcf.gz.tbi", "forced.vcf.gz", "forced.vcf.gz.tbi", "g.vcf.gz", "g.vcf.gz.tbi"};
+        for (int k = 0; k < P.nj; k++)
+            for (int q = 0; q < 6; q++) { kstring_t t = {0}; ksprintf(&t, "%s.%s.%s", P.geno_prefix, P.J[k].chrom, kinds[q]); unlink(t.s); free(t.s); }
+        free(P.geno_prefix);
     }
     for (int k = 0; k < P.nj; k++) {
         job_t *j = &P.J[k];
