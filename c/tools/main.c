@@ -23,6 +23,7 @@ int main(int argc, char **argv)
     if (argc >= 2 && strcmp(argv[1], "crev-info") == 0) return crev_info_main(argc - 1, argv + 1);
     if (argc >= 2 && strcmp(argv[1], "crev-add") == 0) return crev_add_main(argc - 1, argv + 1);
     if (argc >= 2 && strcmp(argv[1], "crev-recover") == 0) return crev_recover_main(argc - 1, argv + 1);
+    if (argc >= 2 && strcmp(argv[1], "crev-set") == 0) return crev_set_main(argc - 1, argv + 1);
     if (argc >= 2 && strcmp(argv[1], "count-cigars") == 0) return count_cigars_main(argc - 1, argv + 1);
     if (argc >= 2 && strcmp(argv[1], "hc-sites") == 0) return hc_sites_main(argc - 1, argv + 1);
     if (argc >= 2 && strcmp(argv[1], "hc-score") == 0) return hc_score_main(argc - 1, argv + 1);

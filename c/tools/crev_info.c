@@ -10,6 +10,7 @@
 #include <unistd.h>
 
 #include "../crev/zipmember.h"
+#include "crev_meta.h"
 #include "tools.h"
 
 /* Human-readable rendering: a small JSON walker (the manifest is ours, but
@@ -205,7 +206,8 @@ int crev_info_main(int argc, char **argv)
                 "Usage: scantk crev info [--json] FILE.crev\n\n"
                 "Prints what the CREV file's manifest records: format version, scheme, source\n"
                 "BAM, reference, read counts (kept, dropped, ghosts) and members, then every file\n"
-                "in it, including those pack and crev add wrote, with sizes.\n"
+                "in it, including those pack and crev add wrote, with sizes; and the sample, its donor\n"
+                "(meta/sample.json; scantk crev set changes it) and kind (bulk if it has bulk/ members).\n"
                 "  --json   the manifest itself (JSON), exactly as stored\n");
         return argc == 2 && (!strcmp(argv[1], "-h") || !strcmp(argv[1], "--help")) ? 0 : 2;
     }
@@ -235,6 +237,18 @@ int crev_info_main(int argc, char **argv)
         jspace(&c);
         if (c.p < c.end && *c.p == '{') jobject(&c, stdout, 0); else c.bad = 1;
         if (c.bad) { tool_err("crev info", "%s: the manifest is not valid JSON; try --json", path); free(buf); close(fd); return 1; }
+        /* meta/sample.json (editable: scantk crev set), and the kind collate gives the sample */
+        char *ms = NULL, *md = NULL;
+        int r = crev_meta_read("crev info", path, &ms, &md);
+        int isbulk = 0;
+        crev_entry *e; uint64_t ne, cd;
+        if (crev_list_members(fd, &e, &ne, &cd) == 0) {
+            for (uint64_t i = 0; i < ne; i++) if (strncmp(e[i].name, "bulk/", 5) == 0) isbulk = 1;
+            crev_free_entries(e, ne);
+        }
+        if (r == 0) printf("sample (%s): %s, donor %s, %s\n", CREV_META_MEMBER, ms, md ? md : "(none)", isbulk ? "bulk (has bulk/)" : "cell");
+        else if (r == 1) printf("sample: no %s (not made by scantk pack)\n", CREV_META_MEMBER);
+        free(ms); free(md);
         if (print_files(fd) < 0) { tool_err("crev info", "cannot list the files of %s", path); free(buf); close(fd); return 1; }
     }
     close(fd);

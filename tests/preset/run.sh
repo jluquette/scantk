@@ -122,7 +122,7 @@ export SCANTK_PRESET_ECHO=1
 scantk hc -I x.bam -O y.g.vcf.gz | tr '\n' ' ' > hc.args
 scantk hc -R other.fa -I x.bam -O y.g.vcf.gz | tr '\n' ' ' > hc_r.args
 scantk hc -I x.bam --no-preset -O y.g.vcf.gz | tr '\n' ' ' > hc_np.args
-scantk collate region -r 22:1-10 -o o.collate c.crev | tr '\n' ' ' > region.args
+scantk collate region -r 22:1-10 -o o.collate --bulk b --sample b.crev --sample c.crev | tr '\n' ' ' > region.args
 scantk collate gather -o g.json r.collate | tr '\n' ' ' > gather.args
 scantk collate view r.collate | tr '\n' ' ' > view.args
 scantk pack -g g.vcf.gz -o c.crev c.bam | tr '\n' ' ' > pack.args
@@ -134,7 +134,7 @@ bash s1.sh 2> s1.err || { cat s1.err; fail "hook session"; }
 [ "$(cat hc.args)" = "hc -R $R --dbsnp $OUT/dbsnp.vcf.gz -I x.bam -O y.g.vcf.gz " ] || fail "hc: $(cat hc.args)"
 [ "$(cat hc_r.args)" = "hc --dbsnp $OUT/dbsnp.vcf.gz -R other.fa -I x.bam -O y.g.vcf.gz " ] || fail "hc -R: $(cat hc_r.args)"
 [ "$(cat hc_np.args)" = "hc -I x.bam -O y.g.vcf.gz " ] || fail "hc --no-preset: $(cat hc_np.args)"
-[ "$(cat region.args)" = "collate region -T $R --dbsnp $OUT/dbsnp.vcf.gz -r 22:1-10 -o o.collate c.crev " ] || fail "region: $(cat region.args)"
+[ "$(cat region.args)" = "collate region -T $R --dbsnp $OUT/dbsnp.vcf.gz -r 22:1-10 -o o.collate --bulk b --sample b.crev --sample c.crev " ] || fail "region: $(cat region.args)"
 [ "$(cat gather.args)" = "collate gather --dbsnp $OUT/dbsnp.vcf.gz --eagle-ref $OUT/eagle/p_chr{chrom}.bcf --genetic-map $OUT/gmap.txt.gz -o g.json r.collate " ] \
     || fail "gather: $(cat gather.args)"
 [ "$(cat view.args)" = "collate view r.collate " ] || fail "view: $(cat view.args)"

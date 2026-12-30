@@ -5,7 +5,8 @@
 #   scantk combine --gvcf G [--cell-reads crev:...] ...  joint phase of two-phase calling
 #   (scantk bulk was removed 2026-12-30: scantk pack --is-bulk genotypes the bulk)
 #   scantk pack -T REF -g CELL.g.vcf.gz [-g ...] -o CELL.crev CELL.bam  a cell's CREV: reads, GVCFs, pileup evidence
-#   scantk collate region -r REGION -o OUT.collate [-b BULK.crev] CELL.crev ...  step 2: one region across cells; view: print/check
+#   scantk crev set FILE.crev donor=ID  change the donor a CREV records (meta/sample.json)
+#   scantk collate region -r REGION -o OUT.collate --bulk NAME --sample CREV[,READS] ...  step 2: one region; roles from CREV donors
 #   scantk collate gather -o CHROM.json REGION.collate ...  step 2: germline, phasing, dbSNP per chromosome
 #   scantk refine -j CHROM.json -c CELL -o OUT.tsv.gz --fit-out FIT.tsv  step 3: one cell and chromosome
 #   scantk refine-genome --cell CELL --out PREFIX CHROM:SCORES:ANNOT:DEPTH ...  step 3: FDR, calls, burdens
@@ -297,7 +298,7 @@ case $cmd in
             info)
                 [ -x "$ROOT/build/scantk-tools" ] || die "$ROOT/build/scantk-tools not built: run 'make' in $ROOT"
                 exec "$ROOT/build/scantk-tools" crev-info "$@" ;;
-            add|recover)
+            add|recover|set)
                 [ -x "$ROOT/build/scantk-tools" ] || die "$ROOT/build/scantk-tools not built: run 'make' in $ROOT"
                 exec "$ROOT/build/scantk-tools" "crev-$sub" "$@" ;;
             url)  # reads plus an explicit index: htslib does not look inside URLs for one
@@ -306,7 +307,7 @@ case $cmd in
                 echo "crev:$f!/reads.cram##idx##crev:$f!/reads.cram.crai" ;;
             htspath)  # the plugin's directory, then htslib's own plugins
                 echo "$ROOT/build:${HTS_PATH:-}" ;;
-            *) die "usage: scantk crev make|info|add|recover|url|htspath ..." ;;
+            *) die "usage: scantk crev make|info|add|recover|set|url|htspath ..." ;;
         esac ;;
     count-cigars|hc-sites|hc-score|pack)
         [ -x "$ROOT/build/scantk-tools" ] || die "$ROOT/build/scantk-tools not built: run 'make' in $ROOT"

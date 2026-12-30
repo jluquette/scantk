@@ -13,6 +13,8 @@ The steps:
    - A CREV is one file holding the reads (W qualities by default), the GVCFs and the evidence tables. It is
      the sample's long-term copy, for later runs' panels.
    - For the donor's bulk, `pack --is-bulk` also genotypes it.
+   - Every CREV records its sample and donor (`meta/sample.json`). The bulk is given `--donor`; each cell
+     takes its bulk's donor through `pack -b`. collate gives every sample its role from these.
 2. **Collate:** `scantk collate region` per region, across the run's samples and the panel, then
    `scantk collate gather` per chromosome.
 3. **Refine:** `scantk refine` per cell and chromosome, then `scantk refine-genome` per cell.
@@ -46,16 +48,18 @@ members:
 
 1465's bulk is needed too, because its neuron's hc and pack take it as `--bulk`.
 
+Each bulk gets a donor ID. A study prefix keeps IDs from different studies apart.
+
 ```bash
 for b in 4643_liver 1465_heart; do
     scantk hc -I $C/$b.chr22.cram -L $R1 -O hc/$b.22.part1.g.vcf.gz > hc/$b.22.part1.log 2>&1 &
     scantk hc -I $C/$b.chr22.cram -L $R2 -O hc/$b.22.part2.g.vcf.gz > hc/$b.22.part2.log 2>&1 &
 done; wait
 for b in 4643_liver 1465_heart; do
-    scantk pack --is-bulk -@ 2 -g hc/$b.22.part1.g.vcf.gz -g hc/$b.22.part2.g.vcf.gz \
+    scantk pack --is-bulk --donor lodato2015:${b%_*} -@ 2 -g hc/$b.22.part1.g.vcf.gz -g hc/$b.22.part2.g.vcf.gz \
         -o bulk/$b.crev $C/$b.chr22.cram > bulk/$b.pack.log 2>&1 &
 done; wait
-scantk crev info bulk/4643_liver.crev    # scheme W; hc/22.g.vcf.gz (the two pieces joined); bulk/ genotyped, forced, interval
+scantk crev info bulk/4643_liver.crev    # donor lodato2015:4643, bulk; scheme W; hc/22.g.vcf.gz (the two pieces joined); bulk/ genotyped, forced, interval
 ```
 
 ## 2. Step 1, per cell: hc in pieces (with the donor's bulk), then pack
@@ -78,32 +82,40 @@ scantk pack -@ 2 -b bulk/1465_heart.crev -g hc/1465_neuron12.22.part1.g.vcf.gz -
 wait
 ```
 
+Each cell's CREV now records its bulk's donor: lodato2015:4643 for the 4643 neurons, lodato2015:1465 for
+1465_neuron12. If a donor ID is wrong, change it with `scantk crev set FILE.crev donor=ID`.
+
 The 1465_heart CREV from step 1 is already a packed sample. It serves as a panel sample as it is.
 
 ## 3. Step 2: collate, one job per region, then gather
 
-Each line of the list files is `CREV<TAB>READS`, or just `CREV`. Use absolute paths.
+collate takes every sample's role from its CREV:
+- `--bulk 4643_liver` names the run's bulk. Its donor, lodato2015:4643, is the run's donor.
+- The run's donor's other samples are the run's cells.
+- Every other donor's samples are panel samples, bulks included.
+- A run cell must have been packed against the run's bulk (`pack -b`). Otherwise collate stops: its donor
+  ID is probably wrong.
+
+Each sample is `--sample CREV`, or `--sample CREV,READS` to read the reads from READS instead of the CREV.
+Use absolute paths.
 - The run's bulk and cells give their CRAM; collate refuses their W reads.
 - Panel samples give only their CREV.
+- For many samples, or paths with commas, use `--samples-file FILE` (lines `CREV` or `CREV<TAB>READS`).
 
 ```bash
-printf '%s\t%s\n' $W/bulk/4643_liver.crev $C/4643_liver.chr22.cram > collate/bulks.txt
-for c in $CELLS; do printf '%s\t%s\n' $W/crev/$c.crev $C/$c.chr22.cram; done > collate/cells.txt
-printf '%s\n' $W/bulk/1465_heart.crev $W/crev/1465_neuron12.crev >> collate/cells.txt
-scantk collate region -@ 2 -r $R1 -o collate/22.part1.collate \
-    --bulks-file collate/bulks.txt --cells-file collate/cells.txt \
-    --panel-sample 1465_heart --panel-sample 1465_neuron12 > collate/22.part1.log 2>&1 &
-scantk collate region -@ 2 -r $R2 -o collate/22.part2.collate \
-    --bulks-file collate/bulks.txt --cells-file collate/cells.txt \
-    --panel-sample 1465_heart --panel-sample 1465_neuron12 > collate/22.part2.log 2>&1 &
+S="--sample $W/bulk/4643_liver.crev,$C/4643_liver.chr22.cram"
+for c in $CELLS; do S="$S --sample $W/crev/$c.crev,$C/$c.chr22.cram"; done
+S="$S --sample $W/bulk/1465_heart.crev --sample $W/crev/1465_neuron12.crev"
+scantk collate region -@ 2 -r $R1 -o collate/22.part1.collate --bulk 4643_liver $S > collate/22.part1.log 2>&1 &
+scantk collate region -@ 2 -r $R2 -o collate/22.part2.collate --bulk 4643_liver $S > collate/22.part2.log 2>&1 &
 wait
-scantk collate view --manifest collate/22.part1.collate        # roles: bulk / cell / panel
+scantk collate view --manifest collate/22.part1.collate        # each sample's role, donor and kind (bulk/cell)
 scantk collate view --sample 1465_neuron12 collate/22.part1.collate | head
 scantk collate gather -o collate/22.json collate/22.part1.collate collate/22.part2.collate
 ```
 
-To see the refusal, drop the CRAM column from a 4643 cell's line. collate then says that cell's reads are in a
-W CREV, which only `--panel-sample` samples may use.
+To see the refusal, drop `,$C/...cram` from a 4643 cell. collate then says that cell's reads are in a W
+CREV, which only panel samples may use.
 
 What the panel role does:
 - Panel samples' GVCFs and evidence go to the reassembly step, and their reads assemble there.
@@ -111,7 +123,14 @@ What the panel role does:
 - They never add a catalog allele of their own, and they are not in the sharing test, the 1-read filter or the
   SNV quality gate.
 - They are never refined or called.
-- 1465's bulk is listed as a cell with `--panel-sample`, not in bulks.txt: bulks.txt means "this donor's bulk".
+- The manifest records each one's kind: 1465_heart is a bulk (it has `bulk/` members), 1465_neuron12 a cell.
+
+collate also warns when donor IDs look wrong:
+- a panel sample packed against the run's bulk;
+- one donor ID whose samples are tied to two different bulks (two individuals sharing an ID, or a donor
+  with two bulks).
+
+A second bulk of the run's donor is treated as a cell for now.
 
 ## 4. Step 3: refine (the run's cells only), all cells at once
 

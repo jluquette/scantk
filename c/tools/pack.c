@@ -64,6 +64,7 @@
 
 #include "../crev/zipmember.h"
 #include "crev_build.h"
+#include "crev_meta.h"
 #include "gvcf_pile.h"
 #include "pack_bg.h"
 #include "tools.h"
@@ -105,6 +106,8 @@ typedef struct {
     /* background tables */
     const char *ref_path;
     char **bulks; int nbulk;
+    /* meta/sample.json: the sample (its GVCFs' column), the donor (--donor, or the -b bulks'); the -b bulks' sample names */
+    char *sample, *donor; char **bulk_samples;
     bgacc_t bg;
     char *noise_path, *germ_path;
     /* the joined GVCF per chromosome, and --is-bulk's genotyping (libexec/scantk-bulk-genotype), both in the
@@ -151,7 +154,13 @@ static void usage(FILE *f)
         "                           and store bulk/CHROM.genotyped.vcf.gz, bulk/CHROM.forced.vcf.gz\n"
         "                           (its non-reference sites: scantk hc --bulk forces them into each\n"
         "                           cell) and bulk/CHROM.interval.txt. Not with -b\n"
-        "      --java-options S     with --is-bulk: java options for GenotypeGVCFs\n");
+        "      --java-options S     with --is-bulk: java options for GenotypeGVCFs\n"
+        "      --donor ID           the individual the sample comes from, stored in meta/sample.json with\n"
+        "                           the sample name (scantk collate assigns roles by it; change it later\n"
+        "                           with scantk crev set). Required with --is-bulk; with -b it is the\n"
+        "                           bulk's donor, and a different --donor is refused. ID: 1-200 printable\n"
+        "                           characters, no whitespace, '\"' or '\\'; e.g. a study prefix plus the\n"
+        "                           donor's name (lodato2015:1465) keeps IDs from different studies apart\n");
 }
 
 static const char *base_name(const char *p)
@@ -729,6 +738,8 @@ static int on_done(void *ctx, const sam_hdr_t *hdr, kstring_t *m)
     ksprintf(m, ", \"background\": {\"noise\": \"stats/noise.tsv.gz\", \"germline\": %s, \"bulks\": [",
              P->nbulk ? "\"stats/germline.tsv.gz\"" : "null");
     for (int i = 0; i < P->nbulk; i++) ksprintf(m, "%s\"%s\"", i ? ", " : "", base_name(P->bulks[i]));
+    ksprintf(m, "], \"bulk_samples\": [");
+    for (int i = 0; i < P->nbulk; i++) ksprintf(m, "%s\"%s\"", i ? ", " : "", P->bulk_samples[i]);
     ksprintf(m, "], \"exclusion_bp\": %d, \"reference_block_positions\": %lld, \"excluded_near_bulk_sites\": %lld, "
              "\"no_context\": %lld, \"bulk_sites\": %lld, \"germline_sites\": %lld, \"germline_unresolved\": %lld, " BG_BINS_JSON "}},\n",
              P->nbulk ? BG_EXCLUDE_BP : 0, P->bg.n_block, P->bg.n_excluded, P->bg.n_noctx, P->bg.n_bulk_sites, P->bg.n_germ, P->bg.n_germ_unresolved);
@@ -753,6 +764,10 @@ static int add_members(void *ctx, crev_zip *z)
     if (crev_zip_add_file(z, "evidence.tsv.gz", P->ev_path) < 0 || crev_zip_add_file(z, "evidence.tsv.gz.tbi", a.s) < 0) ret = -1;
     if (ret == 0 && crev_zip_add_file(z, "stats/noise.tsv.gz", P->noise_path) < 0) ret = -1;
     if (ret == 0 && P->nbulk && crev_zip_add_file(z, "stats/germline.tsv.gz", P->germ_path) < 0) ret = -1;
+    if (ret == 0) {
+        crev_meta_json(&b, P->sample, P->donor);
+        if (crev_zip_add_bytes(z, CREV_META_MEMBER, b.s, b.l) < 0) ret = -1;
+    }
     for (int k = 0; k < P->nj && ret == 0; k++) {
         a.l = 0; b.l = 0;
         ksprintf(&a, "hc/%s.g.vcf.gz", P->J[k].chrom);
@@ -780,7 +795,7 @@ static int add_members(void *ctx, crev_zip *z)
 
 int pack_main(int argc, char **argv)
 {
-    enum { OPT_PMIN = 1, OPT_PARTIAL, OPT_REMOVE, OPT_PAIRS, OPT_ISBULK, OPT_JOPTS };   /* -b: --bulk */
+    enum { OPT_PMIN = 1, OPT_PARTIAL, OPT_REMOVE, OPT_PAIRS, OPT_ISBULK, OPT_JOPTS, OPT_DONOR };   /* -b: --bulk */
     static const struct option lopts[] = {
         {"reference", required_argument, NULL, 'T'}, {"gvcf", required_argument, NULL, 'g'},
         {"output", required_argument, NULL, 'o'}, {"threads", required_argument, NULL, '@'},
@@ -788,9 +803,10 @@ int pack_main(int argc, char **argv)
         {"partial", no_argument, NULL, OPT_PARTIAL}, {"count-pairs-once", no_argument, NULL, OPT_PAIRS},
         {"remove-gvcfs", no_argument, NULL, OPT_REMOVE}, {"bulk", required_argument, NULL, 'b'},
         {"is-bulk", no_argument, NULL, OPT_ISBULK}, {"java-options", required_argument, NULL, OPT_JOPTS},
+        {"donor", required_argument, NULL, OPT_DONOR},
         {"help", no_argument, NULL, 'h'}, {NULL, 0, NULL, 0}
     };
-    const char *ref = NULL, *out = NULL;
+    const char *ref = NULL, *out = NULL, *donor_opt = NULL;
     int threads = 0, scheme = 2, c;   /* W */
     pack_t P;
     memset(&P, 0, sizeof P);
@@ -816,6 +832,7 @@ int pack_main(int argc, char **argv)
         case OPT_REMOVE: P.remove_gvcfs = 1; break;
         case OPT_ISBULK: P.is_bulk = 1; break;
         case OPT_JOPTS: P.jopts = optarg; break;
+        case OPT_DONOR: donor_opt = optarg; break;
         case 'h': usage(stdout); free(P.gvcf_paths); free(P.bulks); return 0;
         default: usage(stderr); free(P.gvcf_paths); free(P.bulks); return 2;
         }
@@ -823,6 +840,11 @@ int pack_main(int argc, char **argv)
     if (!ref || !out || !P.ngvcf || optind != argc - 1) { usage(stderr); free(P.gvcf_paths); free(P.bulks); return 2; }
     if (P.is_bulk && P.nbulk) { tool_err(TOOL, "--is-bulk and -b: a bulk is not packed against another bulk"); free(P.gvcf_paths); free(P.bulks); return 2; }
     if (P.jopts && !P.is_bulk) { tool_err(TOOL, "--java-options is for --is-bulk (the bulk's GenotypeGVCFs)"); free(P.gvcf_paths); free(P.bulks); return 2; }
+    if (donor_opt && !crev_meta_valid(donor_opt)) {
+        tool_err(TOOL, "--donor '%s': use 1-200 printable characters, no whitespace, '\"' or '\\'", donor_opt);
+        free(P.gvcf_paths); free(P.bulks); return 2;
+    }
+    if (P.is_bulk && !donor_opt) { tool_err(TOOL, "--is-bulk needs --donor ID: the individual this bulk comes from"); free(P.gvcf_paths); free(P.bulks); return 2; }
     const char *in = argv[optind];
     int ret = 1, nworkers = threads > 0 ? threads : 1, started = 0;
     pthread_t *th = NULL;
@@ -834,6 +856,32 @@ int pack_main(int argc, char **argv)
     for (int i = 0; i < P.ngvcf; i++)
         for (int k = 0; k < i; k++)
             if (strcmp(P.gvcf_paths[i], P.gvcf_paths[k]) == 0) { tool_err(TOOL, "%s is given twice", P.gvcf_paths[i]); goto done; }
+    /* the sample (its GVCFs' sample column; join_chrom checks the parts agree) and its donor */
+    {
+        kstring_t cl = {0};
+        if (chrom_line(P.gvcf_paths[0], &cl) < 0) { tool_err(TOOL, "%s has no #CHROM line", P.gvcf_paths[0]); free(cl.s); goto done; }
+        char *t = cl.s; int col = 0;
+        for (char *q = cl.s; ; q++) if (*q == '\t' || *q == '\0') { if (++col == 10) { P.sample = strndup(t, (size_t)(q - t)); break; } if (!*q) break; t = q + 1; }
+        free(cl.s);
+        if (!P.sample) { tool_err(TOOL, "%s has no sample column", P.gvcf_paths[0]); goto done; }
+        if (!crev_meta_valid(P.sample)) { tool_err(TOOL, "%s: sample name '%s' has whitespace, '\"' or '\\', or is too long", P.gvcf_paths[0], P.sample); goto done; }
+    }
+    P.bulk_samples = calloc((size_t)(P.nbulk > 0 ? P.nbulk : 1), sizeof *P.bulk_samples);
+    for (int i = 0; i < P.nbulk; i++) {
+        char *bd = NULL;
+        int r = crev_meta_read(TOOL, P.bulks[i], &P.bulk_samples[i], &bd);
+        if (r == 1) tool_err(TOOL, "-b %s has no %s: pack it again with scantk pack --is-bulk --donor ID", P.bulks[i], CREV_META_MEMBER);
+        else if (r == 0 && !bd) tool_err(TOOL, "-b %s (%s) records no donor: set one with scantk crev set %s donor=ID",
+                                         P.bulks[i], P.bulk_samples[i], P.bulks[i]);
+        else if (r == 0 && P.donor && strcmp(bd, P.donor) != 0)
+            tool_err(TOOL, "the -b bulks come from different donors (%s and %s): a cell is packed against its own donor's bulk", P.donor, bd);
+        else if (r == 0 && donor_opt && strcmp(bd, donor_opt) != 0)
+            tool_err(TOOL, "--donor %s, but the bulk %s (%s) is from donor %s: a cell is packed against its own donor's bulk "
+                     "(leave out --donor to take the bulk's)", donor_opt, P.bulk_samples[i], P.bulks[i], bd);
+        if (r != 0 || !bd || (P.donor && strcmp(bd, P.donor) != 0) || (donor_opt && strcmp(bd, donor_opt) != 0)) { free(bd); goto done; }
+        if (!P.donor) P.donor = bd; else free(bd);
+    }
+    if (!P.donor && donor_opt) P.donor = strdup(donor_opt);
     /* the BAM's contigs */
     if (!(fin = sam_open(in, "r")) || hts_set_fai_filename(fin, ref) < 0 || !(hdr = sam_hdr_read(fin))) {
         tool_err(TOOL, "cannot read the header of %s", in); goto done;
@@ -955,6 +1003,8 @@ int pack_main(int argc, char **argv)
         free(t.s);
     }
     free(P.join_prefix); free(P.geno_prefix); free(P.geno_pids);
+    for (int i = 0; P.bulk_samples && i < P.nbulk; i++) free(P.bulk_samples[i]);
+    free(P.bulk_samples); free(P.sample); free(P.donor);
     for (int k = 0; k < P.nj; k++) {
         job_t *j = &P.J[k];
         for (size_t ti = 0; ti < j->T.n; ti++) {

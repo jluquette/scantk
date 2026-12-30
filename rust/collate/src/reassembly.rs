@@ -27,7 +27,7 @@ use crate::region::par_map;
 pub struct Cfg { pub java_options: String, pub pad: u32, pub dbsnp: String, pub mode: String,
                  /// DIR/NAME.events.tsv per sample (indel events, for combine's assembly screen)
                  pub events_dir: Option<String>,
-                 /// cross-sample panel cells (--panel-sample): never admitted to assembly as carriers
+                 /// cross-sample panel samples (other donors'): never admitted to assembly as carriers
                  pub panel: Vec<String>,
                  /// samples never screened (h2: the bulks)
                  pub always: Vec<String>,

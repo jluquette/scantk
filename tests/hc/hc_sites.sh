@@ -77,7 +77,7 @@ grep -q "WARNING: mini:1-20000 is part of a chromosome" sub.err || fail "no warn
 # the bulk's CREV: scantk pack --is-bulk. K here, because collate reads the run's bulk from it below
 # (the pipeline packs W and gives collate the CRAM); cell.crev (crev make) is for pack's reads check.
 "$ROOT/bin/scantk" crev make -T ref.fa -o cell.crev cell.bam > crev_cell.log 2>&1 || fail "crev make cell"
-bpack() { "$ROOT/bin/scantk" pack --is-bulk --java-options "-Xmx1g" -T ref.fa "$@"; }
+bpack() { "$ROOT/bin/scantk" pack --is-bulk --donor lodato:mini --java-options "-Xmx1g" -T ref.fa "$@"; }
 bpack -s K -g bulk.g.vcf.gz -o bulk.crev bulk.bam > bulk.log 2>&1 || { tail -20 bulk.log >&2; fail "pack --is-bulk"; }
 bm=$(unzip -l bulk.crev | awk '$4 ~ /^(hc|bulk)\// {print $4}' | sort | tr '\n' ' ')
 [ "$bm" = "bulk/mini.forced.vcf.gz bulk/mini.forced.vcf.gz.tbi bulk/mini.genotyped.vcf.gz bulk/mini.genotyped.vcf.gz.tbi bulk/mini.interval.txt hc/mini.g.vcf.gz hc/mini.g.vcf.gz.tbi " ] \
@@ -122,6 +122,11 @@ if "$ROOT/bin/scantk" hc -R ref.fa -I cell.bam -L mini:20001-40000 --bulk bulkpa
 grep -q "covers only mini:1-30000" hcout.log || { cat hcout.log; fail "hc --bulk outside the interval: wrong message"; }
 # refusals: --is-bulk with -b; scantk bulk (removed)
 if bpack -b bulk.crev -g bulk.g.vcf.gz -o bad.crev bulk.bam > isb.log 2>&1; then fail "pack accepted --is-bulk with -b"; fi
+if "$ROOT/bin/scantk" pack --is-bulk -T ref.fa -g bulk.g.vcf.gz -o bad.crev bulk.bam > isd.log 2>&1; then fail "pack --is-bulk accepted no --donor"; fi
+grep -q "\-\-is-bulk needs --donor" isd.log || { cat isd.log; fail "pack --is-bulk without --donor: wrong message"; }
+bname=$(tabix -H bulk.g.vcf.gz | awk '/^#CHROM/ {print $10}')
+cname=$(tabix -H cell.g.vcf.gz | awk '/^#CHROM/ {print $10}')
+[ "$(unzip -p bulk.crev meta/sample.json)" = "{\"sample\": \"$bname\", \"donor\": \"lodato:mini\"}" ] || fail "pack --is-bulk: meta/sample.json is $(unzip -p bulk.crev meta/sample.json)"
 grep -q "not packed against another bulk" isb.log || { cat isb.log; fail "pack --is-bulk -b: wrong message"; }
 if "$ROOT/bin/scantk" bulk --crev bulk.crev -L mini > bulkrm.log 2>&1; then fail "scantk bulk still runs"; fi
 grep -q "scantk bulk was removed" bulkrm.log || { cat bulkrm.log; fail "scantk bulk: wrong message"; }
@@ -146,8 +151,8 @@ np=$(($(gzip -dc pile.tsv.gz | wc -l) - 1))
 # scantk pack: the cell's CREV (reads, GVCFs, evidence table) in one pass over the BAM
 pack() { "$ROOT/bin/scantk" pack -T ref.fa "$@"; }
 # K: the reads are compared with crev make's below, and collate reads the run's samples from K CREVs here
-pack -@ 2 -s K -g cell.g.vcf.gz -o pack.crev cell.bam > pack.log 2>&1 || { cat pack.log; fail "scantk pack"; }
-pack -s K -g cellpart.g.vcf.gz -g cellpart2.g.vcf.gz -o pack2.crev cell.bam > pack2.log 2>&1 || { cat pack2.log; fail "scantk pack on two parts"; }
+pack -@ 2 -s K -b bulk.crev -g cell.g.vcf.gz -o pack.crev cell.bam > pack.log 2>&1 || { cat pack.log; fail "scantk pack"; }
+pack -s K -b bulk.crev -g cellpart.g.vcf.gz -g cellpart2.g.vcf.gz -o pack2.crev cell.bam > pack2.log 2>&1 || { cat pack2.log; fail "scantk pack on two parts"; }
 for m in manifest.json reads.cram reads.cram.crai evidence.tsv.gz evidence.tsv.gz.tbi hc/mini.g.vcf.gz hc/mini.g.vcf.gz.tbi; do
     unzip -l pack.crev | awk '{print $4}' | grep -qx "$m" || fail "pack.crev has no $m"
 done
@@ -183,7 +188,7 @@ unzip -p pack.crev evidence.tsv.gz | gzip -dc | awk -F'\t' 'NR > 1 {print $2"\t"
 gzip -dc phased.tsv.gz | awk 'NR > 1 {print $2}' > hpos.txt
 extra=$(comm -13 hs_pile.txt pk.txt | awk -F'\t' 'NR == FNR {h[$1] = 1; next} !(($1 in h) || (($1 + 1) in h))' hpos.txt - | wc -l)
 [ "$extra" -eq 0 ] || fail "pack has $extra evidence rows hc-sites --reads does not explain"
-pack -s K -g cellpart.g.vcf.gz -o pack3.crev cell.bam > pack3.log 2>&1 || { cat pack3.log; fail "pack refused a GVCF covering part of mini"; }
+pack -s K -b bulk.crev -g cellpart.g.vcf.gz -o pack3.crev cell.bam > pack3.log 2>&1 || { cat pack3.log; fail "pack refused a GVCF covering part of mini"; }
 grep -q "WARNING: the GVCFs cover only mini:1-40000 of mini" pack3.log || { cat pack3.log; fail "pack: no warning for a partial GVCF"; }
 unzip -p pack3.crev manifest.json | tr -d ' \n' | grep -q '"whole_chromosomes":false,"coverage":{"mini":"1-40000"}' \
     || fail "pack: coverage not recorded in the manifest"
@@ -197,7 +202,22 @@ grep -q "have a gap: no record at mini:20001" pack5.log || { cat pack5.log; fail
 pack --partial -g gapA.g.vcf.gz -g gapB.g.vcf.gz -o pack4.crev cell.bam > pack4.log 2>&1 || { cat pack4.log; fail "pack --partial (gaps)"; }
 # background tables: noise always, germline with --bulk; both equal an independent recount
 unzip -l pack.crev | awk '{print $4}' | grep -qx stats/noise.tsv.gz || fail "pack.crev has no stats/noise.tsv.gz"
-! unzip -l pack.crev | awk '{print $4}' | grep -qx stats/germline.tsv.gz || fail "pack without --bulk wrote a germline table"
+pack -s K -g cell.g.vcf.gz -o packnob.crev cell.bam > packnob.log 2>&1 || { cat packnob.log; fail "scantk pack without -b"; }
+! unzip -l packnob.crev | awk '{print $4}' | grep -qx stats/germline.tsv.gz || fail "pack without --bulk wrote a germline table"
+# meta/sample.json: the cell's donor comes from its -b bulk; none without -b or --donor; a --donor unlike the bulk's is refused
+[ "$(unzip -p pack.crev meta/sample.json)" = "{\"sample\": \"$cname\", \"donor\": \"lodato:mini\"}" ] || fail "pack -b: meta/sample.json is $(unzip -p pack.crev meta/sample.json)"
+[ "$(unzip -p packnob.crev meta/sample.json)" = "{\"sample\": \"$cname\", \"donor\": null}" ] || fail "pack: meta/sample.json is $(unzip -p packnob.crev meta/sample.json)"
+unzip -p pack.crev manifest.json | tr -d ' \n' | grep -q "\"bulk_samples\":\[\"$bname\"\]" || fail "pack -b: bulk_samples not in the manifest"
+if pack -b bulk.crev --donor other -g cell.g.vcf.gz -o packod.crev cell.bam > packod.log 2>&1; then fail "pack -b accepted a --donor unlike the bulk's"; fi
+grep -q "is from donor lodato:mini" packod.log || { cat packod.log; fail "pack's --donor refusal does not say why"; }
+# scantk crev set: a new donor, appended; the manifest is unchanged
+cp pack.crev setd.crev
+"$ROOT/bin/scantk" crev set setd.crev donor=lodato:other 2> setd.log || { cat setd.log; fail "crev set"; }
+[ "$(unzip -p setd.crev meta/sample.json)" = "{\"sample\": \"$cname\", \"donor\": \"lodato:other\"}" ] || fail "crev set: meta/sample.json is $(unzip -p setd.crev meta/sample.json)"
+cmp -s <(unzip -p setd.crev manifest.json) <(unzip -p pack.crev manifest.json) || fail "crev set changed the manifest"
+"$ROOT/bin/scantk" crev info setd.crev | grep -q "donor lodato:other, cell" || fail "crev info does not show the new donor"
+"$ROOT/bin/scantk" crev info bulk.crev | grep -q "donor lodato:mini, bulk" || fail "crev info does not show the bulk's kind"
+if "$ROOT/bin/scantk" crev set setd.crev donor='a b' 2> /dev/null; then fail "crev set accepted a donor with a space"; fi
 pack -b bulk.crev -g forced_bulk.g.vcf.gz -o packbg.crev cell.bam > packbg.log 2>&1 || { cat packbg.log; fail "scantk pack --bulk"; }
 "$ROOT/tests/hc/pack_bg_check.sh" packbg.crev forced_bulk.g.vcf.gz ref.fa bulk.geno.vcf.gz > bgcheck.log || { cat bgcheck.log; fail "pack's background tables"; }
 bgm=$(unzip -p packbg.crev manifest.json)
@@ -207,10 +227,10 @@ num() { echo "$bgm" | grep -o "\"$1\": [0-9]*" | awk '{print $2}'; }
 nb60=$(unzip -p packbg.crev stats/noise.tsv.gz | gzip -dc | awk -F'\t' '$2 == 60 {s += $5} END {print s + 0}')
 [ "$nb60" -eq $(( $(num reference_block_positions) - $(num excluded_near_bulk_sites) - $(num no_context) )) ] \
     || fail "pack: noise positions != reference blocks - excluded - no context"
-if pack -b cell.crev -g cell.g.vcf.gz -o packbad.crev cell.bam > packbad.log 2>&1; then fail "pack accepted a --bulk CREV without genotyped sites"; fi
+if pack -b pack.crev -g cell.g.vcf.gz -o packbad.crev cell.bam > packbad.log 2>&1; then fail "pack accepted a --bulk CREV without genotyped sites"; fi
 grep -q "has no bulk/mini.genotyped.vcf.gz" packbad.log || { cat packbad.log; fail "pack's --bulk refusal does not say why"; }
 # the default scheme, W: everything but the reads comes from the BAM, so it equals the K CREV's
-pack -g cell.g.vcf.gz -o packw.crev cell.bam > packw.log 2>&1 || { cat packw.log; fail "scantk pack (W)"; }
+pack -b bulk.crev -g cell.g.vcf.gz -o packw.crev cell.bam > packw.log 2>&1 || { cat packw.log; fail "scantk pack (W)"; }
 unzip -p packw.crev manifest.json | tr -d ' \n' | grep -q '"scheme":"W"' || fail "pack: the default scheme is not W"
 for m in evidence.tsv.gz stats/noise.tsv.gz hc/mini.g.vcf.gz hc/mini.g.vcf.gz.tbi; do
     cmp -s <(unzip -p packw.crev $m) <(unzip -p pack.crev $m) || fail "pack W: $m differs from pack K"; done
@@ -220,14 +240,15 @@ echo "      background tables: $(cut -d'(' -f2 bgcheck.log | tr -d ')'); totals 
 # scantk collate region / view (built when cargo was on PATH at make time)
 if [ -x "$ROOT/build/scantk-collate" ]; then
     clt() { "$ROOT/bin/scantk" collate "$@"; }
-    clt region --reassembly none -T ref.fa -r mini -o whole.collate -b bulk.crev -@ 2 pack.crev 2> clt.log || { cat clt.log; fail "collate region"; }
-    clt region --reassembly none -T ref.fa -r mini:1-30000 -o p1.collate -b bulk.crev pack.crev 2>> clt.log || { cat clt.log; fail "collate region (part 1)"; }
-    clt region --reassembly none -T ref.fa -r mini:30001-$LEN -o p2.collate -b bulk.crev pack.crev 2>> clt.log || { cat clt.log; fail "collate region (part 2)"; }
+    B="--bulk $bname --sample bulk.crev"
+    clt region --reassembly none -T ref.fa -r mini -o whole.collate $B -@ 2 --sample pack.crev 2> clt.log || { cat clt.log; fail "collate region"; }
+    clt region --reassembly none -T ref.fa -r mini:1-30000 -o p1.collate $B --sample pack.crev 2>> clt.log || { cat clt.log; fail "collate region (part 1)"; }
+    clt region --reassembly none -T ref.fa -r mini:30001-$LEN -o p2.collate $B --sample pack.crev 2>> clt.log || { cat clt.log; fail "collate region (part 2)"; }
     clt view --check whole.collate > /dev/null || fail "collate view --check on a fresh region file"
-    if clt region --reassembly none -T ref.fa -r mini -o cov.collate -b bulk.crev pack3.crev > cov.log 2>&1; then
+    if clt region --reassembly none -T ref.fa -r mini -o cov.collate $B --sample pack3.crev > cov.log 2>&1; then
         fail "collate accepted a cell whose GVCF does not cover the region"; fi
     grep -q "has no record at mini:50000, so it does not cover the region mini:1-50000" cov.log || { cat cov.log; fail "collate's coverage refusal: wrong message"; }
-    clt region --reassembly none -T ref.fa -r mini:1-30000 -o cov2.collate -b bulk.crev pack3.crev 2> cov2.log \
+    clt region --reassembly none -T ref.fa -r mini:1-30000 -o cov2.collate $B --sample pack3.crev 2> cov2.log \
         || { cat cov2.log; fail "collate refused a region inside the cell's coverage"; }
     ns=$(($(clt view whole.collate | wc -l) - 1))
     [ "$ns" -gt 0 ] || fail "collate: empty site catalog"
@@ -240,7 +261,7 @@ if [ -x "$ROOT/build/scantk-collate" ]; then
     done
     "$ROOT/tests/collate/check_region.sh" whole.collate mini 1 $LEN "$cname=cell.g.vcf.gz" "$bname=bulk.g.vcf.gz" > cltcheck.log \
         || { cat cltcheck.log; fail "collate: the region file disagrees with the GVCFs"; }
-    SCANTK_COLLATE_ALL_TARGETED=1 clt region --reassembly none -T ref.fa -r mini -o allt.collate -b bulk.crev pack.crev 2>> clt.log \
+    SCANTK_COLLATE_ALL_TARGETED=1 clt region --reassembly none -T ref.fa -r mini -o allt.collate $B --sample pack.crev 2>> clt.log \
         || { cat clt.log; fail "collate region (all targeted)"; }
     "$ROOT/tests/collate/check_targeted.sh" whole.collate allt.collate ref.fa "$cname=pack.crev" "$bname=bulk.crev" > clttgt.log \
         || { cat clttgt.log; fail "collate: targeted or CIGAR counts disagree with count-cigars or the evidence"; }
@@ -256,20 +277,52 @@ if [ -x "$ROOT/build/scantk-collate" ]; then
     if clt view --check bad.collate > bad.log 2>&1; then fail "collate view accepted another region's sample block"; fi
     grep -q "written for another site block" bad.log || { cat bad.log; fail "collate's refusal does not say why"; }
     # the run's own samples must be read losslessly: a W CREV's reads are refused, its CRAM/BAM accepted
-    if clt region --reassembly none -T ref.fa -r mini -o w.collate -b bulk.crev packw.crev > w.log 2>&1; then
+    if clt region --reassembly none -T ref.fa -r mini -o w.collate $B --sample packw.crev > w.log 2>&1; then
         fail "collate read a run cell from W reads"; fi
-    grep -q "which only --panel-sample" w.log || { cat w.log; fail "collate's W refusal: wrong message"; }
-    printf 'packw.crev\tcell.bam\n' > wcells.txt; printf 'bulkw.crev\tbulk.bam\n' > wbulks.txt
-    clt region --reassembly none -T ref.fa -r mini -o w.collate --bulks-file wbulks.txt --cells-file wcells.txt 2> w.log \
+    grep -q "which only panel samples" w.log || { cat w.log; fail "collate's W refusal: wrong message"; }
+    printf 'packw.crev\tcell.bam\nbulkw.crev\tbulk.bam\n' > wsamples.txt
+    clt region --reassembly none -T ref.fa -r mini -o w.collate --bulk $bname --samples-file wsamples.txt 2> w.log \
         || { cat w.log; fail "collate with W CREVs and their BAMs"; }
     for v in "" "--sample $cname" "--sample $bname"; do
         # shellcheck disable=SC2086
         cmp -s <(clt view $v w.collate) <(clt view $v whole.collate) || fail "collate: W CREVs + BAMs differ from K CREVs (view $v)"
     done
-    if clt region --reassembly none -T ref.fa -r mini -o dup.collate pack.crev pack2.crev > dup.log 2>&1; then fail "collate accepted two samples with one name"; fi
+    if clt region --reassembly none -T ref.fa -r mini -o dup.collate $B --sample pack.crev --sample pack2.crev > dup.log 2>&1; then fail "collate accepted two samples with one name"; fi
     grep -q "two samples are named" dup.log || { cat dup.log; fail "collate's duplicate-name refusal does not say why"; }
     [ ! -e dup.collate ] || fail "collate left a region file behind after refusing"
-    echo "collate: PASS ($ns sites; two regions == whole; $(cut -d'(' -f2 cltcheck.log | tr -d ')'); targeted, CIGAR and depth checks; gather; swapped block and duplicate names refused; W reads refused, W CREVs + BAMs == K)"
+    # roles from the CREVs: --sample order does not matter; W reads with ,READS; the run's donor's cell packed without -b,
+    # or against another bulk, is refused; another donor's cell is a panel sample (no effect on the cells' sites);
+    # a panel sample packed against the run's bulk is warned about
+    clt region --reassembly none -T ref.fa -r mini -o rev.collate --sample pack.crev --bulk $bname --sample bulk.crev 2> rev.log \
+        || { cat rev.log; fail "collate region (samples in another order)"; }
+    cmp -s <(clt view rev.collate) <(clt view whole.collate) || fail "collate: --sample order changed the output"
+    clt region --reassembly none -T ref.fa -r mini -o wc.collate $B --sample packw.crev,cell.bam 2> wc.log || { cat wc.log; fail "collate --sample CREV,READS"; }
+    cmp -s <(clt view wc.collate) <(clt view whole.collate) || fail "collate: --sample CREV,READS differs from the K CREV"
+    if clt region --reassembly none -T ref.fa -r mini -o nob.collate $B --sample packnob.crev > nob.log 2>&1; then fail "collate accepted a cell without a donor"; fi
+    grep -q "records no donor" nob.log || { cat nob.log; fail "collate's no-donor refusal: wrong message"; }
+    cp packnob.crev nobd.crev; "$ROOT/bin/scantk" crev set nobd.crev donor=lodato:mini 2> /dev/null
+    if clt region --reassembly none -T ref.fa -r mini -o nob.collate $B --sample nobd.crev > nob.log 2>&1; then fail "collate accepted a run cell packed without -b"; fi
+    grep -q "packed without -b" nob.log || { cat nob.log; fail "collate's no -b refusal: wrong message"; }
+    if clt region --reassembly none -T ref.fa -r mini -o nob.collate --sample bulk.crev --sample pack.crev --bulk nosuch > nob.log 2>&1; then
+        fail "collate accepted a --bulk no sample has"; fi
+    grep -q "no --sample CREV records that sample" nob.log || { cat nob.log; fail "collate's unknown --bulk refusal: wrong message"; }
+    if clt region --reassembly none -T ref.fa -r mini -o nob.collate --bulk $cname --sample bulk.crev --sample pack.crev > nob.log 2>&1; then
+        fail "collate accepted a cell as the bulk"; fi
+    grep -q "has no bulk/ members" nob.log || { cat nob.log; fail "collate's --bulk refusal: wrong message"; }
+    # a panel sample: the cell's GVCF under another name, packed against the run's bulk, then given another donor
+    (gzip -dc cell.g.vcf.gz | sed "/^#CHROM/s/\t$cname\$/\tpanelcell/") | bgzip > pcell.g.vcf.gz && tabix -p vcf pcell.g.vcf.gz
+    pack -b bulk.crev -g pcell.g.vcf.gz -o pcell.crev cell.bam > pcell.log 2>&1 || { cat pcell.log; fail "pack (panel cell)"; }
+    "$ROOT/bin/scantk" crev set pcell.crev donor=lodato:other 2> /dev/null
+    clt region --reassembly none -T ref.fa -r mini -o pan.collate $B --sample pcell.crev,cell.bam --sample pack.crev 2> pan.log || { cat pan.log; fail "collate with a panel sample"; }
+    grep -q "WARNING: panelcell .*packed against the run's bulk $bname" pan.log || { cat pan.log; fail "collate: no warning for a panel sample packed against the run's bulk"; }
+    grep -q "WARNING: donor lodato:other: its samples are tied to" pan.log && fail "collate: a donor-collision warning for one bulk"
+    roles=$(clt view --manifest pan.collate | tr -d ' \n' | grep -o '"name":"[^"]*","role":"[^"]*","donor":"[^"]*","kind":"[^"]*"' | tr '\n' ' ')
+    [ "$roles" = "\"name\":\"$bname\",\"role\":\"bulk\",\"donor\":\"lodato:mini\",\"kind\":\"bulk\" \"name\":\"$cname\",\"role\":\"cell\",\"donor\":\"lodato:mini\",\"kind\":\"cell\" \"name\":\"panelcell\",\"role\":\"panel\",\"donor\":\"lodato:other\",\"kind\":\"cell\" " ] \
+        || fail "collate: roles in the manifest: $roles"
+    cmp -s <(clt view --sample $cname pan.collate) <(clt view --sample $cname whole.collate) || fail "collate: a panel sample changed the cell's rows"
+    cmp -s <(clt view pan.collate) <(clt view whole.collate) || fail "collate: a panel sample changed the sites"
+    echo "collate: PASS ($ns sites; two regions == whole; $(cut -d'(' -f2 cltcheck.log | tr -d ')'); targeted, CIGAR and depth checks; gather; swapped block and duplicate names refused; W reads refused, W CREVs + BAMs == K;"
+    echo "         roles from CREV donors: order-free, panel sample changes no cell rows, donor/-b/--bulk refusals and warnings)"
 else
     echo "collate: SKIPPED (build/scantk-collate not built: cargo was not on PATH)"
 fi

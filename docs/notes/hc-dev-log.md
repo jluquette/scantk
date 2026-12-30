@@ -2509,3 +2509,29 @@ OUT.tmp.hc.CHROM.g.vcf.gz next to the output before going into the archive (step
 Pipeline: the bcftools concat rules (three_step_bulk_hc_join, three_step_hc) are gone; pack takes the chunk GVCFs
 directly (three_step_keep_gvcfs now keeps the chunks). Tests: hc_sites (one member; joined parts == whole GVCF's
 records; .tbi == tabix's; two-chromosome file split; duplicate and two-sample refusals), pack_remove_gvcfs.
+
+## 2026-12-30: donor IDs in CREVs; collate roles from them (Joe)
+
+Problem: collate did not know which panel samples were bulks (classic make_panel.R counts unique.cells over cells
+only and unique.bulks/sum.bulk over bulks; max.out/sum.out over every sample) or which donor any sample came from,
+and roles came from three list/flag options. Joe: keep the metadata in the CREV, not in external files, so old data
+can be reused without digging up metadata.
+- meta/sample.json {"sample", "donor"} in every CREV from pack, outside manifest.json so that editing it leaves the
+  manifest hash collate records unchanged. pack --donor ID; required with --is-bulk; with -b the cell takes the
+  bulk's donor (a different --donor, or -b bulks of different donors, refused). The manifest's
+  pack.background.bulk_samples records the -b bulks' sample names.
+- scantk crev set FILE.crev donor=ID: appends a new meta/sample.json (crev_zip_append; lock as crev add).
+  crev info shows sample, donor and kind.
+- Kind: bulk if the CREV has bulk/ members (pack --is-bulk), else cell.
+- collate region: --bulk NAME (the run's bulk; its donor is the run's donor) and --sample CREV[,READS] (repeatable)
+  or --samples-file (CREV[<TAB>READS] lines). -b, --bulks-file, --cells-file, --panel-sample and bare CREV
+  arguments are gone. Roles: the named bulk; the run donor's other samples are cells (a second bulk of the run's
+  donor too, for now: it lends read support like a cell; warned); other donors' samples are panel. Errors: a
+  sample without a donor; a run cell packed without -b or against another bulk (wrong donor ID?); --bulk not a
+  sample or not a bulk. Warnings: a panel sample packed against the run's bulk; a donor ID tied to two bulks (two
+  individuals sharing an ID, or one donor with two bulks). Order: bulk, cells by name, panel by name (output no
+  longer depends on argument order). Manifest samples gain donor and kind.
+- Pipeline: scan2 config --donor ID (default: the bulk sample's name) -> pack --is-bulk --donor; collate gets
+  --bulk and collate/samples.txt.
+- Tests (hc_sites): meta contents, inheritance, refusals, crev set (manifest unchanged), --sample order-free,
+  CREV,READS, panel sample changes no cell rows or sites, role/donor/kind in the manifest.

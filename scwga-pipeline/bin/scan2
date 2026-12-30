@@ -44,6 +44,7 @@ scan2_param_defaults = {
     'three_step_keep_gvcfs': False,   # --pipeline three_step: keep each cell's hc chunk GVCFs after pack joins them into its CREV
     'three_step_hc_chunk_mb': 10,   # --pipeline three_step: scantk hc job size (canonical pieces from 1 on each chromosome); 0 = whole chromosomes
     'three_step_count_pairs_once': False,   # --pipeline three_step: overlapping mates count once (hc, bulk, pack, collate)
+    'donor': None,   # --pipeline three_step: the donor ID stored in every CREV of the run (scantk pack --donor); None: the bulk sample's name
     'crev': False,          # make CREV files; depth, binned counts and CIGAR counts read them
     'hc_input': 'bam',      # what scantk hc reads: bam or crev
     'crev_scheme': 'K',     # CREV base qualities: K (exact), W0 or W (weak/strong)
@@ -1256,6 +1257,11 @@ if __name__ == "__main__":
         help='--pipeline three_step: count the two mates of an overlapping read pair once in every '
              'read count (scantk hc, bulk, pack and collate --count-pairs-once). Correct, but moves counts '
              'away from classic SCAN2, whose HaplotypeCaller counts both mates. [off]')
+    config_parser.add_argument('--donor', metavar='ID', default=None,
+        help='--pipeline three_step: the donor ID stored in the bulk\'s CREV and, through scantk pack -b, in '
+             'every cell\'s (scantk collate takes the run\'s cells and other donors\' panel samples from it; '
+             'scantk crev set changes it later). Give one that stays unique across studies, e.g. a study '
+             'prefix plus the donor\'s name (lodato2015:1465). [the bulk sample\'s name]')
     config_parser.add_argument('--three-step-test-region', metavar='CHROM:START-END',
         help=argparse.SUPPRESS)   # tests only: limit hc, pack and collate to one region
     config_parser.add_argument('--crev', action='store_true', default=False,

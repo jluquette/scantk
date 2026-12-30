@@ -15,7 +15,7 @@
 #
 # CREVs (2026-12-30): pack writes W CREVs (binned qualities), the samples' long-term copies for later
 # runs' panels. This run never reads W reads: hc, pack and collate read the samples' own CRAMs (or
-# BAMs), listed next to their CREVs in collate/bulks.txt and collate/cells.txt.
+# BAMs), listed next to their CREVs in collate/samples.txt.
 #   step 3, refine        scantk refine per cell and chromosome (AB model, mutation models, CIGAR
 #                         scores, static filters: scantk hc-score), then scantk refine-genome per
 #                         cell (FDR priors and FDR, calls, burdens: r-scan2's functions)
@@ -26,6 +26,7 @@
 # chromosome burdens.
 
 import os
+import shlex
 
 TS = "three_step"
 
@@ -102,6 +103,9 @@ def ts_eagle_ref(chrom):
 TS_CELLS = list(config['sc_bams'].keys())
 TS_BULK = config['bulk_sample']
 TS_BULK_CREV = TS + "/bulk/" + TS_BULK + ".crev"
+# the donor ID in every CREV of the run (config donor; default the bulk's name): the bulk's from pack --donor, each
+# cell's from its pack -b
+TS_DONOR = config.get('donor') or TS_BULK
 TS_CHRS = [ str(c) for c in config['chrs'] ]
 TS_HC_ARGS = "--dont-use-soft-clipped-bases --minimum-mapping-quality 1 --call-mmq 60 " \
              "--min-base-quality-score 10 --emit-ref-confidence BP_RESOLUTION"
@@ -129,13 +133,14 @@ rule three_step_bulk_pack:
     params:
         gvcfs=lambda wildcards, input: ' '.join('-g ' + g for g in input.gvcfs),
         partial='--partial' if TS_TEST is not None else '',
+        donor=shlex.quote(TS_DONOR),
         xmx=lambda wildcards, threads, resources: max((resources.mem_mb - 2000) // max(threads, 1) - 500, 1500)
     threads: 2
     resources:
         mem_mb=10000
     shell:
         """
-        scantk pack --is-bulk --java-options "-Xmx{params.xmx}M" {params.partial} {TS_PAIRS} -@ {threads} \
+        scantk pack --is-bulk --donor {params.donor} --java-options "-Xmx{params.xmx}M" {params.partial} {TS_PAIRS} -@ {threads} \
             -T {input.ref} {params.gvcfs} -o {output.crev} {input.bam} >& {log}
         """
 
@@ -218,15 +223,13 @@ rule three_step_pack:
 
 
 # The run's samples for collate: each CREV with its CRAM (or BAM), where collate reads the reads (the
-# CREVs' W reads are only for later runs' panels).
-rule three_step_collate_lists:
+# CREVs' W reads are only for later runs' panels). collate takes the roles from the CREVs (--bulk names the bulk).
+rule three_step_collate_samples:
     output:
-        bulks=TS + "/collate/bulks.txt",
-        cells=TS + "/collate/cells.txt"
+        TS + "/collate/samples.txt"
     run:
-        with open(output.bulks, 'w') as f:
+        with open(output[0], 'w') as f:
             f.write(os.path.abspath(TS_BULK_CREV) + '\t' + os.path.abspath(config['bulk_bam']) + '\n')
-        with open(output.cells, 'w') as f:
             for s in TS_CELLS:
                 f.write(os.path.abspath(TS + "/crev/" + s + ".crev") + '\t' + os.path.abspath(config['sc_bams'][s]) + '\n')
 
@@ -237,8 +240,7 @@ rule three_step_collate_region:
         dbsnp=config['dbsnp'],
         bulk=TS_BULK_CREV,
         cells=expand(TS + "/crev/{sample}.crev", sample=TS_CELLS),
-        bulks_list=TS + "/collate/bulks.txt",
-        cells_list=TS + "/collate/cells.txt"
+        samples=TS + "/collate/samples.txt"
     output:
         TS + "/collate/{chr}/{region}.collate"
     log:
@@ -251,6 +253,7 @@ rule three_step_collate_region:
         # >= 2 alt reads, rescore finders, assembly-graph branch pruning (bulks exempt); 'all' = every sample
         # in reassembly and PairHMM, the maximum baseline (as SCAN2's joint HaplotypeCaller)
         reassembly=config.get('three_step_reassembly', 's1'),
+        bulk=shlex.quote(TS_BULK),
         xmx=lambda wildcards, resources: max(resources.mem_mb - 2000, 2000)
     threads: 4
     resources:
@@ -259,7 +262,7 @@ rule three_step_collate_region:
         """
         {TS_COLLATE_ENV}scantk collate region -@ {threads} -T {input.ref} -r {params.region} -o {output} \
             --reassembly {params.reassembly} --dbsnp {input.dbsnp} --combine-java-options "-Xmx{params.xmx}M" \
-            --bulks-file {input.bulks_list} --cells-file {input.cells_list} >& {log}
+            --bulk {params.bulk} --samples-file {input.samples} >& {log}
         """
 
 
