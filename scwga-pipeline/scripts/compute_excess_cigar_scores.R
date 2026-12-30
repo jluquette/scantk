@@ -51,13 +51,13 @@ for (f in c(out.tab, out.tab.gz, paste0(out.tab.gz, '.tbi'))) {
         stop(paste('output file', f, 'already exists, please delete it first'))
 }
 
-suppressMessages(library(scan2))
+suppressMessages(library(scantk))
 suppressMessages(library(future))
 suppressMessages(library(progressr))
 
 if (n.cores > 1) {
     plan(multicore, workers=n.cores)
-    options(scan2.threads=n.cores)  # threaded r-scan2 code
+    options(scantk.threads=n.cores)  # threaded r-scan2 code
 } else {
     plan(sequential)
 }

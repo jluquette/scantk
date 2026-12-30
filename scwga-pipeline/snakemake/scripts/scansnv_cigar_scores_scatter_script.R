@@ -1,4 +1,4 @@
-library(scan2)
+library(scantk)
 
 load(snakemake@input[['gtobject']])
 

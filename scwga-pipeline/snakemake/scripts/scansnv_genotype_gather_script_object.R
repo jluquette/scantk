@@ -1,4 +1,4 @@
-library(scan2)
+library(scantk)
 
 gt <- do.call(concat, lapply(snakemake@input[['rdas']], function(f) {
     print(f)

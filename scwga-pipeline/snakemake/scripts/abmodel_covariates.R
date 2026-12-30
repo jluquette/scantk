@@ -46,13 +46,13 @@ for (f in c(out.tab, out.tab.gz))
     if (file.exists(f))
         stop(paste('output file', f, 'already exists, please delete it first'))
 
-suppressMessages(library(scan2))
+suppressMessages(library(scantk))
 suppressMessages(library(Rsamtools))
 suppressMessages(library(future))
 suppressMessages(library(progressr))
 plan(multicore, workers=n.cores)
-options(scan2.threads=n.cores)  # threaded r-scan2 code
-options(scan2.ab.estimator=ab.estimator)
+options(scantk.threads=n.cores)  # threaded r-scan2 code
+options(scantk.ab.estimator=ab.estimator)
 ab.fits <- get(load(abfits.path))
 
 sens.regions <- data.table::fread(bed.path)

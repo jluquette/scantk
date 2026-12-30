@@ -7,11 +7,11 @@
 #   somatic candidates      annotate_gatk_candidate_loci(mode='new')'s rule, written out below
 #                           because that function needs the integrated table's columns
 #   static filter           the AND of hc-score's twelve tests (compute_static_filters(mode='new'))
-#   resampled training      scan2:::resample_germline(), M=20, seed 0 (gatk_resample_training_sites())
+#   resampled training      scantk:::resample_germline(), M=20, seed 0 (gatk_resample_training_sites())
 #   FDR prior data          compute_fdr_prior_data_for_candidates()     (compute_fdr_prior_data, new)
 #   FDR                     estimate_fdr_priors(), lysis/mda FDR          (compute_fdr, new)
 #   calls                   call_mutations()'s pass and training.pass rules
-#   burdens                 scan2:::compute_mutburden_helper() on the depth profile
+#   burdens                 scantk:::compute_mutburden_helper() on the depth profile
 # Not done here (logged in docs/notes/hc-dev-log.md): sensitivity models, mutation signature
 # rescue (it needs all cells), the cross-sample panel (csf.test is TRUE; unique.cells and unique.donors are
 # 0 as in SCAN2 without a panel, so indels are not passed), sex chromosome burdens.
@@ -27,7 +27,7 @@
 # data, burden lists, resampling summaries, sfp and the depth table). scantk refine stores them in
 # the CREV as refine/calls.tsv, burden.tsv, summary.tsv, genome.tsv.gz and genome.rds.
 
-suppressPackageStartupMessages({ library(scan2); library(data.table) })
+suppressPackageStartupMessages({ library(scantk); library(data.table) })
 
 args <- commandArgs(trailingOnly=TRUE)
 opt <- list(`target-fdr`=0.01, genome='hs37d5',
@@ -113,9 +113,9 @@ if (toupper(opt$amp %||% 'PTA') == 'MDA' && gatk[muttype == 'indel', .N] > 0) {
         colClasses=list(character=2))
     unlink(vcf)
     if (nrow(ms) != nrow(ind)) stop('bcftools +mutsigs returned ', nrow(ms), ' rows for ', nrow(ind), ' indels')
-    ind[ms, on='id', mutsig := scan2:::mutsig_from_plugin(i.mutsig)]
+    ind[ms, on='id', mutsig := scantk:::mutsig_from_plugin(i.mutsig)]
     gatk[ind, on=.(chr, pos, refnt, altnt), mutsig := i.mutsig]
-    gatk[muttype == 'indel', mda.indel.artifact.test := !(mutsig %in% scan2:::mda.indel.artifact.mutsigs)]
+    gatk[muttype == 'indel', mda.indel.artifact.test := !(mutsig %in% scantk:::mda.indel.artifact.mutsigs)]
     cat(sprintf('MDA indel artifact test: %d indel rows, %d FALSE\n', gatk[muttype == 'indel', .N],
         gatk[muttype == 'indel', sum(!mda.indel.artifact.test)]))
 }
@@ -152,7 +152,7 @@ gatk[, somatic.candidate :=
 gatk[, resampled.training.site := NA]
 resampling <- list()
 for (mt in c('snv', 'indel')) {
-    aux <- scan2:::resample_germline(sites=gatk[somatic.candidate == TRUE & muttype == mt],
+    aux <- scantk:::resample_germline(sites=gatk[somatic.candidate == TRUE & muttype == mt],
         hsnps=gatk[training.site == TRUE & muttype == mt], M=20, seed=0)
     gatk[training.site == TRUE & muttype == mt, resampled.training.site := aux$selection$keep]
     resampling[[mt]] <- aux
@@ -183,11 +183,11 @@ gatk[training.site == TRUE, training.pass := (lg(cigar.id.test) & lg(cigar.hs.te
     lg(min.sc.alt.test)) & lysis.fdr <= target.fdr & mda.fdr <= target.fdr]
 
 # ---- burdens (compute_mutburden, autosomes) ----
-x <- new('SCAN2'); x@genome.string <- opt$genome
-gbp <- scan2:::get_gbp_by_genome(x)
+x <- new('scantk'); x@genome.string <- opt$genome
+gbp <- scantk:::get_gbp_by_genome(x)
 autos <- chroms[auto]
 mutburden <- setNames(lapply(c('snv', 'indel'), function(mt) {
-    r <- scan2:::compute_mutburden_helper(
+    r <- scantk:::compute_mutburden_helper(
         germline=gatk[chr %in% autos & resampled.training.site == TRUE & muttype == mt, .(dp, bulk.dp, training.pass)],
         somatic=gatk[chr %in% autos & pass == TRUE & muttype == mt, .(dp, bulk.dp, pass)],
         sfp=sfp[[mt]], dptab=dptab, copy.number=2, dna.content.gbp=gbp)

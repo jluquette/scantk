@@ -59,12 +59,12 @@ n.cores <- as.integer(args[15])
 if (file.exists(out.rda))
     stop(paste('output file', out.rda, 'already exists, please delete it first'))
 
-suppressMessages(library(scan2))
+suppressMessages(library(scantk))
 suppressMessages(library(future))
 
 cat(future::availableCores(), "cores detected by library(future),", n.cores, "requested by user", "\n")
 if (n.cores > 1) plan(multicore, workers=n.cores) else plan(sequential)
-options(scan2.threads=n.cores)  # threaded r-scan2 code
+options(scantk.threads=n.cores)  # threaded r-scan2 code
 s <- make_scan(config.path=config.yaml, single.cell=sc.sample)
 
 # the four settings are given explicitly, so the mode only names a starting point

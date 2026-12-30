@@ -10,9 +10,9 @@
 # "$timing") are reported but do not fail the comparison.
 args <- commandArgs(trailingOnly = TRUE)
 ignore <- args[-(1:2)]
-suppressPackageStartupMessages(library(scan2))
+suppressPackageStartupMessages(library(scantk))
 
-load_all <- function(f) { e <- new.env(); load(f, envir = e); as.list(e) }
+load_all <- function(f) { e <- new.env(); load(f, envir = e); lapply(as.list(e), from_scan2) }  # scan2 < 3.0 objects too
 a <- load_all(args[1])
 b <- load_all(args[2])
 

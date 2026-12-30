@@ -18,7 +18,7 @@ for (outfile in c(paste0(out.cigars, c('', '.gz', '.tbi')))) {
         stop(paste0('output file ', outfile, ' already exists, please delete it first'))
 }
 
-suppressMessages(library(scan2))
+suppressMessages(library(scantk))
 suppressMessages(library(Rsamtools))
 
 print(sc.id)

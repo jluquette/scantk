@@ -43,11 +43,11 @@ for (f in c(out.vcf, out.vcf.gz)) {
         stop(paste('output file', f, 'already exists, please delete it first'))
 }
 
-suppressMessages(library(scan2))
+suppressMessages(library(scantk))
 suppressMessages(library(future))
 suppressMessages(library(Rsamtools))
 plan(multicore, workers=n.cores)
-options(scan2.threads=n.cores)  # threaded r-scan2 code
+options(scantk.threads=n.cores)  # threaded r-scan2 code
 dummy.object <- make_scan(config.path=config.path)
 
 # Currently the chunking used here isn't configurable by user.

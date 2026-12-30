@@ -3,7 +3,7 @@
 Tools for SCAN2 somatic mutation calling in single cells.
 
 scantk is where SCAN2's heavy computation is moving: fast command-line tools
-for each step, with the R package [r-scan2](https://github.com/jluquette/r-scan2)
+for each step, with the R package [r-scantk](https://github.com/jluquette/r-scantk) (`library(scantk)`; formerly r-scan2)
 kept for plotting, quality control and exploration. The SCAN2 pipeline has
 moved here too, as [`scwga-pipeline/`](scwga-pipeline) (imported from
 parklab/SCAN2 with its history).
@@ -30,14 +30,14 @@ parklab/SCAN2 with its history).
   or `HTSLIB_PREFIX`; samtools for `make test`.
 - BLAS and LAPACK (Accelerate on macOS; `-llapack -lblas` elsewhere, or set
   `BLAS_LIBS`), for [libscantk](https://github.com/jluquette/libscantk), the
-  numerical core scantk shares with r-scan2 (a git submodule: clone with
+  numerical core scantk shares with r-scantk (a git submodule: clone with
   `--recurse-submodules`, or run `git submodule update --init`).
 - R's source, version **4.5.3**
   ([R-4.5.3.tar.gz](https://cran.r-project.org/src/base/R-4/R-4.5.3.tar.gz)):
   `make R_SOURCE=path/to/R-4.5.3.tar.gz` builds R's standalone math library
   from it (`scripts/build-rmath.sh`, C compiler only; or set `RMATH_PREFIX` to
   an existing build). scantk takes `dbinom()` from it so that its
-  mutation-model p-values equal r-scan2's bit for bit. That library is
+  mutation-model p-values equal r-scantk's bit for bit. That library is
   GPL-2 or later: scantk's own code is BSD-3, but scantk binaries built with
   it fall under the GPL when distributed.
 

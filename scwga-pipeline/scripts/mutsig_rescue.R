@@ -52,15 +52,15 @@ if (any(already.exists))
     stop(paste('output file(s) already exist, please delete them first: ',
         c(homogeneity.file, out.txt, out.rdas)[already.exists], collapse='\n'))
 
-suppressMessages(library(scan2))
+suppressMessages(library(scantk))
 suppressMessages(library(future))
 suppressMessages(library(progressr))
 plan(multicore, workers=n.cores)
-options(scan2.threads=n.cores)  # threaded r-scan2 code
+options(scantk.threads=n.cores)  # threaded r-scan2 code
 if (!is.null(add.muts))
     add.muts <- data.table::fread(add.muts)
 
-summary <- scan2::mutsig_rescue(setNames(in.rdas, out.rdas), add.muts=add.muts,
+summary <- scantk::mutsig_rescue(setNames(in.rdas, out.rdas), add.muts=add.muts,
     rescue.target.fdr=rescue.target.fdr)
 
 data.table::fwrite(summary$muts, file=out.txt, sep='\t')

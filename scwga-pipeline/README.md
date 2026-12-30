@@ -299,7 +299,7 @@ Run R and load the RData file. IMPORTANT! Use the R installation in the SCAN2 co
 environment for the SCAN2 R library.
 ```
 $ R   
-R> library(scan2)
+R> library(scantk)
 # The two single cell samples are 'h24' (il-11) and 'h25' (il-12)
 R> load('demo/call_mutations/h25/scan2_object.rda')
 ```

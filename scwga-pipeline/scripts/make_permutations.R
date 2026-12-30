@@ -63,11 +63,11 @@ if (file.exists(out.rda))
     stop(paste('output file', out.rda, 'already exists, please delete it first'))
 
 
-suppressMessages(library(scan2))
+suppressMessages(library(scantk))
 suppressMessages(library(future))
 suppressMessages(library(progressr))
 plan(multicore, workers=n.cores)
-options(scan2.threads=n.cores)  # threaded r-scan2 code
+options(scantk.threads=n.cores)  # threaded r-scan2 code
 muts <- data.table::fread(muts.path)
 muts <- muts[sample == sc.sample & muttype == mt & (pass == TRUE | (passtype == 'rescue' & rescue == TRUE))]
 cat('Got', nrow(muts), 'mutations of type', mt, '\n')

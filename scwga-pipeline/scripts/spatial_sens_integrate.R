@@ -35,7 +35,7 @@ for (f in out.rda)
     if (file.exists(f))
         stop(paste('output file', f, 'already exists, please delete it first'))
 
-suppressMessages(library(scan2))
+suppressMessages(library(scantk))
 
 
 load(scan2.path) # loads "results"

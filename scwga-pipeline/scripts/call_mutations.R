@@ -44,11 +44,11 @@ if (length(args) == 20)
 if (file.exists(out.rda))
     stop(paste('output file', out.rda, 'already exists, please delete it first'))
 
-library(scan2)
+library(scantk)
 library(future)
 library(progressr)
 plan(multicore, workers=n.cores)
-options(scan2.threads=n.cores)  # threaded r-scan2 code
+options(scantk.threads=n.cores)  # threaded r-scan2 code
 results <- make_scan(config.path=config.yaml,
         single.cell=sc.sample,
         # Record version info

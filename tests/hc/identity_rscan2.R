@@ -4,9 +4,9 @@
 # Recomputes everything hc-score writes with r-scan2's own functions (abmodel_fit_gradient,
 # infer_gp_kalman, compute_pvs_and_betas, cigar_emp_score, quantile, compute_static_filters'
 # expressions with the pipeline defaults) and requires bit-identical results.
-suppressPackageStartupMessages({ library(scan2); library(data.table) })
+suppressPackageStartupMessages({ library(scantk); library(data.table) })
 a <- commandArgs(TRUE)
-options(scan2.threads=8L)
+options(scantk.threads=8L)
 sites <- fread(cmd=paste('gzip -dc', a[1]), sep='\t', na.strings='NA', colClasses=list(character=c('#chr', 'phased.gt', 'dbsnp', 'sc.gt', 'bulk.gt')))
 setnames(sites, '#chr', 'chr')
 sites[, training.site := as.logical(training.site)]
@@ -25,25 +25,25 @@ sites[, c('phased.hap1', 'phased.hap2') := list(ifelse(phased.gt == '0|1', scref
 
 hsnps <- sites[training.site == TRUE & muttype == 'snv']
 t0 <- proc.time()
-fit <- scan2:::abmodel_fit_gradient(hsnps, likelihood='kalman', kernel='matern52', search='thorough', seed=1, n.threads=8L)$fit
+fit <- scantk:::abmodel_fit_gradient(hsnps, likelihood='kalman', kernel='matern52', search='thorough', seed=1, n.threads=8L)$fit
 cat(sprintf('r-scan2 fit: %.1f s\n', (proc.time() - t0)[['elapsed']]))
-ab <- scan2:::infer_gp_kalman(ssnvs=sites, fit=fit, hsnps=hsnps)
+ab <- scantk:::infer_gp_kalman(ssnvs=sites, fit=fit, hsnps=hsnps)
 sites[, c('gp.mu', 'gp.sd') := list(ab[, 1], ab[, 2])]
 sites[, ab := 1/(1+exp(-gp.mu))]
-pvb <- scan2:::compute_pvs_and_betas(sites$scalt, sites$dp, scan2:::match_ab(af=sites$af, gp.mu=sites$gp.mu), sites$gp.sd, verbose=FALSE)
+pvb <- scantk:::compute_pvs_and_betas(sites$scalt, sites$dp, scantk:::match_ab(af=sites$af, gp.mu=sites$gp.mu), sites$gp.sd, verbose=FALSE)
 sites[, names(pvb) := pvb]
 
 sites[cc, on=.(chr, pos), c('M.cigars', 'ID.cigars', 'HS.cigars', 'other.cigars', 'dp.cigars') :=
     list(i.M.cigars, i.ID.cigars, i.HS.cigars, i.other.cigars, i.dp.cigars)]
 sites[bc, on=.(chr, pos), c('M.cigars.bulk', 'ID.cigars.bulk', 'HS.cigars.bulk', 'other.cigars.bulk', 'dp.cigars.bulk') :=
     list(i.M.cigars, i.ID.cigars, i.HS.cigars, i.other.cigars, i.dp.cigars)]
-scan2:::compute_cigar_scores(sites)
+scantk:::compute_cigar_scores(sites)
 q <- list()
 for (mt in c('snv', 'indel')) {
     null <- sites[muttype == mt & training.site == TRUE]
     test <- sites[muttype == mt]
-    sites[muttype == mt, id.score := scan2:::cigar_emp_score(training=null, test=test, which='id', legacy=FALSE, quiet=TRUE)]
-    sites[muttype == mt, hs.score := scan2:::cigar_emp_score(training=null, test=test, which='hs', legacy=FALSE, quiet=TRUE)]
+    sites[muttype == mt, id.score := scantk:::cigar_emp_score(training=null, test=test, which='id', legacy=FALSE, quiet=TRUE)]
+    sites[muttype == mt, hs.score := scantk:::cigar_emp_score(training=null, test=test, which='hs', legacy=FALSE, quiet=TRUE)]
     null <- sites[muttype == mt & training.site == TRUE]
     q[[mt]] <- c(id=unname(quantile(null$id.score, prob=0.05, na.rm=TRUE)), hs=unname(quantile(null$hs.score, prob=0.05, na.rm=TRUE)))
 }

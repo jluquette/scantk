@@ -1,4 +1,4 @@
-library(scan2) # provides resample.hsnps()
+library(scantk) # provides resample.hsnps()
 
 vcf <- read.table(snakemake@input[['vcf']],
     stringsAsFactors=TRUE, header=F,

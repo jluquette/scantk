@@ -32,7 +32,7 @@ in.txts <- args[-(1:2)]
 if (file.exists(out.rda))
     stop(paste('output file', out.rda, 'already exists, please delete it first'))
 
-suppressMessages(library(scan2))
+suppressMessages(library(scantk))
 
 sex.chroms <- genome_string_to_chroms(genome, group='sex')
 

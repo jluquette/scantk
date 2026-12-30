@@ -35,7 +35,7 @@ if (file.exists(main.output.table) & main.output.table != '/dev/stdout' & main.o
     stop(paste('the output file', main.output.table, 'already exists, please delete it first'))
 
 
-suppressMessages(library(scan2))
+suppressMessages(library(scantk))
 
 muts <- do.call(rbind, lapply(args$muts, function(mutfile)
     data.table::fread(mutfile)[, .(sample, chr, pos, refnt, altnt, muttype, mutsig, pass, rescue)]))

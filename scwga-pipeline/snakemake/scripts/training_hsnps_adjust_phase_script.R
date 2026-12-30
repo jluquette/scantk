@@ -1,4 +1,4 @@
-library(scan2)
+library(scantk)
 library(data.table)
 
 unadjusted <- fread(snakemake@input[['tab']])

@@ -1,4 +1,4 @@
-library(scan2)
+library(scantk)
 alim <- c(-7, 2)
 blim <- c(2, 4)
 clim <- c(-7, 2)

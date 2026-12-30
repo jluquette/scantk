@@ -19,7 +19,7 @@ for (outfile in paste0(outf, c('', '.gz', '.gz.tbi'))) {
         stop(sprintf("output file %s already exists, please delete it first", outf))
 }
 
-library(scan2)
+library(scantk)
 library(Rsamtools)
 library(future)
 library(future.apply)
@@ -27,7 +27,7 @@ library(progressr)
 
 if (n.cores > 1) {
     plan(multicore, workers=n.cores)
-    options(scan2.threads=n.cores)  # threaded r-scan2 code
+    options(scantk.threads=n.cores)  # threaded r-scan2 code
 } else {
     plan(sequential)
 }
@@ -112,11 +112,11 @@ cat("Bulks: ")
 print(meta[amp=='bulk']$sample)
 
 # dummy.object only used to build GRanges intervals for chunked pipeline
-config <- scan2::read_config(configf)
+config <- scantk::read_config(configf)
 config$bulk_sample <- 'PLACEHOLDER'
 config$sex <- 'male'
-dummy.object <- scan2::make_scan(config=config)
-grs <- scan2::analysis_set_tiling_for_parallelization(object=dummy.object)
+dummy.object <- scantk::make_scan(config=config)
+grs <- scantk::analysis_set_tiling_for_parallelization(object=dummy.object)
 
 # map donor <-> sample IDs
 dmap <- meta$donor   
@@ -128,15 +128,15 @@ cat('Parallelizing with', future::nbrOfWorkers(), 'cores.\n')
 progressr::with_progress({
     handlers(handler_newline())
     p <- progressr::progressor(along=1:length(grs))
-    p(amount=0, class='sticky', scan2::perfcheck(print.header=TRUE))
+    p(amount=0, class='sticky', scantk::perfcheck(print.header=TRUE))
     xs <- future.apply::future_lapply(1:length(grs), function(i) {
         gr <- grs[i,]
 
-        pc <- scan2::perfcheck(paste('read.alts.for.samples', i),
+        pc <- scantk::perfcheck(paste('read.alts.for.samples', i),
             tb <- read.alts.for.samples(path=inf, region=gr, meta=meta))
         p(class='sticky', amount=0, pc)
 
-        pc <- scan2::perfcheck(paste('make.panel', i),
+        pc <- scantk::perfcheck(paste('make.panel', i),
             ret <- make.panel(tb, dmap, meta[amp=='bulk']$sample))
         p(class='sticky', amount=0, pc)
 

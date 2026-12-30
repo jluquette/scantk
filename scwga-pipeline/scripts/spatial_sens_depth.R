@@ -35,11 +35,11 @@ for (f in out.txt)
     if (file.exists(f))
         stop(paste('output file', f, 'already exists, please delete it first'))
 
-suppressMessages(library(scan2))
+suppressMessages(library(scantk))
 suppressMessages(library(future))
 suppressMessages(library(progressr))
 plan(multicore, workers=n.cores)
-options(scan2.threads=n.cores)  # threaded r-scan2 code
+options(scantk.threads=n.cores)  # threaded r-scan2 code
 # MUST delete this object before running the pipeline to prevent copying the
 # memory to child processes.
 object <- get(load(scan2.path)) # loads "results"

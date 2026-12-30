@@ -41,7 +41,7 @@ if (file.exists(out.seedinfo))
     stop(paste('output file', out.seedinfo, 'already exists, please delete it first'))
 
 
-suppressMessages(library(scan2))
+suppressMessages(library(scantk))
 suppressMessages(library(progressr))
 suppressMessages(library(future))
 if (n.cores == 1) {
@@ -49,7 +49,7 @@ if (n.cores == 1) {
     plan(sequential)
 } else {
     plan(multicore, workers=n.cores)
-    options(scan2.threads=n.cores)  # threaded r-scan2 code
+    options(scantk.threads=n.cores)  # threaded r-scan2 code
 }
 
 cat("Setting future.globals.maxSize to", Inf, "\n")

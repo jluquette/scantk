@@ -16,7 +16,7 @@ if (out.file == '/dev/stdout') {
     sink(file=devnull, type='message')
 }
 
-library(scan2)
+library(scantk)
 
 message('loading SCAN2 object..')
 object <- get(load(in.rda))

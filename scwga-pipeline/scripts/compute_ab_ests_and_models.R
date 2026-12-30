@@ -47,13 +47,13 @@ for (f in c(out.tab, out.tab.gz, paste0(out.tab.gz, '.tbi'))) {
         stop(paste('output file', f, 'already exists, please delete it first'))
 }
 
-suppressMessages(library(scan2))
+suppressMessages(library(scantk))
 suppressMessages(library(future))
 suppressMessages(library(progressr))
 
 if (n.cores > 1) {
     plan(multicore, workers=n.cores)
-    options(scan2.threads=n.cores)  # threaded r-scan2 code
+    options(scantk.threads=n.cores)  # threaded r-scan2 code
 } else {
     plan(sequential)
 }
@@ -62,8 +62,8 @@ object <- make_scan(config.path=config.yaml, single.cell=single.cell)
 # AB estimator (kalman or per_site); configs made before the option existed: auto
 # (kalman for fits with a Matern kernel, per_site for Gaussian fits)
 ab.estimator <- object@config$ab_estimator
-options(scan2.ab.estimator=if (is.null(ab.estimator)) 'auto' else ab.estimator)
-cat('AB estimator:', getOption('scan2.ab.estimator'), '\n')
+options(scantk.ab.estimator=if (is.null(ab.estimator)) 'auto' else ab.estimator)
+cat('AB estimator:', getOption('scantk.ab.estimator'), '\n')
 
 # Restrict the analysis set to a set of chromosomes, if specified
 if (length(chroms) > 0)

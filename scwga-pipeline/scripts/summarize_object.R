@@ -37,13 +37,13 @@ for (f in c(out.rda)) {
         stop(paste('output file', f, 'already exists, please delete it first'))
 }
 
-suppressMessages(library(scan2))
+suppressMessages(library(scantk))
 suppressMessages(library(future))
 suppressMessages(library(progressr))
 
 if (n.cores > 1) {
     plan(multicore, workers=n.cores)
-    options(scan2.threads=n.cores)  # threaded r-scan2 code
+    options(scantk.threads=n.cores)  # threaded r-scan2 code
 } else {
     plan(sequential)
 }
@@ -52,7 +52,7 @@ cat("Summarizing SCAN2 object with", nbrOfWorkers(), "cores.\n")
 progressr::handlers(global=TRUE)
 
 load(in.rda, verb=TRUE)
-smry <- make_summary_scan2(results, quiet=FALSE, preserve.object=FALSE)
+smry <- make_summary_scantk(results, quiet=FALSE, preserve.object=FALSE)
 save(smry, file=out.rda, compress=FALSE)
 
 if ('snakemake' %in% ls()) {

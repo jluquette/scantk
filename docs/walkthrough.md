@@ -136,7 +136,7 @@ A second bulk of the run's donor is treated as a cell for now.
 ## 4. Step 3: refine (the run's cells only)
 
 One `scantk refine` per cell does every chromosome of the collate run (several at once, sharing the
-`-@` threads) and then the genome-wide step (FDR, calls, burdens; r-scan2's functions in R). It writes
+`-@` threads) and then the genome-wide step (FDR, calls, burdens; r-scantk's functions in R). It writes
 nothing but the cell's CREV: the `refine/` members, replacing an earlier refine's. The preset gives
 `--ref` (needed with `--amp MDA`, for the MDA indel artifact test).
 
@@ -155,6 +155,15 @@ scantk crev inspect crev/4643_neuron1.crev            # the run, summary and bur
 scantk crev inspect crev/4643_neuron1.crev calls      # summary|burden|calls|fits|manifest|members
 scantk crev cat crev/4643_neuron1.crev refine/calls.tsv > 4643_neuron1.calls.tsv
 scantk crev cat -z crev/4643_neuron1.crev refine/22.score.tsv.gz | head
+```
+
+In R, the r-scantk package reads the same members straight from the CREV:
+
+```r
+library(scantk)
+r <- crev_refine("crev/4643_neuron1.crev")       # list: manifest, calls, burden, summary, objects
+r$burden
+score22 <- crev_read("crev/4643_neuron1.crev", "refine/22.score.tsv.gz")   # any member; see crev_members()
 ```
 
 Run time depends strongly on the CPU: on O2, refine takes about twice the CPU time on the 2016
