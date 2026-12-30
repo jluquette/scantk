@@ -1,13 +1,20 @@
-//! `scantk refine`: step 3 for one cell, every chromosome. Read-free: for each chromosome of the
-//! collate run (its CHROM.json from collate gather), builds the site table and CIGAR tables in
-//! memory (the same columns as scantk hc-sites and count-cigars) and runs hc-score's computation on
-//! them in this process (hc_score_run(), c/rough/hc_score_core.c): AB model fit, AB estimates,
-//! mutation-model p-values, excess CIGAR scores and SCAN2's static filters.
+//! `scantk refine`: step 3 for one cell, every chromosome, without reads; results go into the
+//! cell's CREV (refine/ members). For each chromosome of the collate run (its CHROM.json from
+//! collate gather) it builds the site table and CIGAR tables in memory (the same columns as scantk
+//! hc-sites and count-cigars) and runs hc-score's computation on them in this process
+//! (hc_score_run(), c/rough/hc_score_core.c): AB model fit, AB estimates, mutation-model p-values,
+//! excess CIGAR scores and SCAN2's static filters. Then the genome-wide step, r-scan2's own
+//! functions in R (libexec/scantk-refine-genome.R): FDR priors and FDR, calls, burdens.
 //!
 //! Threads: -@ N threads in all. Several chromosomes run at once, largest first, each with a
 //! share of the N threads (one chromosome uses ~8 threads well: the AB fit's last stage runs 5
-//! starts in parallel). Results do not depend on N. Progress goes to stderr: a redrawn display on
-//! a terminal, else a line per finished chromosome and a status line every minute.
+//! starts in parallel); once nothing is left to start, freed threads go to the chromosomes still
+//! running. Results do not depend on N. Progress goes to stderr: a redrawn display on a terminal,
+//! else a line per finished chromosome and a status line every minute.
+//!
+//! The CREV is locked (CREV.lock) for the whole run and gets every refine/ member in one commit,
+//! replacing an earlier refine's; on any failure it is cut back to its old end. Intermediate files
+//! sit next to it (CREV.refine.tmp.*) and are removed at the end.
 //!
 //! Rows, as hc-sites: every phased germline site (training sites and other phased sites), and every
 //! catalog allele with at least one alt read in the cell (MNVs left out, as hc-sites does).
@@ -23,25 +30,31 @@
 //!   training.site             phased 0|1 or 1|0 (haploid chromosomes not handled yet)
 //! CIGAR tables: the cell's and the bulks' cig_* columns at the rows' positions.
 
-use std::ffi::{c_char, c_int, c_long, c_void, CStr, CString};
+use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU8, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::block::{Block, NA};
-use crate::ffi::{bgzf_read_all, member_url, BgzfWriter, R};
-use crate::json::parse;
+use crate::ffi::{bgzf_read_all, member_url, zip_read, BgzfWriter, ZipWriter, R};
+use crate::json::{parse, J};
 use crate::view;
 
-const USAGE: &str = "Usage: scantk refine --collate DIR -c CELL -o OUTDIR [-@ N] [--amp PTA|MDA] [options]\n\
+const USAGE: &str = "Usage: scantk refine --collate DIR --crev CELL.crev --genome hs37d5|hg38 [-@ N] [--amp PTA|MDA --ref FASTA] [options]\n\
 \n\
-Step 3 for one cell, without reads: for every chromosome of the collate run (DIR/CHROM.json, from\n\
-scantk collate gather), the site table from the collate files, then hc-score's AB fit, mutation\n\
-models, CIGAR scores and static filters. Writes OUTDIR/CHROM.score.tsv.gz (+ .tbi), CHROM.fit.tsv,\n\
-CHROM.annot.tsv.gz and CHROM.depth.tsv.gz. Progress goes to stderr.\n\
+Step 3 for one cell, without reads; the results go into the cell's CREV (refine/ members; see them\n\
+with scantk crev inspect). For every chromosome of the collate run (DIR/CHROM.json, from scantk\n\
+collate gather): the site table from the collate files, then hc-score's AB fit, mutation models,\n\
+CIGAR scores and static filters. Then the genome-wide step (r-scan2's functions, in R): FDR priors\n\
+and FDR, calls, burdens. The cell is the CREV's sample. Progress goes to stderr.\n\
 \n\
   -@ INT                 threads in all (default 1); several chromosomes run at once\n\
-  --amp PTA|MDA          amplification (default PTA)\n\
+  --genome hs37d5|hg38   for the burden's genome size\n\
+  --amp PTA|MDA          amplification (default PTA); MDA needs --ref FASTA (indel artifact test)\n\
+  --mutsigs-bcftools BCFTOOLS   bcftools with the +mutsigs plugin (default $MUTSIGS_BCFTOOLS_DIR/bcftools,\n\
+                         else bcftools on PATH)\n\
+  --target-fdr FLOAT     (default 0.01)\n\
+  --panel PANEL.tab.gz   cross-sample panel (make_panel.R's table) for csf.test\n\
   --indel-window INT     bulk.indel.near window (default 10)\n\
   --snv-min-sc-alt, --snv-min-sc-dp, --snv-min-bulk-dp, --snv-max-bulk-alt,\n\
   --indel-min-sc-alt, --indel-min-sc-dp, --indel-min-bulk-dp, --indel-max-bulk-alt\n\
@@ -49,6 +62,7 @@ CHROM.annot.tsv.gz and CHROM.depth.tsv.gz. Progress goes to stderr.\n\
   --cigar-q FLOAT        CIGAR score quantile cutoff (default 0.05)\n\
   --seed INT, --search thorough|fast   AB fit random starts and search size, as r-scan2\n\
   --keep-dbsnp           do not exclude dbSNP sites from candidate\n\
+Environment: SCANTK_RSCRIPT, an Rscript whose library has scan2 (default Rscript on PATH).\n\
 Testing:\n\
   --chrom CHROM          only this chromosome (repeatable)\n\
   --keep-tables DIR      also write the site and CIGAR tables hc-score reads, per chromosome\n\
@@ -71,7 +85,7 @@ extern "C" {
                     bulk_cigars: *const *const c_char, bulk_cigars_len: *const usize, nbulk: c_int, out_path: *const c_char,
                     fit_tsv: *mut *mut c_char, summary: *mut *mut c_char, stage_cpu: *mut f64, err: *mut c_char, errlen: usize) -> c_int;
     fn isatty(fd: c_int) -> c_int;
-    fn clock() -> c_long;
+    fn getrusage(who: c_int, usage: *mut c_void) -> c_int;
     fn free(p: *mut c_void);
 }
 
@@ -198,6 +212,7 @@ struct Slot {
     state: AtomicU8, stage: AtomicI32, frac: AtomicU32 /* x 1e6 */,
     threads: AtomicI32,   // its share of -@; grows when others finish (read by hc_score_run between slices)
     start: Mutex<Option<Instant>>,
+    result: Mutex<Option<(String, String)>>,   // (fit table, summary line) when done
 }
 
 impl Slot {
@@ -232,7 +247,18 @@ fn bar(f: f64, w: usize) -> String {
     let k = ((f.clamp(0.0, 1.0)) * w as f64).round() as usize;
     format!("[{}{}]", "#".repeat(k), ".".repeat(w - k))
 }
-fn cpu_s() -> f64 { (unsafe { clock() }) as f64 / 1e6 }   // CLOCKS_PER_SEC is 10^6 (POSIX)
+/// CPU seconds of this process and its finished children (the R step): getrusage(), user + system.
+fn cpu_s() -> f64 {
+    // struct rusage starts with two struct timevals (ru_utime, ru_stime), 16 bytes each on 64-bit
+    // Linux and macOS; tv_usec is below 10^6, so its low 32 bits are the value on either
+    let one = |who: c_int| -> f64 {
+        let mut r = [0i64; 32];
+        if unsafe { getrusage(who, r.as_mut_ptr() as *mut c_void) } != 0 { return 0.0; }
+        let us = |x: i64| (x & 0xffff_ffff) as f64 / 1e6;
+        r[0] as f64 + us(r[1]) + r[2] as f64 + us(r[3])
+    };
+    one(0) + one(-1)   // RUSAGE_SELF, RUSAGE_CHILDREN
+}
 
 /// The overall line: fraction done (by work), chromosomes done, elapsed, estimate of time left.
 fn overall(slots: &[Arc<Slot>], t0: Instant, nthreads: usize) -> (f64, String) {
@@ -248,7 +274,7 @@ fn overall(slots: &[Arc<Slot>], t0: Instant, nthreads: usize) -> (f64, String) {
 /// Draws progress until `stop`: on a terminal a redrawn block (overall line, one line per running
 /// chromosome) under the finished-chromosome messages; otherwise the messages and a status line
 /// every minute.
-fn display(slots: Vec<Arc<Slot>>, msgs: Arc<Mutex<Vec<String>>>, stop: Arc<AtomicBool>, t0: Instant, nthreads: usize) {
+fn display(slots: Vec<Arc<Slot>>, msgs: Arc<Mutex<Vec<String>>>, stop: Arc<AtomicBool>, genome: Arc<Mutex<Option<Instant>>>, t0: Instant, nthreads: usize) {
     let tty = unsafe { isatty(2) } == 1;
     let mut drawn = 0usize;
     let mut last_status = Instant::now();
@@ -263,6 +289,10 @@ fn display(slots: Vec<Arc<Slot>>, msgs: Arc<Mutex<Vec<String>>>, stop: Arc<Atomi
             if !fin {
                 out.push_str(&overall(&slots, t0, nthreads).1);
                 out.push('\n'); drawn += 1;
+                if let Some(g) = *genome.lock().unwrap() {
+                    out.push_str(&format!("  genome-wide step (FDR, calls, burdens; R, 1 thread)  {}\n", hms(g.elapsed())));
+                    drawn += 1;
+                }
                 for s in slots.iter().filter(|s| matches!(s.state.load(Relaxed), ST_TABLES | ST_SCORING)) {
                     let el = s.start.lock().unwrap().map(|t| hms(t.elapsed())).unwrap_or_default();
                     let (what, f) = if s.state.load(Relaxed) == ST_TABLES { ("site tables".to_string(), 0.0) } else {
@@ -277,6 +307,7 @@ fn display(slots: Vec<Arc<Slot>>, msgs: Arc<Mutex<Vec<String>>>, stop: Arc<Atomi
             for m in &pending { out.push_str(m); out.push('\n'); }
             if !fin && last_status.elapsed() >= Duration::from_secs(60) {
                 out.push_str(&overall(&slots, t0, nthreads).1);
+                if let Some(g) = *genome.lock().unwrap() { out.push_str(&format!("; genome-wide step (R) running for {}", hms(g.elapsed()))); }
                 out.push('\n');
                 last_status = Instant::now();
             }
@@ -289,7 +320,9 @@ fn display(slots: Vec<Arc<Slot>>, msgs: Arc<Mutex<Vec<String>>>, stop: Arc<Atomi
 
 // ---- scoring one chromosome ----
 
-fn score_chrom(slot: &Slot, cell: &str, window: u32, so: &ScoreOpts, nthreads: usize, outdir: &str, keep: &Option<String>) -> R<String> {
+/// Scores one chromosome: writes {tmp}CHROM.score.tsv.gz (+ .tbi), .annot.tsv.gz and .depth.tsv.gz,
+/// and returns (fit table, summary line).
+fn score_chrom(slot: &Slot, cell: &str, window: u32, so: &ScoreOpts, nthreads: usize, tmp: &str, keep: &Option<String>) -> R<(String, String)> {
     let json = &slot.json;
     let doc = parse(&std::fs::read_to_string(json).map_err(|e| format!("{}: {}", json, e))?).map_err(|e| format!("{}: {}", json, e))?;
     let t = build_tables(json, &doc, &slot.chrom, cell, window)?;
@@ -302,7 +335,7 @@ fn score_chrom(slot: &Slot, cell: &str, window: u32, so: &ScoreOpts, nthreads: u
         }
     }
     for (name, text) in [("annot.tsv.gz", &t.annot), ("depth.tsv.gz", &t.depth)] {
-        let mut w = BgzfWriter::create(&format!("{}/{}.{}", outdir, chrom, name))?;
+        let mut w = BgzfWriter::create(&format!("{}{}.{}", tmp, chrom, name))?;
         w.write(text.as_bytes())?;
         w.finish()?;
     }
@@ -316,7 +349,7 @@ fn score_chrom(slot: &Slot, cell: &str, window: u32, so: &ScoreOpts, nthreads: u
     o.live_threads = &slot.threads as *const AtomicI32 as *const c_int;   // AtomicI32 has i32's layout
     o.progress = Some(on_progress);
     o.progress_ctx = slot as *const Slot as *mut c_void;
-    let out = CString::new(format!("{}/{}.score.tsv.gz", outdir, chrom)).map_err(|e| e.to_string())?;
+    let out = CString::new(format!("{}{}.score.tsv.gz", tmp, chrom)).map_err(|e| e.to_string())?;
     let bp = [t.bulk_cigars.as_ptr() as *const c_char];
     let bl = [t.bulk_cigars.len()];
     let (mut fit, mut summary): (*mut c_char, *mut c_char) = (std::ptr::null_mut(), std::ptr::null_mut());
@@ -330,9 +363,7 @@ fn score_chrom(slot: &Slot, cell: &str, window: u32, so: &ScoreOpts, nthreads: u
     }
     let (fit_s, sum_s) = unsafe { (CStr::from_ptr(fit).to_string_lossy().into_owned(), CStr::from_ptr(summary).to_string_lossy().into_owned()) };
     unsafe { free(fit as *mut c_void); free(summary as *mut c_void); }
-    let fp = format!("{}/{}.fit.tsv", outdir, chrom);
-    std::fs::write(&fp, fit_s).map_err(|e| format!("{}: {}", fp, e))?;
-    Ok(format!("{} ({} site-table rows, {} training sites)", sum_s, t.nrows, t.ntrain))
+    Ok((fit_s, format!("{} ({} site-table rows, {} training sites)", sum_s, t.nrows, t.ntrain)))
 }
 
 /// The chromosomes of a collate run: DIR/*.json gather files, largest (most sites) first.
@@ -356,12 +387,27 @@ fn collate_chroms(dir: &str, only: &[String]) -> R<Vec<(String, String, f64)>> {
     Ok(v)
 }
 
+/// Karyotype order: numbered chromosomes by number, then the rest by name ("chr" prefix ignored).
+fn chrom_key(c: &str) -> (u8, u64, String) {
+    let b = c.strip_prefix("chr").unwrap_or(c);
+    match b.parse::<u64>() { Ok(n) => (0, n, String::new()), Err(_) => (1, 0, b.to_string()) }
+}
+
+/// The cell's name, from the CREV's meta/sample.json.
+fn crev_sample(crev: &str) -> R<String> {
+    let m = zip_read(crev, "meta/sample.json").map_err(|_| format!("{}: no meta/sample.json (not a CREV written by scantk pack?)", crev))?;
+    let doc = parse(&String::from_utf8_lossy(&m)).map_err(|e| format!("{}: meta/sample.json: {}", crev, e))?;
+    doc.get("sample").and_then(|x| x.str()).map(String::from).ok_or_else(|| format!("{}: meta/sample.json has no sample", crev))
+}
+
+fn unix_time() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) }
+
 pub fn run(args: &[String]) -> R<()> {
-    let (mut collate, mut cell, mut outdir, mut threads, mut window, mut keep) =
-        (String::new(), String::new(), String::new(), 1usize, 10u32, None::<String>);
+    let (mut collate, mut crev, mut threads, mut window, mut keep) = (String::new(), String::new(), 1usize, 10u32, None::<String>);
     let mut only: Vec<String> = vec![];
     let mut so = ScoreOpts { amp: "PTA".into(), seed: 1, search_fast: false, keepdb: false, hex: false, cigq: 0.05,
         min_alt: [2.0, 2.0], min_dp: [6.0, 10.0], min_bdp: [11.0, 11.0], max_balt: [0.0, 0.0] };
+    let (mut genome, mut target_fdr, mut panel, mut fasta, mut mutsigs) = (String::new(), "0.01".to_string(), None::<String>, None::<String>, None::<String>);
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
@@ -369,10 +415,14 @@ pub fn run(args: &[String]) -> R<()> {
         let num = |v: String| -> R<f64> { v.parse::<f64>().map_err(|_| format!("{}: not a number: {}", a, v)) };
         match a {
             "--collate" => collate = val()?,
-            "-c" | "--cell" => cell = val()?,
-            "-o" | "--outdir" => outdir = val()?,
+            "--crev" => crev = val()?,
             "-@" | "--threads" => threads = val()?.parse().map_err(|_| "-@: not a number")?,
             "--amp" => so.amp = val()?,
+            "--genome" => genome = val()?,
+            "--target-fdr" => { let v = val()?; num(v.clone())?; target_fdr = v; }
+            "--panel" => panel = Some(val()?),
+            "--ref" => fasta = Some(val()?),
+            "--mutsigs-bcftools" => mutsigs = Some(val()?),
             "--indel-window" => window = val()?.parse().map_err(|_| "--indel-window: not a number")?,
             "--chrom" => only.push(val()?),
             "--keep-tables" => keep = Some(val()?),
@@ -394,69 +444,161 @@ pub fn run(args: &[String]) -> R<()> {
         }
         i += 1;
     }
-    if collate.is_empty() || cell.is_empty() || outdir.is_empty() { return Err(format!("--collate, -c and -o are required\n{}", USAGE)); }
+    if collate.is_empty() || crev.is_empty() || genome.is_empty() { return Err(format!("--collate, --crev and --genome are required\n{}", USAGE)); }
     if so.amp != "PTA" && so.amp != "MDA" { return Err("--amp: PTA or MDA".into()); }
+    if so.amp == "MDA" && fasta.is_none() { return Err("--amp MDA needs --ref FASTA (the MDA indel artifact test's mutation signature channels)".into()); }
     let threads = threads.max(1);
-    std::fs::create_dir_all(&outdir).map_err(|e| format!("{}: {}", outdir, e))?;
+    let cell = crev_sample(&crev)?;
     let chroms = collate_chroms(&collate, &only)?;
+    let exe = std::fs::canonicalize(std::env::current_exe().map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    let root = exe.parent().and_then(|p| p.parent()).ok_or("cannot find scantk's directory")?.to_path_buf();
+    let rscript_path = root.join("libexec/scantk-refine-genome.R");
+
+    // the CREV stays locked from here on: one writer; any failure cuts it back to its old end
+    let mut z = ZipWriter::append(&crev)?;
+    let tmp = format!("{}.refine.tmp.", crev);
+    let temps: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(vec![]));
     let t0 = Instant::now();
-    let slots: Vec<Arc<Slot>> = chroms.into_iter().map(|(c, j, w)| Arc::new(Slot {
-        chrom: c, json: j, weight: w.max(1.0), state: AtomicU8::new(ST_PENDING), stage: AtomicI32::new(0),
-        frac: AtomicU32::new(0), threads: AtomicI32::new(0), start: Mutex::new(None) })).collect();
-    // workers: ~4 threads per chromosome; a chromosome starting later takes a fair share of the free threads
-    let nworkers = slots.len().min((threads / 4).max(1));
-    struct Sched { next: usize, free: usize, idle: usize, failed: bool }
-    let sched = Arc::new(Mutex::new(Sched { next: 0, free: threads, idle: nworkers, failed: false }));
-    let msgs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(vec![]));
-    let errors: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(vec![]));
-    let stop = Arc::new(AtomicBool::new(false));
-    msgs.lock().unwrap().push(format!("scantk refine {}: {} chromosomes, {} threads ({} at a time)", cell, slots.len(), threads, nworkers));
-    let disp = { let (sl, m, st) = (slots.clone(), msgs.clone(), stop.clone()); std::thread::spawn(move || display(sl, m, st, t0, threads)) };
-    let mut hs = vec![];
-    for _ in 0..nworkers {
-        let (slots, sched, msgs, errors, cell, so, outdir, keep) =
-            (slots.clone(), sched.clone(), msgs.clone(), errors.clone(), cell.clone(), so.clone(), outdir.clone(), keep.clone());
-        hs.push(std::thread::spawn(move || loop {
-            let (k, nt) = {
-                let mut s = sched.lock().unwrap();
-                if s.failed || s.next >= slots.len() { s.idle -= 1; break; }
-                let rem = slots.len() - s.next;
-                let nt = (s.free / rem.min(s.idle).max(1)).max(1);
-                let k = s.next;
-                s.next += 1; s.free = s.free.saturating_sub(nt); s.idle -= 1;
-                (k, nt)
-            };
-            let slot = &slots[k];
-            slot.threads.store(nt as i32, Relaxed);
-            *slot.start.lock().unwrap() = Some(Instant::now());
-            slot.state.store(ST_TABLES, Relaxed);
-            let r = score_chrom(slot, &cell, window, &so, nt, &outdir, &keep);
-            let el = slot.start.lock().unwrap().map(|t| hms(t.elapsed())).unwrap_or_default();
-            match r {
-                Ok(sum) => { slot.state.store(ST_DONE, Relaxed); msgs.lock().unwrap().push(format!("  done {} ({} threads at the start, {} at the end; {}): {}", slot.chrom, nt, slot.threads.load(Relaxed), el, sum)); }
-                Err(e) => { slot.state.store(ST_FAILED, Relaxed); errors.lock().unwrap().push(e.clone()); msgs.lock().unwrap().push(format!("  FAILED {}: {}", slot.chrom, e)); sched.lock().unwrap().failed = true; }
-            }
-            let mut s = sched.lock().unwrap();
-            s.free += slot.threads.load(Relaxed).max(0) as usize; s.idle += 1;
-            if s.next >= slots.len() && !s.failed {
-                // nothing left to start: the free threads go to the chromosomes still running
-                let running: Vec<&Arc<Slot>> = slots.iter().filter(|x| matches!(x.state.load(Relaxed), ST_TABLES | ST_SCORING)).collect();
-                if !running.is_empty() {
-                    let (each, mut extra) = (s.free / running.len(), s.free % running.len());
-                    for r in running {
-                        let add = each + if extra > 0 { extra -= 1; 1 } else { 0 };
-                        r.threads.fetch_add(add as i32, Relaxed);
+    let res = (|| -> R<()> {
+        let slots: Vec<Arc<Slot>> = chroms.into_iter().map(|(c, j, w)| Arc::new(Slot {
+            chrom: c, json: j, weight: w.max(1.0), state: AtomicU8::new(ST_PENDING), stage: AtomicI32::new(0),
+            frac: AtomicU32::new(0), threads: AtomicI32::new(0), start: Mutex::new(None), result: Mutex::new(None) })).collect();
+        {
+            let mut t = temps.lock().unwrap();
+            for s in &slots { for x in ["score.tsv.gz", "score.tsv.gz.tbi", "annot.tsv.gz", "depth.tsv.gz"] { t.push(format!("{}{}.{}", tmp, s.chrom, x)); } }
+            for x in ["calls.tsv", "burden.tsv", "summary.tsv", "table.tsv.gz", "objects.rds"] { t.push(format!("{}genome.{}", tmp, x)); }
+        }
+        // workers: ~4 threads per chromosome; a chromosome starting later takes a fair share of the free threads
+        let nworkers = slots.len().min((threads / 4).max(1));
+        struct Sched { next: usize, free: usize, idle: usize, failed: bool }
+        let sched = Arc::new(Mutex::new(Sched { next: 0, free: threads, idle: nworkers, failed: false }));
+        let msgs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(vec![]));
+        let errors: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(vec![]));
+        let stop = Arc::new(AtomicBool::new(false));
+        let genome_start: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
+        msgs.lock().unwrap().push(format!("scantk refine {}: {} chromosomes, {} threads ({} chromosomes at a time)", cell, slots.len(), threads, nworkers));
+        let disp = { let (sl, m, st, g) = (slots.clone(), msgs.clone(), stop.clone(), genome_start.clone()); std::thread::spawn(move || display(sl, m, st, g, t0, threads)) };
+        let mut hs = vec![];
+        for _ in 0..nworkers {
+            let (slots, sched, msgs, errors, cell, so, tmp, keep) =
+                (slots.clone(), sched.clone(), msgs.clone(), errors.clone(), cell.clone(), so.clone(), tmp.clone(), keep.clone());
+            hs.push(std::thread::spawn(move || loop {
+                let (k, nt) = {
+                    let mut s = sched.lock().unwrap();
+                    if s.failed || s.next >= slots.len() { s.idle -= 1; break; }
+                    let rem = slots.len() - s.next;
+                    let nt = (s.free / rem.min(s.idle).max(1)).max(1);
+                    let k = s.next;
+                    s.next += 1; s.free = s.free.saturating_sub(nt); s.idle -= 1;
+                    (k, nt)
+                };
+                let slot = &slots[k];
+                slot.threads.store(nt as i32, Relaxed);
+                *slot.start.lock().unwrap() = Some(Instant::now());
+                slot.state.store(ST_TABLES, Relaxed);
+                let r = score_chrom(slot, &cell, window, &so, nt, &tmp, &keep);
+                let el = slot.start.lock().unwrap().map(|t| hms(t.elapsed())).unwrap_or_default();
+                match r {
+                    Ok((fit, sum)) => {
+                        msgs.lock().unwrap().push(format!("  done {} ({} threads at the start, {} at the end; {}): {}", slot.chrom, nt, slot.threads.load(Relaxed), el, sum));
+                        *slot.result.lock().unwrap() = Some((fit, sum));
+                        slot.state.store(ST_DONE, Relaxed);
                     }
-                    s.free = 0;
+                    Err(e) => { slot.state.store(ST_FAILED, Relaxed); errors.lock().unwrap().push(e.clone()); msgs.lock().unwrap().push(format!("  FAILED {}: {}", slot.chrom, e)); sched.lock().unwrap().failed = true; }
+                }
+                let mut s = sched.lock().unwrap();
+                s.free += slot.threads.load(Relaxed).max(0) as usize; s.idle += 1;
+                if s.next >= slots.len() && !s.failed {
+                    // nothing left to start: the free threads go to the chromosomes still running
+                    let running: Vec<&Arc<Slot>> = slots.iter().filter(|x| matches!(x.state.load(Relaxed), ST_TABLES | ST_SCORING)).collect();
+                    if !running.is_empty() {
+                        let (each, mut extra) = (s.free / running.len(), s.free % running.len());
+                        for r in running {
+                            let add = each + if extra > 0 { extra -= 1; 1 } else { 0 };
+                            r.threads.fetch_add(add as i32, Relaxed);
+                        }
+                        s.free = 0;
+                    }
+                }
+            }));
+        }
+        for h in hs { let _ = h.join(); }
+        let errs = errors.lock().unwrap().clone();
+        let mut genome_out = String::new();
+        let gres = if !errs.is_empty() { Err(errs.join("; ")) } else {
+            // the genome-wide step: r-scan2's FDR, calls and burdens on all chromosomes (R)
+            *genome_start.lock().unwrap() = Some(Instant::now());
+            let mut order: Vec<&Arc<Slot>> = slots.iter().collect();
+            order.sort_by(|a, b| chrom_key(&a.chrom).cmp(&chrom_key(&b.chrom)));
+            let mut cmd = std::process::Command::new(std::env::var("SCANTK_RSCRIPT").unwrap_or_else(|_| "Rscript".into()));
+            cmd.arg(&rscript_path).args(["--cell", &cell, "--genome", &genome, "--out", &format!("{}genome", tmp), "--target-fdr", &target_fdr, "--amp", &so.amp]);
+            for (t, mt) in ["snv", "indel"].iter().enumerate() {
+                cmd.args([format!("--{}-min-sc-alt", mt), so.min_alt[t].to_string(), format!("--{}-min-sc-dp", mt), so.min_dp[t].to_string(),
+                          format!("--{}-min-bulk-dp", mt), so.min_bdp[t].to_string(), format!("--{}-max-bulk-alt", mt), so.max_balt[t].to_string()]);
+            }
+            if let Some(p) = &panel { cmd.args(["--panel", p]); }
+            if let Some(f) = &fasta { cmd.args(["--ref", f]); }
+            if let Some(b) = &mutsigs { cmd.args(["--mutsigs-bcftools", b]); }
+            for s in &order { cmd.arg(format!("{c}:{t}{c}.score.tsv.gz:{t}{c}.annot.tsv.gz:{t}{c}.depth.tsv.gz", c = s.chrom, t = tmp)); }
+            match cmd.output() {
+                Err(e) => Err(format!("cannot run Rscript ({}); set SCANTK_RSCRIPT to an Rscript whose library has scan2", e)),
+                Ok(o) => {
+                    genome_out = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)).trim_end().to_string();
+                    let el = genome_start.lock().unwrap().map(|t| hms(t.elapsed())).unwrap_or_default();
+                    if o.status.success() {
+                        msgs.lock().unwrap().push(format!("  done genome-wide step ({}): {}", el, genome_out.replace('\n', "\n    ")));
+                        Ok(())
+                    } else { Err(format!("genome-wide step (R) failed:\n{}", genome_out)) }
                 }
             }
-        }));
-    }
-    for h in hs { let _ = h.join(); }
-    stop.store(true, Relaxed);
-    let _ = disp.join();
-    let errs = errors.lock().unwrap();
-    if !errs.is_empty() { return Err(errs.join("; ")); }
-    eprintln!("scantk refine {}: {} chromosomes in {} ({:.0} CPU s)", cell, slots.len(), hms(t0.elapsed()), cpu_s());
+        };
+        *genome_start.lock().unwrap() = None;
+        stop.store(true, Relaxed);
+        let _ = disp.join();
+        gres?;
+
+        // the CREV's refine/ members: replaced as a whole
+        let dropped = z.remove_prefix("refine/")?;
+        let mut chrom_docs = vec![];
+        let mut order: Vec<&Arc<Slot>> = slots.iter().collect();
+        order.sort_by(|a, b| chrom_key(&a.chrom).cmp(&chrom_key(&b.chrom)));
+        for s in &order {
+            let c = &s.chrom;
+            for x in ["score.tsv.gz", "score.tsv.gz.tbi", "annot.tsv.gz", "depth.tsv.gz"] { z.add_file(&format!("refine/{}.{}", c, x), &format!("{}{}.{}", tmp, c, x))?; }
+            let (fit, sum) = s.result.lock().unwrap().clone().unwrap_or_default();
+            z.add_bytes(&format!("refine/{}.fit.tsv", c), fit.as_bytes())?;
+            chrom_docs.push(J::obj(vec![("chrom", J::s(c)), ("summary", J::s(&sum))]));
+        }
+        for (m, x) in [("calls.tsv", "calls.tsv"), ("burden.tsv", "burden.tsv"), ("summary.tsv", "summary.tsv"), ("genome.tsv.gz", "table.tsv.gz"), ("genome.rds", "objects.rds")] {
+            z.add_file(&format!("refine/{}", m), &format!("{}genome.{}", tmp, x))?;
+        }
+        let collate_abs = std::fs::canonicalize(&collate).map(|p| p.to_string_lossy().into_owned()).unwrap_or(collate.clone());
+        let mut opts = vec![("amp", J::s(&so.amp)), ("genome", J::s(&genome)), ("target_fdr", J::s(&target_fdr)),
+            ("indel_window", J::n(window as u64)), ("seed", J::n(so.seed.max(0) as u64)), ("search", J::s(if so.search_fast { "fast" } else { "thorough" })),
+            ("cigar_q", J::Num(so.cigq)), ("keep_dbsnp", J::Bool(so.keepdb))];
+        for (t, mt) in ["snv", "indel"].iter().enumerate() {
+            opts.push((if t == 0 { "snv_min_sc_alt" } else { "indel_min_sc_alt" }, J::Num(so.min_alt[t])));
+            opts.push((if t == 0 { "snv_min_sc_dp" } else { "indel_min_sc_dp" }, J::Num(so.min_dp[t])));
+            opts.push((if t == 0 { "snv_min_bulk_dp" } else { "indel_min_bulk_dp" }, J::Num(so.min_bdp[t])));
+            opts.push((if t == 0 { "snv_max_bulk_alt" } else { "indel_max_bulk_alt" }, J::Num(so.max_balt[t])));
+            let _ = mt;
+        }
+        if let Some(p) = &panel { opts.push(("panel", J::s(p))); }
+        if let Some(f) = &fasta { opts.push(("ref", J::s(f))); }
+        let man = J::obj(vec![
+            ("format", J::s("scantk-refine")), ("cell", J::s(&cell)), ("collate", J::s(&collate_abs)),
+            ("finished_unix", J::n(unix_time())), ("wall_s", J::Num((t0.elapsed().as_secs_f64() * 10.0).round() / 10.0)),
+            ("cpu_s", J::Num(cpu_s().round())), ("threads", J::n(threads as u64)), ("options", J::obj(opts)),
+            ("chromosomes", J::Arr(chrom_docs)), ("genome_step", J::s(&genome_out)),
+            ("members", J::s("CHROM.{score.tsv.gz,score.tsv.gz.tbi,fit.tsv,annot.tsv.gz,depth.tsv.gz}; calls.tsv, burden.tsv, summary.tsv; genome.tsv.gz (the genome-wide step's columns, keyed by chr, pos, refnt, altnt); genome.rds (FDR prior data, burden objects; R)")),
+        ]);
+        z.add_bytes("refine/manifest.json", man.write().as_bytes())?;
+        if dropped > 0 { eprintln!("scantk refine {}: replacing the {} refine/ members of an earlier refine", cell, dropped); }
+        Ok(())
+    })();
+    let fin = match res { Ok(()) => z.finish(), Err(e) => { drop(z); Err(e) } };
+    for t in temps.lock().unwrap().iter() { let _ = std::fs::remove_file(t); }
+    fin?;
+    eprintln!("scantk refine {}: done in {} ({:.0} CPU s); results in {} (refine/; scantk crev inspect)", cell, hms(t0.elapsed()), cpu_s(), crev);
     Ok(())
 }

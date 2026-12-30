@@ -323,7 +323,58 @@ if [ -x "$ROOT/build/scantk-collate" ]; then
     cmp -s <(clt view pan.collate) <(clt view whole.collate) || fail "collate: a panel sample changed the sites"
     echo "collate: PASS ($ns sites; two regions == whole; $(cut -d'(' -f2 cltcheck.log | tr -d ')'); targeted, CIGAR and depth checks; gather; swapped block and duplicate names refused; W reads refused, W CREVs + BAMs == K;"
     echo "         roles from CREV donors: order-free, panel sample changes no cell rows, donor/-b/--bulk refusals and warnings)"
+    # scantk refine: every chromosome (here one) into the cell's CREV, then the genome-wide step. The mini data has
+    # no training sites, on which r-scan2's FDR step stops, so a stand-in Rscript writes the genome step's files
+    # (the real step is checked by the pipeline tests). A rerun replaces the refine/ members; a failure leaves the
+    # CREV as it was.
+    {
+        echo '#!/bin/sh'
+        echo '# stand-in for Rscript scantk-refine-genome.R: writes PREFIX.{calls,burden,summary}.tsv, .table.tsv.gz, .objects.rds'
+        echo 'shift; while [ $# -gt 0 ]; do case $1 in --out) out=$2; shift 2 ;; *) shift ;; esac; done'
+        echo 'for x in calls burden summary; do echo "stand-in $x" > "$out.$x.tsv"; done'
+        echo 'echo stand-in | gzip -c > "$out.table.tsv.gz"; echo stand-in > "$out.objects.rds"; echo "genome-wide step (stand-in)" >&2'
+    } > fake_rscript && chmod +x fake_rscript
+    if true; then
+        export SCANTK_RSCRIPT=$PWD/fake_rscript
+        mkdir -p rcollate && ln -sf ../mini.json rcollate/mini.json
+        cp pack.crev rf.crev
+        rf() { "$ROOT/bin/scantk" refine --collate rcollate --crev rf.crev --genome hs37d5 -@ 2 "$@"; }
+        rf > rf.log 2>&1 || { cat rf.log; fail "scantk refine"; }
+        for m in mini.score.tsv.gz mini.score.tsv.gz.tbi mini.fit.tsv mini.annot.tsv.gz mini.depth.tsv.gz calls.tsv burden.tsv summary.tsv genome.tsv.gz genome.rds manifest.json; do
+            unzip -l rf.crev | awk '{print $4}' | grep -qx "refine/$m" || fail "refine: rf.crev has no refine/$m"
+        done
+        for m in $(unzip -l pack.crev | awk 'NR > 3 && $4 != "" {print $4}' | grep -v '^-'); do
+            cmp -s <(unzip -p rf.crev "$m") <(unzip -p pack.crev "$m") || fail "refine changed the CREV's member $m"
+        done
+        ls rf.crev.refine.tmp.* > /dev/null 2>&1 && fail "refine left its intermediate files"
+        [ ! -e rf.crev.lock ] || fail "refine left the CREV locked"
+        "$ROOT/bin/scantk" crev inspect rf.crev > inspect.log || fail "crev inspect"
+        grep -q "scantk refine of $cname" inspect.log || { cat inspect.log; fail "crev inspect: no overview"; }
+        cmp -s <("$ROOT/bin/scantk" crev cat -z rf.crev refine/mini.score.tsv.gz) <(unzip -p rf.crev refine/mini.score.tsv.gz | gzip -dc) \
+            || fail "crev cat -z"
+        # the score table is hc-score's on the tables refine builds
+        rf --keep-tables rtab > /dev/null 2> rf2.log || { cat rf2.log; fail "scantk refine (rerun)"; }
+        grep -q "replacing the 11 refine/ members" rf2.log || { cat rf2.log; fail "refine rerun: earlier members not replaced"; }
+        [ "$(unzip -l rf.crev | grep -c ' refine/')" -eq 11 ] || fail "refine rerun: the CREV lists $(unzip -l rf.crev | grep -c ' refine/') refine/ members"
+        "$ROOT/bin/scantk" hc-score -s rtab/mini.sites.tsv -r mini --cell-cigars rtab/mini.cell.cigars.tsv --bulk-cigars rtab/mini.bulk.cigars.tsv \
+            -o hcs.tsv.gz --fit-out hcs.fit.tsv 2> hcs.log || { cat hcs.log; fail "hc-score on refine's tables"; }
+        cmp -s <(gzip -dc hcs.tsv.gz) <("$ROOT/bin/scantk" crev cat -z rf.crev refine/mini.score.tsv.gz) || fail "refine's score table differs from hc-score's"
+        cmp -s hcs.fit.tsv <("$ROOT/bin/scantk" crev cat rf.crev refine/mini.fit.tsv) || fail "refine's fit differs from hc-score's"
+        # failures leave the CREV as it was
+        m0=$(md5sum < rf.crev)
+        if SCANTK_RSCRIPT=false rf > rf3.log 2>&1; then fail "refine succeeded without its R step"; fi
+        [ "$(md5sum < rf.crev)" = "$m0" ] || fail "a failed refine changed the CREV"
+        [ ! -e rf.crev.lock ] || fail "a failed refine left the CREV locked"
+        ls rf.crev.refine.tmp.* > /dev/null 2>&1 && fail "a failed refine left its intermediate files"
+        echo "99999 0" > rf.crev.lock
+        if rf > rf4.log 2>&1; then fail "refine wrote a locked CREV"; fi
+        grep -q "another process is writing it" rf4.log || { cat rf4.log; fail "refine's lock refusal does not say why"; }
+        rm rf.crev.lock
+        if rf --amp MDA > rf5.log 2>&1; then fail "refine --amp MDA without --ref"; fi
+        unset SCANTK_RSCRIPT
+        echo "refine: PASS (results in the CREV, other members untouched; == hc-score on its tables; rerun replaces; R failure and lock leave the CREV as it was)"
+    fi
 else
-    echo "collate: SKIPPED (build/scantk-collate not built: cargo was not on PATH)"
+    echo "collate, refine: SKIPPED (build/scantk-collate not built: cargo was not on PATH)"
 fi
 echo "hc-sites: PASS ($n rows on the whole chromosome, $np with pileup rows; partial GVCF refused; --partial and sub-chromosome warning ok)"

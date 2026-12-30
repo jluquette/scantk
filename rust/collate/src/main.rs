@@ -124,5 +124,9 @@ fn main() {
         Some("-h") | Some("--help") | None => { println!("{}", USAGE); Ok(()) }
         Some(c) => Err(format!("unknown command {}\n{}", c, USAGE)),
     };
-    if let Err(e) = r { eprintln!("scantk collate: {}", e); std::process::exit(1); }
+    if let Err(e) = r {
+        // scantk refine shares this binary; the others are scantk collate's subcommands
+        eprintln!("{}: {}", if args.first().map(String::as_str) == Some("refine") { "scantk refine" } else { "scantk collate" }, e);
+        std::process::exit(1);
+    }
 }

@@ -195,6 +195,14 @@ static int finish_entry(crev_zip *z, uint32_t crc)
     return 0;
 }
 
+size_t crev_zip_remove_prefix(crev_zip *z, const char *prefix)
+{
+    size_t k = 0, l = strlen(prefix);
+    for (size_t i = 0; i < z->n; i++)
+        if (!z->e[i].dead && strncmp(z->e[i].name, prefix, l) == 0) { z->e[i].dead = 1; k++; }
+    return k;
+}
+
 int crev_zip_add_bytes(crev_zip *z, const char *name, const void *data, size_t len)
 {
     if (start_entry(z, name, len) < 0 || write_all(z, data, len) < 0) return -1;

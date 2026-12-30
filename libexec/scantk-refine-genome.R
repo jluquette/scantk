@@ -1,8 +1,9 @@
-# scantk refine-genome: step 3 of the three-step model, the genome-wide part for one cell.
+# The genome-wide part of scantk refine (step 3 of the three-step model) for one cell. scantk refine
+# runs it after scoring every chromosome; it is not a command of its own.
 #
-# Reads the cell's per-chromosome outputs of `scantk refine` (hc-score's table, the --annot-out
-# table and the --depth-out table of every chromosome) and runs what r-scan2's run_pipeline() does
-# after its chunked part, with r-scan2's own functions where they take plain tables:
+# Reads the cell's per-chromosome tables from scantk refine (hc-score's table, the annotation table
+# and the depth table of every chromosome) and runs what r-scan2's run_pipeline() does after its
+# chunked part, with r-scan2's own functions where they take plain tables:
 #   somatic candidates      annotate_gatk_candidate_loci(mode='new')'s rule, written out below
 #                           because that function needs the integrated table's columns
 #   static filter           the AND of hc-score's twelve tests (compute_static_filters(mode='new'))
@@ -20,8 +21,11 @@
 #            [--amp PTA|MDA --ref FASTA [--mutsigs-bcftools BCFTOOLS]] CHROM:SCORES:ANNOT:DEPTH ...
 # --panel (make_panel.R's panel.tab.gz) sets the panel columns and csf.test as r-scan2 does; --amp MDA
 # computes mda.indel.artifact.test from bcftools +mutsigs ID83 channels. Without them, as before.
-# Writes PREFIX.calls.tsv (passing sites), PREFIX.burden.tsv, PREFIX.rda (the full table, the
-# FDR prior data and burden lists) and PREFIX.summary.tsv.
+# Writes PREFIX.calls.tsv (passing sites), PREFIX.burden.tsv, PREFIX.summary.tsv,
+# PREFIX.table.tsv.gz (the columns this step adds, for every row, keyed by chr, pos, refnt, altnt:
+# with the per-chromosome tables it makes the full table) and PREFIX.objects.rds (the FDR prior
+# data, burden lists, resampling summaries, sfp and the depth table). scantk refine stores them in
+# the CREV as refine/calls.tsv, burden.tsv, summary.tsv, genome.tsv.gz and genome.rds.
 
 suppressPackageStartupMessages({ library(scan2); library(data.table) })
 
@@ -93,7 +97,8 @@ if (!is.null(opt$panel)) {
 # $MUTSIGS_BCFTOOLS_DIR) is not one of r-scan2's mda.indel.artifact.mutsigs. hc-score leaves it NA.
 if (toupper(opt$amp %||% 'PTA') == 'MDA' && gatk[muttype == 'indel', .N] > 0) {
     if (is.null(opt$ref)) stop('--amp MDA needs --ref FASTA (indel mutation signature channels)')
-    bt <- opt[['mutsigs-bcftools']] %||% file.path(Sys.getenv('MUTSIGS_BCFTOOLS_DIR'), 'bcftools')
+    bt <- opt[['mutsigs-bcftools']] %||%
+        (if (nzchar(Sys.getenv('MUTSIGS_BCFTOOLS_DIR'))) file.path(Sys.getenv('MUTSIGS_BCFTOOLS_DIR'), 'bcftools') else 'bcftools')
     ind <- unique(gatk[muttype == 'indel', .(chr, pos, refnt, altnt)])
     vcf <- tempfile(fileext='.vcf')
     writeLines(c('##fileformat=VCFv4.2', paste0('##contig=<ID=', unique(ind$chr), '>'),
@@ -208,7 +213,15 @@ summ <- rbindlist(lapply(c('snv', 'indel'), function(mt) data.table(
     burden=mutburden[[mt]]$autosomal$burden[1],
     burden.reason=mutburden[[mt]]$autosomal$reason[1])))
 fwrite(summ, paste0(pre, '.summary.tsv'), sep='\t', na='NA')
-save(gatk, fdr.prior.data, mutburden, resampling, sfp, dptab, file=paste0(pre, '.rda'), compress=FALSE)
-cat(sprintf('scantk refine-genome %s: %d chromosomes, %d sites; SNV %d candidates, %d pass; indel %d candidates, %d pass; %.1f s\n',
+# the columns this step adds (or recomputes: csf.test, mda.indel.artifact.test), keyed by site
+gcols <- c('chr', 'pos', 'refnt', 'altnt', 'talt', 'run.unique.cells', 'unique.cells', 'unique.donors',
+    intersect(c('nalleles', 'unique.bulks', 'max.out', 'sum.out', 'sum.bulk', 'mutsig'), names(gatk)),
+    'csf.test', 'mda.indel.artifact.test', 'static.filter', 'somatic.candidate', 'resampled.training.site',
+    'nt', 'na', 'lysis.fdr', 'mda.fdr', 'pass', 'training.pass')
+fwrite(gatk[, ..gcols], paste0(pre, '.table.tsv.gz'), sep='\t', na='NA', quote=FALSE, compress='gzip')
+# resampling: per-site selections are in resampled.training.site; keep the rest
+saveRDS(list(fdr.prior.data=fdr.prior.data, mutburden=mutburden, sfp=sfp, dptab=dptab,
+    resampling=lapply(resampling, function(r) r[setdiff(names(r), 'selection')])), paste0(pre, '.objects.rds'))
+cat(sprintf('genome-wide step %s: %d chromosomes, %d sites; SNV %d candidates, %d pass; indel %d candidates, %d pass; %.1f s\n',
     opt$cell, length(chroms), nrow(gatk), summ$candidates[1], summ$pass[1], summ$candidates[2], summ$pass[2],
     as.numeric(difftime(Sys.time(), t0, units='secs'))), file=stderr())

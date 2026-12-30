@@ -30,6 +30,10 @@ char *crev_lock_path(const char *path);
 int crev_zip_add_bytes(crev_zip *z, const char *name, const void *data, size_t len);
 int crev_zip_add_file(crev_zip *z, const char *name, const char *src);
 
+/* Drops every member whose name starts with prefix from the archive's directory (its bytes stay,
+ * unreferenced, as for a replaced member). Returns the number dropped. */
+size_t crev_zip_remove_prefix(crev_zip *z, const char *prefix);
+
 /* Writes the central directory and closes the file. Returns 0, or -1 with
  * errno set. Frees z either way. */
 int crev_zip_close(crev_zip *z);

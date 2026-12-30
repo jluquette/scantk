@@ -14,6 +14,8 @@ int libscantk_check_main(int argc, char **argv);
 int crev_add_main(int argc, char **argv);
 int crev_recover_main(int argc, char **argv);
 int crev_set_main(int argc, char **argv);
+int crev_cat_main(int argc, char **argv);
+int crev_inspect_main(int argc, char **argv);
 int hc_sites_main(int argc, char **argv);
 int hc_score_main(int argc, char **argv);
 int pack_main(int argc, char **argv);

@@ -6,10 +6,11 @@
 #   (scantk bulk was removed 2026-12-30: scantk pack --is-bulk genotypes the bulk)
 #   scantk pack -T REF -g CELL.g.vcf.gz [-g ...] -o CELL.crev CELL.bam  a cell's CREV: reads, GVCFs, pileup evidence
 #   scantk crev set FILE.crev donor=ID  change the donor a CREV records (meta/sample.json)
+#   scantk crev inspect FILE.crev [summary|burden|calls|fits|manifest|members]  scantk refine's results in it
+#   scantk crev cat [-z] FILE.crev MEMBER  a member's bytes (-z: decompressed)
 #   scantk collate region -r REGION -o OUT.collate --bulk NAME --sample CREV[,READS] ...  step 2: one region; roles from CREV donors
 #   scantk collate gather -o CHROM.json REGION.collate ...  step 2: germline, phasing, dbSNP per chromosome
-#   scantk refine --collate DIR -c CELL -o OUTDIR [-@ N]       step 3: one cell, every chromosome
-#   scantk refine-genome --cell CELL --out PREFIX CHROM:SCORES:ANNOT:DEPTH ...  step 3: FDR, calls, burdens
+#   scantk refine --collate DIR --crev CELL.crev --genome G [-@ N]  step 3: one cell, all chromosomes, into its CREV
 #   scantk crev make [-@ THREADS] -T REF.fa -o OUT.crev IN.bam
 #   scantk crev info [--json] FILE  what the CREV records (scheme, source, read counts)
 #   scantk crev url FILE.crev       print the crev: URL htslib programs read
@@ -272,11 +273,11 @@ case $cmd in
         esac
         preset_echo collate ${sub:+"$sub"} ${PRESET_OPTS[@]+"${PRESET_OPTS[@]}"} "$@"
         exec "$ROOT/build/scantk-collate" ${sub:+"$sub"} ${PRESET_OPTS[@]+"${PRESET_OPTS[@]}"} "$@" ;;
-    refine)  # step 3 of the three-step model: one cell, every chromosome, without reads (Rust + hc-score's core)
+    refine)  # step 3 of the three-step model: one cell, every chromosome, without reads, into its CREV (Rust + hc-score's core + R)
         [ -x "$ROOT/build/scantk-collate" ] || die "$ROOT/build/scantk-collate not built: run 'make' in $ROOT with cargo on PATH"
-        exec "$ROOT/build/scantk-collate" refine "$@" ;;
-    refine-genome)  # step 3, genome-wide for one cell: FDR, calls, burdens (R, r-scan2's functions)
-        exec "${SCANTK_RSCRIPT:-Rscript}" "$ROOT/libexec/scantk-refine-genome.R" "$@" ;;
+        preset_opts "ref=--ref" -- "$@"
+        preset_echo refine ${PRESET_OPTS[@]+"${PRESET_OPTS[@]}"} "$@"
+        exec "$ROOT/build/scantk-collate" refine ${PRESET_OPTS[@]+"${PRESET_OPTS[@]}"} "$@" ;;
     combine)
         run_java io.github.jluquette.scantk.hc.ScantkMain ScantkCombine "$@" ;;
     bulk)
@@ -298,7 +299,7 @@ case $cmd in
             info)
                 [ -x "$ROOT/build/scantk-tools" ] || die "$ROOT/build/scantk-tools not built: run 'make' in $ROOT"
                 exec "$ROOT/build/scantk-tools" crev-info "$@" ;;
-            add|recover|set)
+            add|recover|set|cat|inspect)
                 [ -x "$ROOT/build/scantk-tools" ] || die "$ROOT/build/scantk-tools not built: run 'make' in $ROOT"
                 exec "$ROOT/build/scantk-tools" "crev-$sub" "$@" ;;
             url)  # reads plus an explicit index: htslib does not look inside URLs for one
@@ -307,7 +308,7 @@ case $cmd in
                 echo "crev:$f!/reads.cram##idx##crev:$f!/reads.cram.crai" ;;
             htspath)  # the plugin's directory, then htslib's own plugins
                 echo "$ROOT/build:${HTS_PATH:-}" ;;
-            *) die "usage: scantk crev make|info|add|recover|set|url|htspath ..." ;;
+            *) die "usage: scantk crev make|info|add|recover|set|cat|inspect|url|htspath ..." ;;
         esac ;;
     count-cigars|hc-sites|hc-score|pack)
         [ -x "$ROOT/build/scantk-tools" ] || die "$ROOT/build/scantk-tools not built: run 'make' in $ROOT"

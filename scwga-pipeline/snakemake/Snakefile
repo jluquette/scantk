@@ -20,7 +20,7 @@ if config['analysis'] == 'call_mutations' and config.get('pipeline', 'classic') 
 
     rule call_mutations:
         input:
-            expand("three_step/calls/{sample}.summary.tsv", sample=config['sc_bams'].keys())
+            expand("three_step/refine/{sample}.done", sample=config['sc_bams'].keys())
         default_target: True
 
 elif config['analysis'] == 'call_mutations':

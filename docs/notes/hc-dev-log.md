@@ -2561,3 +2561,30 @@ AB fit's descent runs nbest = 5 starts in parallel). So the parallelism added is
   annot and depth tables to the old per-chromosome refine; CPU 912 s either way. Two chromosomes at
   -@ 8: 255 s wall with fixed shares, 179 s with growing shares.
 - Pipeline: three_step_refine is one job per cell (threads 8, 6 GB).
+
+## 2026-12-30: refine-genome merged into refine; results into the cell's CREV (Joe approved; steps 2-3 of 3)
+
+- `scantk refine --collate DIR --crev CELL.crev --genome G [-@ N] [--amp MDA --ref FASTA] [--panel P]`: every
+  chromosome, then the genome-wide step (libexec/scantk-refine-genome.R, r-scan2's functions: FDR priors and
+  FDR, calls, burdens), run by refine through Rscript (SCANTK_RSCRIPT). `scantk refine-genome` is gone. The
+  cell is the CREV's sample (meta/sample.json).
+- Results: only in the CREV (Joe: nothing outside it), refine/ members: CHROM.score.tsv.gz (+ .tbi),
+  CHROM.fit.tsv, CHROM.annot.tsv.gz, CHROM.depth.tsv.gz, calls.tsv, burden.tsv, summary.tsv, genome.tsv.gz
+  (the genome step's columns for every row, keyed by chr/pos/refnt/altnt), genome.rds (FDR prior data,
+  burden lists, resampling summaries, sfp, dptab) and manifest.json. The .rda is gone (Joe: duplicating the
+  tables is wrong): chr1 171 MB .rda -> 13.6 MB (genome.tsv.gz + genome.rds).
+- One writer: the CREV is locked (CREV.lock) for the whole run; all refine/ members are replaced in one commit
+  (crev_zip_remove_prefix() drops an earlier refine's, including chromosomes no longer present); any
+  failure cuts the file back. Intermediate files sit next to the CREV (CREV.refine.tmp.*), as pack's do,
+  and are removed either way. I proposed pipes to R; files are used instead because hc-score's score table
+  has to be a file for its tabix index anyway, and R reads files directly.
+- `scantk crev inspect CREV [summary|burden|calls|fits|manifest|members]` and `scantk crev cat [-z] CREV MEMBER`.
+- --amp MDA now runs r-scan2's MDA indel artifact test (needs --ref and bcftools +mutsigs: --mutsigs-bcftools,
+  $MUTSIGS_BCFTOOLS_DIR, else bcftools on PATH). The pipeline's refine-genome did not pass --amp, so MDA
+  indels had the test NA; calls are unchanged without a panel (indels are suppressed), and calls.tsv gains
+  the mutsig column. The preset gives refine --ref.
+- Identity (4643 chr1 neuron1, MDA): burden.tsv and summary.tsv byte-identical to the two-command pipeline;
+  calls.tsv 19 rows identical in all 69 shared columns (+ mutsig). chr22 10 Mb (pipe_wtest5 cell): score, fit,
+  annot, depth, burden, summary identical.
+- Pipeline: three_step_refine writes the CREV and touches three_step/refine/CELL.done; rules that read CREVs
+  take them as ancient() so a refined CREV does not rerun collate; three_step_refine_genome removed.

@@ -17,10 +17,13 @@
 # runs' panels. This run never reads W reads: hc, pack and collate read the samples' own CRAMs (or
 # BAMs), listed next to their CREVs in collate/samples.txt.
 #   step 3, refine        scantk refine per cell, all chromosomes in one job (AB model, mutation
-#                         models, CIGAR scores, static filters), then scantk refine-genome per
-#                         cell (FDR priors and FDR, calls, burdens: r-scan2's functions)
+#                         models, CIGAR scores, static filters; then FDR priors and FDR, calls,
+#                         burdens with r-scan2's functions), results into the cell's CREV
 #
-# Outputs per cell: three_step/calls/CELL.{calls.tsv,burden.tsv,summary.tsv,rda}.
+# Outputs per cell: in its CREV, three_step/crev/CELL.crev (refine/ members: scantk crev inspect CELL.crev;
+# scantk crev cat CELL.crev refine/calls.tsv); three_step/refine/CELL.done marks the refine. Refine changes
+# the cells' CREVs after collate read them, so rules that read CREVs take them as ancient(): a refined
+# CREV does not make collate run again.
 # scantk must be on PATH, with eagle, bcftools, tabix and an Rscript whose library has scan2.
 # Not yet here: the cross-sample panel, sensitivity models, mutation signature rescue, sex
 # chromosome burdens.
@@ -239,7 +242,7 @@ rule three_step_collate_region:
         ref=config['ref'],
         dbsnp=config['dbsnp'],
         bulk=TS_BULK_CREV,
-        cells=expand(TS + "/crev/{sample}.crev", sample=TS_CELLS),
+        cells=ancient(expand(TS + "/crev/{sample}.crev", sample=TS_CELLS)),
         samples=TS + "/collate/samples.txt"
     output:
         TS + "/collate/{chr}/{region}.collate"
@@ -291,57 +294,27 @@ rule three_step_collate_gather:
 
 rule three_step_refine:
     input:
-        json=expand(TS + "/collate/{chr}.json", chr=TS_CHRS)
+        json=expand(TS + "/collate/{chr}.json", chr=TS_CHRS),
+        crev=ancient(TS + "/crev/{sample}.crev"),
+        ref=config['ref']
     output:
-        score=expand(TS + "/refine/{{sample}}/{chr}.score.tsv.gz", chr=TS_CHRS),
-        fit=expand(TS + "/refine/{{sample}}/{chr}.fit.tsv", chr=TS_CHRS),
-        annot=expand(TS + "/refine/{{sample}}/{chr}.annot.tsv.gz", chr=TS_CHRS),
-        depth=expand(TS + "/refine/{{sample}}/{chr}.depth.tsv.gz", chr=TS_CHRS)
+        touch(TS + "/refine/{sample}.done")
     log:
         TS + "/refine/{sample}.log"
     benchmark:
         TS + "/refine/{sample}.benchmark.txt"
     params:
         collate=TS + "/collate",
-        outdir=TS + "/refine/{sample}",
         amp=lambda wildcards: config['amplification_map'].get(wildcards.sample, 'pta').upper(),
-        hc_score=' '.join('--{}-{} {}'.format(mt, o.replace('_', '-'), config['{}_{}'.format(mt, o)])
+        sfp=' '.join('--{}-{} {}'.format(mt, o.replace('_', '-'), config['{}_{}'.format(mt, o)])
             for mt in [ 'snv', 'indel' ] for o in [ 'min_sc_alt', 'min_sc_dp', 'min_bulk_dp', 'max_bulk_alt' ])
-    # every chromosome of the cell in one job, several at once (scantk refine -@)
+    # every chromosome of the cell in one job, several at once (scantk refine -@), then the genome-wide
+    # step; the results go into the cell's CREV
     threads: 8
     resources:
         mem_mb=6000
     shell:
         """
-        scantk refine --collate {params.collate} -c {wildcards.sample} -o {params.outdir} --amp {params.amp} \
-            -@ {threads} {params.hc_score} >& {log}
-        """
-
-
-rule three_step_refine_genome:
-    input:
-        score=expand(TS + "/refine/{{sample}}/{chr}.score.tsv.gz", chr=TS_CHRS),
-        annot=expand(TS + "/refine/{{sample}}/{chr}.annot.tsv.gz", chr=TS_CHRS),
-        depth=expand(TS + "/refine/{{sample}}/{chr}.depth.tsv.gz", chr=TS_CHRS)
-    output:
-        calls=TS + "/calls/{sample}.calls.tsv",
-        burden=TS + "/calls/{sample}.burden.tsv",
-        summary=TS + "/calls/{sample}.summary.tsv",
-        rda=TS + "/calls/{sample}.rda"
-    log:
-        TS + "/calls/{sample}.log"
-    benchmark:
-        TS + "/calls/{sample}.benchmark.txt"
-    params:
-        prefix=TS + "/calls/{sample}",
-        inputs=lambda wildcards, input: ' '.join(':'.join(x) for x in zip(TS_CHRS, input.score, input.annot, input.depth)),
-        sfp=' '.join('--{}-{} {}'.format(mt, o.replace('_', '-'), config['{}_{}'.format(mt, o)])
-            for mt in [ 'snv', 'indel' ] for o in [ 'min_sc_alt', 'min_sc_dp', 'min_bulk_dp', 'max_bulk_alt' ])
-    threads: 1
-    resources:
-        mem_mb=4000
-    shell:
-        """
-        scantk refine-genome --cell {wildcards.sample} --genome {config[genome]} --out {params.prefix} \
-            --target-fdr {config[target_fdr]} {params.sfp} {params.inputs} >& {log}
+        scantk refine --collate {params.collate} --crev {input.crev} --genome {config[genome]} \
+            --amp {params.amp} --ref {input.ref} --target-fdr {config[target_fdr]} -@ {threads} {params.sfp} >& {log}
         """

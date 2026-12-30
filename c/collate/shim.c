@@ -154,6 +154,7 @@ void *sk_zip_create(const char *path) { return crev_zip_create(path); }
 void *sk_zip_append(const char *path) { return crev_zip_append(path); }
 int sk_zip_add_bytes(void *z, const char *name, const void *data, size_t len) { return crev_zip_add_bytes((crev_zip *)z, name, data, len); }
 int sk_zip_add_file(void *z, const char *name, const char *src) { return crev_zip_add_file((crev_zip *)z, name, src); }
+size_t sk_zip_remove_prefix(void *z, const char *prefix) { return crev_zip_remove_prefix((crev_zip *)z, prefix); }
 int sk_zip_close(void *z) { return crev_zip_close((crev_zip *)z); }
 void sk_zip_abort(void *z) { crev_zip_abort((crev_zip *)z); }
 

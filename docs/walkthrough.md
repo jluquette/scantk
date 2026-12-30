@@ -17,7 +17,8 @@ The steps:
      takes its bulk's donor through `pack -b`. collate gives every sample its role from these.
 2. **Collate:** `scantk collate region` per region, across the run's samples and the panel, then
    `scantk collate gather` per chromosome.
-3. **Refine:** `scantk refine` per cell and chromosome, then `scantk refine-genome` per cell.
+3. **Refine:** `scantk refine` per cell: every chromosome, then the genome-wide FDR, calls and burdens.
+   The results go into the cell's CREV (`refine/` members); `scantk crev inspect` shows them.
 
 The run's own samples are always read from their CRAMs, never from the binned (W) reads in their CREVs.
 Panel samples are read from their CREVs.
@@ -32,7 +33,7 @@ C=/n/data1/hms/dbmi/park/jluquette/claude/scantk/scan2/data/lodato2015_chr22/hs3
 R1=22:20000001-25000000
 R2=22:25000001-30000000
 CELLS="4643_neuron1 4643_neuron2 4643_neuron3"
-mkdir -p $W && cd $W && mkdir -p bulk hc crev collate refine calls
+mkdir -p $W && cd $W && mkdir -p bulk hc crev collate refine
 ```
 
 Below, `&` runs a command in the background and `wait` waits for all of them. Every hc piece runs at once.
@@ -132,23 +133,36 @@ collate also warns when donor IDs look wrong:
 
 A second bulk of the run's donor is treated as a cell for now.
 
-## 4. Step 3: refine (the run's cells only), all cells at once
+## 4. Step 3: refine (the run's cells only)
+
+One `scantk refine` per cell does every chromosome of the collate run (several at once, sharing the
+`-@` threads) and then the genome-wide step (FDR, calls, burdens; r-scan2's functions in R). It writes
+nothing but the cell's CREV: the `refine/` members, replacing an earlier refine's. The preset gives
+`--ref` (needed with `--amp MDA`, for the MDA indel artifact test).
 
 ```bash
 F="--snv-min-sc-alt 2 --snv-min-sc-dp 6 --snv-min-bulk-dp 11 --snv-max-bulk-alt 0 --indel-min-sc-alt 2 --indel-min-sc-dp 10 --indel-min-bulk-dp 11 --indel-max-bulk-alt 0"
 for c in $CELLS; do
-    scantk refine -j collate/22.json -c $c -o refine/$c.22.score.tsv.gz --fit-out refine/$c.22.fit.tsv \
-        --annot-out refine/$c.22.annot.tsv.gz --depth-out refine/$c.22.depth.tsv.gz --amp MDA -@ 2 -- $F \
-        > refine/$c.22.log 2>&1 &
-done; wait
-for c in $CELLS; do
-    scantk refine-genome --cell $c --genome hs37d5 --out calls/$c --target-fdr 0.01 $F \
-        22:refine/$c.22.score.tsv.gz:refine/$c.22.annot.tsv.gz:refine/$c.22.depth.tsv.gz > calls/$c.log 2>&1 &
+    scantk refine --collate collate --crev crev/$c.crev --genome hs37d5 --amp MDA -@ 4 $F > refine/$c.log 2>&1 &
 done; wait
 ```
 
+On a terminal, refine draws a progress display (overall, and one bar per running chromosome);
+redirected, it prints a line per chromosome and a status line a minute. The results:
+
+```bash
+scantk crev inspect crev/4643_neuron1.crev            # the run, summary and burden tables, calls per type
+scantk crev inspect crev/4643_neuron1.crev calls      # summary|burden|calls|fits|manifest|members
+scantk crev cat crev/4643_neuron1.crev refine/calls.tsv > 4643_neuron1.calls.tsv
+scantk crev cat -z crev/4643_neuron1.crev refine/22.score.tsv.gz | head
+```
+
+Run time depends strongly on the CPU: on O2, refine takes about twice the CPU time on the 2016
+Broadwell nodes (compute-h-17-*) as on current ones, with identical results. Compare timings on one
+node type.
+
 **Gap:** the panel does not filter these calls yet.
-- refine-genome's csf.test takes `--panel PANEL.tab.gz`. Today that table comes from a side route: collate →
+- refine's csf.test takes `--panel PANEL.tab.gz`. Today that table comes from a side route: collate →
   VCF → classic `make_panel.R`.
 - A native panel table built from the gathered collate files is not wired in. scan2/tools/collate_inttab.py
   already computes the needed columns (unique.donors, unique.cells, max.out).

@@ -20,6 +20,8 @@ extern "C" {
     fn sk_zip_create(path: *const c_char) -> *mut c_void;
     fn sk_zip_add_file(z: *mut c_void, name: *const c_char, src: *const c_char) -> c_int;
     fn sk_zip_add_bytes(z: *mut c_void, name: *const c_char, data: *const c_void, len: usize) -> c_int;
+    fn sk_zip_append(path: *const c_char) -> *mut c_void;
+    fn sk_zip_remove_prefix(z: *mut c_void, prefix: *const c_char) -> usize;
     fn sk_zip_close(z: *mut c_void) -> c_int;
     fn sk_zip_abort(z: *mut c_void);
     fn sk_free(p: *mut c_void);
@@ -166,6 +168,20 @@ impl ZipWriter {
         let z = unsafe { sk_zip_create(cs(path)?.as_ptr()) };
         if z.is_null() { Err(format!("{}: {}", path, os_err())) } else { Ok(ZipWriter { z, path: path.into() }) }
     }
+    /// Opens an existing CREV to add or replace members, taking its lock (PATH.lock) until finish()
+    /// or drop; dropped without finish(), the file is cut back to its old end.
+    pub fn append(path: &str) -> R<ZipWriter> {
+        let z = unsafe { sk_zip_append(cs(path)?.as_ptr()) };
+        if z.is_null() {
+            let e = std::io::Error::last_os_error();
+            return Err(if e.raw_os_error() == Some(16) {
+                format!("{}: another process is writing it ({}.lock exists; if none is, see scantk crev recover)", path, path)
+            } else { format!("{}: {}", path, e) });
+        }
+        Ok(ZipWriter { z, path: path.into() })
+    }
+    /// Drops the members whose names start with prefix; the number dropped.
+    pub fn remove_prefix(&mut self, prefix: &str) -> R<usize> { Ok(unsafe { sk_zip_remove_prefix(self.z, cs(prefix)?.as_ptr()) }) }
     pub fn add_bytes(&mut self, name: &str, data: &[u8]) -> R<()> {
         if unsafe { sk_zip_add_bytes(self.z, cs(name)?.as_ptr(), data.as_ptr() as *const c_void, data.len()) } != 0 {
             return Err(format!("{}: cannot add {} ({})", self.path, name, os_err()));
