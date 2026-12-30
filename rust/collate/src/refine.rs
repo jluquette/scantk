@@ -1,7 +1,13 @@
-//! `scantk refine`: step 3 for one cell and chromosome. Read-free: takes the chromosome's collate
-//! files (CHROM.json from collate gather), builds the site table and CIGAR tables scantk hc-score
-//! reads (the same columns as scantk hc-sites and count-cigars), and runs hc-score on them: AB model
-//! fit, AB estimates, mutation-model p-values, excess CIGAR scores and SCAN2's static filters.
+//! `scantk refine`: step 3 for one cell, every chromosome. Read-free: for each chromosome of the
+//! collate run (its CHROM.json from collate gather), builds the site table and CIGAR tables in
+//! memory (the same columns as scantk hc-sites and count-cigars) and runs hc-score's computation on
+//! them in this process (hc_score_run(), c/rough/hc_score_core.c): AB model fit, AB estimates,
+//! mutation-model p-values, excess CIGAR scores and SCAN2's static filters.
+//!
+//! Threads: -@ N threads in all. Several chromosomes run at once, largest first, each with a
+//! share of the N threads (one chromosome uses ~8 threads well: the AB fit's last stage runs 5
+//! starts in parallel). Results do not depend on N. Progress goes to stderr: a redrawn display on
+//! a terminal, else a line per finished chromosome and a status line every minute.
 //!
 //! Rows, as hc-sites: every phased germline site (training sites and other phased sites), and every
 //! catalog allele with at least one alt read in the cell (MNVs left out, as hc-sites does).
@@ -17,168 +23,440 @@
 //!   training.site             phased 0|1 or 1|0 (haploid chromosomes not handled yet)
 //! CIGAR tables: the cell's and the bulks' cig_* columns at the rows' positions.
 
-use std::process::Command;
+use std::ffi::{c_char, c_int, c_long, c_void, CStr, CString};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU8, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use crate::block::{Block, NA};
 use crate::ffi::{bgzf_read_all, member_url, BgzfWriter, R};
 use crate::json::parse;
 use crate::view;
 
-const USAGE: &str = "Usage: scantk refine -j CHROM.json -c CELL -o OUT.tsv.gz --fit-out FIT.tsv [--amp PTA|MDA] [-@ N]\n\
-       [--indel-window 10] [--keep-tables DIR] [--annot-out FILE] [--depth-out FILE] [-- HC-SCORE OPTIONS]\n\
+const USAGE: &str = "Usage: scantk refine --collate DIR -c CELL -o OUTDIR [-@ N] [--amp PTA|MDA] [options]\n\
 \n\
-Step 3 for one cell and chromosome, without reads: the site table from the chromosome's collate files\n\
-(CHROM.json from scantk collate gather), then scantk hc-score (AB fit, mutation models, CIGAR scores,\n\
-static filters). Options after -- go to hc-score.";
+Step 3 for one cell, without reads: for every chromosome of the collate run (DIR/CHROM.json, from\n\
+scantk collate gather), the site table from the collate files, then hc-score's AB fit, mutation\n\
+models, CIGAR scores and static filters. Writes OUTDIR/CHROM.score.tsv.gz (+ .tbi), CHROM.fit.tsv,\n\
+CHROM.annot.tsv.gz and CHROM.depth.tsv.gz. Progress goes to stderr.\n\
+\n\
+  -@ INT                 threads in all (default 1); several chromosomes run at once\n\
+  --amp PTA|MDA          amplification (default PTA)\n\
+  --indel-window INT     bulk.indel.near window (default 10)\n\
+  --snv-min-sc-alt, --snv-min-sc-dp, --snv-min-bulk-dp, --snv-max-bulk-alt,\n\
+  --indel-min-sc-alt, --indel-min-sc-dp, --indel-min-bulk-dp, --indel-max-bulk-alt\n\
+                         SCAN2's defaults 2, 6, 11, 0 and 2, 10, 11, 0\n\
+  --cigar-q FLOAT        CIGAR score quantile cutoff (default 0.05)\n\
+  --seed INT, --search thorough|fast   AB fit random starts and search size, as r-scan2\n\
+  --keep-dbsnp           do not exclude dbSNP sites from candidate\n\
+Testing:\n\
+  --chrom CHROM          only this chromosome (repeatable)\n\
+  --keep-tables DIR      also write the site and CIGAR tables hc-score reads, per chromosome\n\
+  --hex                  numbers as exact C hex floats (identity checks)";
+
+#[repr(C)]
+struct HcScoreOpts {
+    chrom: *const c_char,
+    amp: *const c_char,
+    nthreads: c_int, seed: c_int, nrandom: c_int, nbest: c_int, nruns: c_int, keepdb: c_int, hex: c_int,
+    min_alt: [f64; 2], min_dp: [f64; 2], min_bdp: [f64; 2], max_balt: [f64; 2], cigq: f64,
+    live_threads: *const c_int,
+    progress: Option<extern "C" fn(*mut c_void, c_int, f64)>,
+    progress_ctx: *mut c_void,
+}
+
+extern "C" {
+    fn hc_score_opts_init(o: *mut HcScoreOpts, chrom: *const c_char, amp: *const c_char);
+    fn hc_score_run(o: *const HcScoreOpts, sites: *const c_char, sites_len: usize, cell_cigars: *const c_char, cell_cigars_len: usize,
+                    bulk_cigars: *const *const c_char, bulk_cigars_len: *const usize, nbulk: c_int, out_path: *const c_char,
+                    fit_tsv: *mut *mut c_char, summary: *mut *mut c_char, stage_cpu: *mut f64, err: *mut c_char, errlen: usize) -> c_int;
+    fn isatty(fd: c_int) -> c_int;
+    fn clock() -> c_long;
+    fn free(p: *mut c_void);
+}
+
+/// Options hc-score takes, as refine options.
+#[derive(Clone)]
+struct ScoreOpts {
+    amp: String, seed: i32, search_fast: bool, keepdb: bool, hex: bool, cigq: f64,
+    min_alt: [f64; 2], min_dp: [f64; 2], min_bdp: [f64; 2], max_balt: [f64; 2],
+}
 
 fn col<'a>(b: &'a Block, name: &str) -> R<&'a Vec<u32>> {
     b.columns.iter().find(|(n, _)| n == name).map(|(_, v)| v).ok_or_else(|| format!("block {} has no column {}", b.sample, name))
 }
 fn s(x: u32) -> String { if x == NA { "NA".into() } else { x.to_string() } }
 
+/// One chromosome's tables, in memory.
+struct Tables { sites: String, cell_cigars: String, bulk_cigars: String, annot: String, depth: String, nrows: usize, ntrain: usize }
+
+/// The site and CIGAR tables of one chromosome for `cell`, from the collate gather file `json`.
+fn build_tables(json: &str, doc: &crate::json::J, chrom: &str, cell: &str, window: u32) -> R<Tables> {
+    let samples: Vec<(String, String)> = doc.get("samples").and_then(|x| x.arr()).unwrap_or(&[]).iter()
+        .map(|s| (s.get("name").and_then(|x| x.str()).unwrap_or("").to_string(), s.get("role").and_then(|x| x.str()).unwrap_or("").to_string())).collect();
+    if !samples.iter().any(|(n, r)| *n == cell && r == "cell") { return Err(format!("{}: no cell named {}", json, cell)); }
+    let bulks: Vec<&String> = samples.iter().filter(|x| x.1 == "bulk").map(|x| &x.0).collect();
+    let mut tab = String::from("#chr\tpos\tdbsnp\trefnt\taltnt\tmuttype\tsc.gt\tscref\tscalt\tsc.allele\tbulk.gt\tbref\tbalt\tbalt.lowmq\tbulk.allele\tbulk.indel.near\tphased.gt\ttraining.site\n");
+    let mut cc = String::from("#chr\tpos\tM.cigars\tID.cigars\tHS.cigars\tother.cigars\tdp.cigars\n");
+    let mut bc = cc.clone();
+    let (mut nrows, mut ntrain) = (0usize, 0usize);
+    let mut annot = String::from("#chr\tpos\trefnt\taltnt\ttalt\tunique.cells\n");
+    let mut depth: std::collections::BTreeMap<(u32, u32), u64> = Default::default();
+    for reg in doc.get("regions").and_then(|x| x.arr()).unwrap_or(&[]) {
+        let path = reg.get("file").and_then(|x| x.str()).ok_or_else(|| format!("{}: region without a file", json))?;
+        let r = view::open(path)?;
+        if reg.get("site_keys_sha256").and_then(|x| x.str()) != Some(r.sha.as_str()) {
+            return Err(format!("{}: its site block is not the one {} was gathered from", path, json));
+        }
+        let g = String::from_utf8(bgzf_read_all(&member_url(path, "gathered/sites.tsv.gz"))?).map_err(|_| format!("{}: gathered table is not UTF-8", path))?;
+        let hv = |k: &str| g.lines().take_while(|l| l.starts_with("##")).find_map(|l| l.strip_prefix(k)).map(String::from);
+        if hv("##n_sites=").as_deref() != Some(&r.n.to_string()) || hv("##site_keys_sha256=").as_deref() != Some(&r.sha) {
+            return Err(format!("{}: gathered/sites.tsv.gz was written for another site block", path));
+        }
+        let grows: Vec<Vec<&str>> = g.lines().filter(|l| !l.starts_with('#')).map(|l| l.split('\t').collect()).collect();
+        {
+            let d = String::from_utf8(bgzf_read_all(&member_url(path, &format!("depth/{}.tsv.gz", cell)))?)
+                .map_err(|_| format!("{}: depth table is not UTF-8", path))?;
+            for l in d.lines().filter(|l| !l.starts_with('#')) {
+                let v: Vec<u64> = l.split('\t').map(|x| x.parse().unwrap_or(0)).collect();
+                if v.len() == 3 { *depth.entry((v[0] as u32, v[1] as u32)).or_insert(0) += v[2]; }
+            }
+        }
+        let c = r.block(cell)?;
+        let bl: Vec<Block> = bulks.iter().map(|b| r.block(b)).collect::<R<_>>()?;
+        let get = |b: &Block, k: &str| col(b, k).cloned();
+        let (cref, calt, csrc) = (get(&c, "ref")?, get(&c, "alt")?, get(&c, "src")?);
+        let ccig: Vec<Vec<u32>> = ["cig_m", "cig_id", "cig_hs", "cig_other", "cig_dp"].iter().map(|k| get(&c, k)).collect::<R<_>>()?;
+        let n = r.n as usize;
+        let sum = |k: &str| -> R<Vec<u32>> {
+            let mut v = vec![NA; n];
+            for b in &bl { for (x, y) in v.iter_mut().zip(col(b, k)?) { if *y != NA { *x = if *x == NA { *y } else { *x + *y }; } } }
+            Ok(v)
+        };
+        let (bref, balt, balt1, bsrc) = (sum("ref")?, sum("alt")?, sum("alt1")?, bl.first().map(|b| get(b, "src")).transpose()?.unwrap_or(vec![0; n]));
+        // the bulk's genotype from joint reassembly (src 4; one bulk), where the region job has it
+        let bgt4: Option<Vec<u32>> = if bl.len() == 1 { col(&bl[0], "gt").ok().cloned() } else { None };
+        let bcig: Vec<Vec<u32>> = ["cig_m", "cig_id", "cig_hs", "cig_other", "cig_dp"].iter().map(|k| sum(k)).collect::<R<_>>()?;
+        let site: Vec<Vec<&str>> = r.sites.lines().filter(|l| !l.starts_with('#')).map(|l| l.split('\t').collect()).collect();
+        // catalog indels with their bulk alt counts, for bulk.indel.near
+        let indels: Vec<(u32, u32)> = site.iter().enumerate().filter(|(_, f)| f[4] == "indel")
+            .map(|(j, f)| (f[1].parse().unwrap_or(0), if balt[j] == NA { 0 } else { balt[j] })).collect();
+        for j in 0..n {
+            let f = &site[j];
+            let (mt, gr) = (f[4], &grows[j]);
+            if mt == "mnv" { continue; }
+            let phased = gr[4] != "NA";
+            if !phased && (calt[j] == NA || calt[j] == 0) { continue; }
+            if cref[j] == NA || calt[j] == NA { continue; }
+            let pos: u32 = f[1].parse().unwrap_or(0);
+            let near = if mt == "indel" {
+                indels.iter().filter(|(p, _)| p.abs_diff(pos) <= window).map(|x| x.1).max().unwrap_or(0)
+            } else { 0 };
+            let joint = if bsrc[j] == 4 { bgt4.as_ref().map(|v| v[j]).unwrap_or(NA) } else { NA };
+            let bgt = match joint {
+                // as SCAN2: the joint call's genotype
+                1 => "0/0", 2 => "0/1", 3 => "1/1",
+                _ => match gr[3] { "het" => "0/1", "homalt" => "1/1", _ => if bref[j] == NA { "./." } else { "0/0" } },
+            };
+            let training = gr[4] == "0|1" || gr[4] == "1|0";
+            if training { ntrain += 1; }
+            let allele = |src: u32| if src == 1 || src == 4 { 1 } else { 2 };
+            tab.push_str(&format!("{}\t{}\t{}\t{}\t{}\t{}\tNA\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                f[0], pos, gr[0], f[2], f[3], mt, cref[j], calt[j], allele(csrc[j]), bgt,
+                if bref[j] == NA { 0 } else { bref[j] }, if balt[j] == NA { 0 } else { balt[j] }, s(balt1[j]),
+                allele(bsrc[j]), near, gr[4], if training { "TRUE" } else { "FALSE" }));
+            let cg = |v: &Vec<Vec<u32>>| v.iter().map(|x| s(x[j])).collect::<Vec<_>>().join("\t");
+            cc.push_str(&format!("{}\t{}\t{}\n", f[0], pos, cg(&ccig)));
+            bc.push_str(&format!("{}\t{}\t{}\n", f[0], pos, cg(&bcig)));
+            // r-scan2's talt and unique.cells count the bulk too
+            let b = if balt[j] == NA { 0 } else { balt[j] } as u64;
+            let (ca, at): (u64, u64) = (f[7].parse().unwrap_or(0), f[8].parse().unwrap_or(0));
+            annot.push_str(&format!("{}\t{}\t{}\t{}\t{}\t{}\n", f[0], pos, f[2], f[3], at + b, ca + (b > 0) as u64));
+            nrows += 1;
+        }
+    }
+    let mut dt = format!("##chrom={}\n##clamp=500\n#cell_dp\tbulk_dp\tpositions\n", chrom);
+    for ((c, b), n) in &depth { dt.push_str(&format!("{}\t{}\t{}\n", c, b, n)); }
+    Ok(Tables { sites: tab, cell_cigars: cc, bulk_cigars: bc, annot, depth: dt, nrows, ntrain })
+}
+
+// ---- progress ----
+
+const ST_PENDING: u8 = 0;
+const ST_TABLES: u8 = 1;
+const ST_SCORING: u8 = 2;
+const ST_DONE: u8 = 3;
+const ST_FAILED: u8 = 4;
+const STAGE_NAMES: [&str; 6] = ["loading", "AB fit", "AB estimates", "mutation models", "CIGAR scores, output", "done"];
+// share of a chromosome's work in each part (chr1: tables ~0.5%, AB fit ~26%, mutation models ~72%)
+const W_TABLES: f64 = 0.005;
+const W_STAGE: [f64; 5] = [0.002, 0.26, 0.002, 0.72, 0.011];
+
+/// One chromosome's state, shared with its worker and the C progress callback.
+struct Slot {
+    chrom: String, json: String, weight: f64,
+    state: AtomicU8, stage: AtomicI32, frac: AtomicU32 /* x 1e6 */,
+    threads: AtomicI32,   // its share of -@; grows when others finish (read by hc_score_run between slices)
+    start: Mutex<Option<Instant>>,
+}
+
+impl Slot {
+    /// Fraction of this chromosome's work done.
+    fn done_frac(&self) -> f64 {
+        match self.state.load(Relaxed) {
+            ST_PENDING => 0.0,
+            ST_TABLES => 0.0,
+            ST_DONE => 1.0,
+            ST_FAILED => 0.0,
+            _ => {
+                let st = self.stage.load(Relaxed).clamp(0, 5) as usize;
+                let f = self.frac.load(Relaxed) as f64 / 1e6;
+                let tot = W_TABLES + W_STAGE.iter().sum::<f64>();
+                (W_TABLES + W_STAGE[..st.min(5)].iter().sum::<f64>() + if st < 5 { W_STAGE[st] * f } else { 0.0 }) / tot
+            }
+        }
+    }
+}
+
+extern "C" fn on_progress(ctx: *mut c_void, stage: c_int, frac: f64) {
+    let slot = unsafe { &*(ctx as *const Slot) };
+    slot.stage.store(stage, Relaxed);
+    slot.frac.store((frac.clamp(0.0, 1.0) * 1e6) as u32, Relaxed);
+}
+
+fn hms(d: Duration) -> String {
+    let s = d.as_secs();
+    if s >= 3600 { format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60) } else { format!("{}:{:02}", s / 60, s % 60) }
+}
+fn bar(f: f64, w: usize) -> String {
+    let k = ((f.clamp(0.0, 1.0)) * w as f64).round() as usize;
+    format!("[{}{}]", "#".repeat(k), ".".repeat(w - k))
+}
+fn cpu_s() -> f64 { (unsafe { clock() }) as f64 / 1e6 }   // CLOCKS_PER_SEC is 10^6 (POSIX)
+
+/// The overall line: fraction done (by work), chromosomes done, elapsed, estimate of time left.
+fn overall(slots: &[Arc<Slot>], t0: Instant, nthreads: usize) -> (f64, String) {
+    let tot: f64 = slots.iter().map(|s| s.weight).sum();
+    let f = if tot > 0.0 { slots.iter().map(|s| s.weight * s.done_frac()).sum::<f64>() / tot } else { 0.0 };
+    let done = slots.iter().filter(|s| s.state.load(Relaxed) == ST_DONE).count();
+    let el = t0.elapsed();
+    let eta = if f > 0.02 { hms(Duration::from_secs_f64(el.as_secs_f64() * (1.0 - f) / f)) } else { "?".into() };
+    (f, format!("refine {} {:3.0}%  {}/{} chromosomes  elapsed {}  left ~{}  {} threads  CPU {:.0} s",
+        bar(f, 30), f * 100.0, done, slots.len(), hms(el), eta, nthreads, cpu_s()))
+}
+
+/// Draws progress until `stop`: on a terminal a redrawn block (overall line, one line per running
+/// chromosome) under the finished-chromosome messages; otherwise the messages and a status line
+/// every minute.
+fn display(slots: Vec<Arc<Slot>>, msgs: Arc<Mutex<Vec<String>>>, stop: Arc<AtomicBool>, t0: Instant, nthreads: usize) {
+    let tty = unsafe { isatty(2) } == 1;
+    let mut drawn = 0usize;
+    let mut last_status = Instant::now();
+    loop {
+        let fin = stop.load(Relaxed);
+        let pending: Vec<String> = std::mem::take(&mut *msgs.lock().unwrap());
+        let mut out = String::new();
+        if tty {
+            if drawn > 0 { out.push_str(&format!("\x1b[{}F\x1b[J", drawn)); }
+            for m in &pending { out.push_str(m); out.push('\n'); }
+            drawn = 0;
+            if !fin {
+                out.push_str(&overall(&slots, t0, nthreads).1);
+                out.push('\n'); drawn += 1;
+                for s in slots.iter().filter(|s| matches!(s.state.load(Relaxed), ST_TABLES | ST_SCORING)) {
+                    let el = s.start.lock().unwrap().map(|t| hms(t.elapsed())).unwrap_or_default();
+                    let (what, f) = if s.state.load(Relaxed) == ST_TABLES { ("site tables".to_string(), 0.0) } else {
+                        let st = s.stage.load(Relaxed).clamp(0, 5) as usize;
+                        (STAGE_NAMES[st].to_string(), if st == 3 { s.frac.load(Relaxed) as f64 / 1e6 } else { s.done_frac() })
+                    };
+                    out.push_str(&format!("  chr {:<6} {:>2} threads  {:<21} {} {:3.0}%  {}\n", s.chrom, s.threads.load(Relaxed), what, bar(f, 20), f * 100.0, el));
+                    drawn += 1;
+                }
+            }
+        } else {
+            for m in &pending { out.push_str(m); out.push('\n'); }
+            if !fin && last_status.elapsed() >= Duration::from_secs(60) {
+                out.push_str(&overall(&slots, t0, nthreads).1);
+                out.push('\n');
+                last_status = Instant::now();
+            }
+        }
+        if !out.is_empty() { eprint!("{}", out); }
+        if fin { break; }
+        std::thread::sleep(Duration::from_millis(if tty { 500 } else { 1000 }));
+    }
+}
+
+// ---- scoring one chromosome ----
+
+fn score_chrom(slot: &Slot, cell: &str, window: u32, so: &ScoreOpts, nthreads: usize, outdir: &str, keep: &Option<String>) -> R<String> {
+    let json = &slot.json;
+    let doc = parse(&std::fs::read_to_string(json).map_err(|e| format!("{}: {}", json, e))?).map_err(|e| format!("{}: {}", json, e))?;
+    let t = build_tables(json, &doc, &slot.chrom, cell, window)?;
+    let chrom = &slot.chrom;
+    if let Some(k) = keep {
+        std::fs::create_dir_all(k).map_err(|e| format!("{}: {}", k, e))?;
+        for (name, text) in [("sites.tsv", &t.sites), ("cell.cigars.tsv", &t.cell_cigars), ("bulk.cigars.tsv", &t.bulk_cigars)] {
+            let p = format!("{}/{}.{}", k, chrom, name);
+            std::fs::write(&p, text).map_err(|e| format!("{}: {}", p, e))?;
+        }
+    }
+    for (name, text) in [("annot.tsv.gz", &t.annot), ("depth.tsv.gz", &t.depth)] {
+        let mut w = BgzfWriter::create(&format!("{}/{}.{}", outdir, chrom, name))?;
+        w.write(text.as_bytes())?;
+        w.finish()?;
+    }
+    slot.state.store(ST_SCORING, Relaxed);
+    let (cchrom, camp) = (CString::new(chrom.as_str()).map_err(|e| e.to_string())?, CString::new(so.amp.as_str()).map_err(|e| e.to_string())?);
+    let mut o: HcScoreOpts = unsafe { std::mem::zeroed() };
+    unsafe { hc_score_opts_init(&mut o, cchrom.as_ptr(), camp.as_ptr()) };
+    o.nthreads = nthreads as c_int; o.seed = so.seed; o.keepdb = so.keepdb as c_int; o.hex = so.hex as c_int; o.cigq = so.cigq;
+    if so.search_fast { o.nrandom = 64; o.nbest = 3; o.nruns = 3; }
+    o.min_alt = so.min_alt; o.min_dp = so.min_dp; o.min_bdp = so.min_bdp; o.max_balt = so.max_balt;
+    o.live_threads = &slot.threads as *const AtomicI32 as *const c_int;   // AtomicI32 has i32's layout
+    o.progress = Some(on_progress);
+    o.progress_ctx = slot as *const Slot as *mut c_void;
+    let out = CString::new(format!("{}/{}.score.tsv.gz", outdir, chrom)).map_err(|e| e.to_string())?;
+    let bp = [t.bulk_cigars.as_ptr() as *const c_char];
+    let bl = [t.bulk_cigars.len()];
+    let (mut fit, mut summary): (*mut c_char, *mut c_char) = (std::ptr::null_mut(), std::ptr::null_mut());
+    let mut err = vec![0 as c_char; 1024];
+    let rc = unsafe {
+        hc_score_run(&o, t.sites.as_ptr() as *const c_char, t.sites.len(), t.cell_cigars.as_ptr() as *const c_char, t.cell_cigars.len(),
+                     bp.as_ptr(), bl.as_ptr(), 1, out.as_ptr(), &mut fit, &mut summary, std::ptr::null_mut(), err.as_mut_ptr(), err.len())
+    };
+    if rc != 0 {
+        return Err(format!("chromosome {}: {}", chrom, unsafe { CStr::from_ptr(err.as_ptr()) }.to_string_lossy()));
+    }
+    let (fit_s, sum_s) = unsafe { (CStr::from_ptr(fit).to_string_lossy().into_owned(), CStr::from_ptr(summary).to_string_lossy().into_owned()) };
+    unsafe { free(fit as *mut c_void); free(summary as *mut c_void); }
+    let fp = format!("{}/{}.fit.tsv", outdir, chrom);
+    std::fs::write(&fp, fit_s).map_err(|e| format!("{}: {}", fp, e))?;
+    Ok(format!("{} ({} site-table rows, {} training sites)", sum_s, t.nrows, t.ntrain))
+}
+
+/// The chromosomes of a collate run: DIR/*.json gather files, largest (most sites) first.
+fn collate_chroms(dir: &str, only: &[String]) -> R<Vec<(String, String, f64)>> {
+    let mut v = vec![];
+    for e in std::fs::read_dir(dir).map_err(|e| format!("{}: {}", dir, e))? {
+        let p = e.map_err(|e| e.to_string())?.path();
+        if p.extension().and_then(|x| x.to_str()) != Some("json") { continue; }
+        let ps = p.to_string_lossy().into_owned();
+        let doc = parse(&std::fs::read_to_string(&p).map_err(|e| format!("{}: {}", ps, e))?).map_err(|e| format!("{}: {}", ps, e))?;
+        if doc.get("format").and_then(|x| x.str()) != Some("scantk-collate-chromosome") { continue; }
+        let chrom = doc.get("chrom").and_then(|x| x.str()).unwrap_or("").to_string();
+        if !only.is_empty() && !only.contains(&chrom) { continue; }
+        let n: f64 = doc.get("regions").and_then(|x| x.arr()).unwrap_or(&[]).iter()
+            .map(|r| r.get("n_sites").and_then(|x| x.u64()).unwrap_or(0) as f64).sum();
+        v.push((chrom, ps, n));
+    }
+    for c in only { if !v.iter().any(|x| &x.0 == c) { return Err(format!("{}: no gather file for chromosome {}", dir, c)); } }
+    if v.is_empty() { return Err(format!("{}: no collate gather files (CHROM.json)", dir)); }
+    v.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap().then(a.0.cmp(&b.0)));
+    Ok(v)
+}
+
 pub fn run(args: &[String]) -> R<()> {
-    let (mut json, mut cell, mut out, mut fit, mut amp, mut threads, mut window, mut keep) =
-        (String::new(), String::new(), String::new(), String::new(), "PTA".to_string(), "1".to_string(), 10u32, None::<String>);
-    let mut extra: Vec<String> = vec![];
-    let (mut annot_out, mut depth_out) = (None::<String>, None::<String>);
+    let (mut collate, mut cell, mut outdir, mut threads, mut window, mut keep) =
+        (String::new(), String::new(), String::new(), 1usize, 10u32, None::<String>);
+    let mut only: Vec<String> = vec![];
+    let mut so = ScoreOpts { amp: "PTA".into(), seed: 1, search_fast: false, keepdb: false, hex: false, cigq: 0.05,
+        min_alt: [2.0, 2.0], min_dp: [6.0, 10.0], min_bdp: [11.0, 11.0], max_balt: [0.0, 0.0] };
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
-        if a == "--" { extra = args[i + 1..].to_vec(); break; }
         let mut val = || -> R<String> { i += 1; args.get(i).cloned().ok_or_else(|| format!("{} needs a value", a)) };
+        let num = |v: String| -> R<f64> { v.parse::<f64>().map_err(|_| format!("{}: not a number: {}", a, v)) };
         match a {
-            "-j" | "--json" => json = val()?,
+            "--collate" => collate = val()?,
             "-c" | "--cell" => cell = val()?,
-            "-o" | "--output" => out = val()?,
-            "--fit-out" => fit = val()?,
-            "--amp" => amp = val()?,
-            "-@" | "--threads" => threads = val()?,
+            "-o" | "--outdir" => outdir = val()?,
+            "-@" | "--threads" => threads = val()?.parse().map_err(|_| "-@: not a number")?,
+            "--amp" => so.amp = val()?,
             "--indel-window" => window = val()?.parse().map_err(|_| "--indel-window: not a number")?,
+            "--chrom" => only.push(val()?),
             "--keep-tables" => keep = Some(val()?),
-            "--annot-out" => annot_out = Some(val()?),
-            "--depth-out" => depth_out = Some(val()?),
+            "--seed" => so.seed = val()?.parse().map_err(|_| "--seed: not a number")?,
+            "--search" => so.search_fast = match val()?.as_str() { "fast" => true, "thorough" => false, _ => return Err("--search: thorough or fast".into()) },
+            "--keep-dbsnp" => so.keepdb = true,
+            "--hex" => so.hex = true,
+            "--cigar-q" => so.cigq = num(val()?)?,
+            "--snv-min-sc-alt" => so.min_alt[0] = num(val()?)?,
+            "--snv-min-sc-dp" => so.min_dp[0] = num(val()?)?,
+            "--snv-min-bulk-dp" => so.min_bdp[0] = num(val()?)?,
+            "--snv-max-bulk-alt" => so.max_balt[0] = num(val()?)?,
+            "--indel-min-sc-alt" => so.min_alt[1] = num(val()?)?,
+            "--indel-min-sc-dp" => so.min_dp[1] = num(val()?)?,
+            "--indel-min-bulk-dp" => so.min_bdp[1] = num(val()?)?,
+            "--indel-max-bulk-alt" => so.max_balt[1] = num(val()?)?,
             "-h" | "--help" => { println!("{}", USAGE); return Ok(()); }
             x => return Err(format!("unknown argument {}\n{}", x, USAGE)),
         }
         i += 1;
     }
-    if json.is_empty() || cell.is_empty() || out.is_empty() || fit.is_empty() { return Err(format!("-j, -c, -o and --fit-out are required\n{}", USAGE)); }
-    let t0 = std::time::Instant::now();
-    let doc = parse(&std::fs::read_to_string(&json).map_err(|e| format!("{}: {}", json, e))?).map_err(|e| format!("{}: {}", json, e))?;
-    if doc.get("format").and_then(|x| x.str()) != Some("scantk-collate-chromosome") { return Err(format!("{}: not a collate gather file", json)); }
-    let chrom = doc.get("chrom").and_then(|x| x.str()).unwrap_or("").to_string();
-    let samples: Vec<(String, String)> = doc.get("samples").and_then(|x| x.arr()).unwrap_or(&[]).iter()
-        .map(|s| (s.get("name").and_then(|x| x.str()).unwrap_or("").to_string(), s.get("role").and_then(|x| x.str()).unwrap_or("").to_string())).collect();
-    if !samples.iter().any(|(n, r)| *n == cell && r == "cell") { return Err(format!("{}: no cell named {}", json, cell)); }
-    let bulks: Vec<&String> = samples.iter().filter(|x| x.1 == "bulk").map(|x| &x.0).collect();
-
-    let tmp = keep.clone().unwrap_or_else(|| format!("{}.tmp.d", out));
-    let _ = if keep.is_none() { std::fs::remove_dir_all(&tmp) } else { Ok(()) };
-    std::fs::create_dir_all(&tmp).map_err(|e| format!("{}: {}", tmp, e))?;
-    let res = (|| -> R<(usize, usize)> {
-        let mut tab = BgzfWriter::create(&format!("{}/sites.tsv.gz", tmp))?;
-        tab.write(b"#chr\tpos\tdbsnp\trefnt\taltnt\tmuttype\tsc.gt\tscref\tscalt\tsc.allele\tbulk.gt\tbref\tbalt\tbalt.lowmq\tbulk.allele\tbulk.indel.near\tphased.gt\ttraining.site\n")?;
-        let mut cc = String::from("#chr\tpos\tM.cigars\tID.cigars\tHS.cigars\tother.cigars\tdp.cigars\n");
-        let mut bc = cc.clone();
-        let (mut nrows, mut ntrain) = (0usize, 0usize);
-        let mut annot = annot_out.as_ref().map(|p| BgzfWriter::create(p)).transpose()?;
-        if let Some(a) = annot.as_mut() { a.write(b"#chr\tpos\trefnt\taltnt\ttalt\tunique.cells\n")?; }
-        let mut depth: std::collections::BTreeMap<(u32, u32), u64> = Default::default();
-        for reg in doc.get("regions").and_then(|x| x.arr()).unwrap_or(&[]) {
-            let path = reg.get("file").and_then(|x| x.str()).ok_or_else(|| format!("{}: region without a file", json))?;
-            let r = view::open(path)?;
-            if reg.get("site_keys_sha256").and_then(|x| x.str()) != Some(r.sha.as_str()) {
-                return Err(format!("{}: its site block is not the one {} was gathered from", path, json));
-            }
-            let g = String::from_utf8(bgzf_read_all(&member_url(path, "gathered/sites.tsv.gz"))?).map_err(|_| format!("{}: gathered table is not UTF-8", path))?;
-            let hv = |k: &str| g.lines().take_while(|l| l.starts_with("##")).find_map(|l| l.strip_prefix(k)).map(String::from);
-            if hv("##n_sites=").as_deref() != Some(&r.n.to_string()) || hv("##site_keys_sha256=").as_deref() != Some(&r.sha) {
-                return Err(format!("{}: gathered/sites.tsv.gz was written for another site block", path));
-            }
-            let grows: Vec<Vec<&str>> = g.lines().filter(|l| !l.starts_with('#')).map(|l| l.split('\t').collect()).collect();
-            if depth_out.is_some() {
-                let d = String::from_utf8(bgzf_read_all(&member_url(path, &format!("depth/{}.tsv.gz", cell)))?)
-                    .map_err(|_| format!("{}: depth table is not UTF-8", path))?;
-                for l in d.lines().filter(|l| !l.starts_with('#')) {
-                    let v: Vec<u64> = l.split('\t').map(|x| x.parse().unwrap_or(0)).collect();
-                    if v.len() == 3 { *depth.entry((v[0] as u32, v[1] as u32)).or_insert(0) += v[2]; }
-                }
-            }
-            let c = r.block(&cell)?;
-            let bl: Vec<Block> = bulks.iter().map(|b| r.block(b)).collect::<R<_>>()?;
-            let get = |b: &Block, k: &str| col(b, k).cloned();
-            let (cref, calt, csrc) = (get(&c, "ref")?, get(&c, "alt")?, get(&c, "src")?);
-            let ccig: Vec<Vec<u32>> = ["cig_m", "cig_id", "cig_hs", "cig_other", "cig_dp"].iter().map(|k| get(&c, k)).collect::<R<_>>()?;
-            let n = r.n as usize;
-            let sum = |k: &str| -> R<Vec<u32>> {
-                let mut v = vec![NA; n];
-                for b in &bl { for (x, y) in v.iter_mut().zip(col(b, k)?) { if *y != NA { *x = if *x == NA { *y } else { *x + *y }; } } }
-                Ok(v)
+    if collate.is_empty() || cell.is_empty() || outdir.is_empty() { return Err(format!("--collate, -c and -o are required\n{}", USAGE)); }
+    if so.amp != "PTA" && so.amp != "MDA" { return Err("--amp: PTA or MDA".into()); }
+    let threads = threads.max(1);
+    std::fs::create_dir_all(&outdir).map_err(|e| format!("{}: {}", outdir, e))?;
+    let chroms = collate_chroms(&collate, &only)?;
+    let t0 = Instant::now();
+    let slots: Vec<Arc<Slot>> = chroms.into_iter().map(|(c, j, w)| Arc::new(Slot {
+        chrom: c, json: j, weight: w.max(1.0), state: AtomicU8::new(ST_PENDING), stage: AtomicI32::new(0),
+        frac: AtomicU32::new(0), threads: AtomicI32::new(0), start: Mutex::new(None) })).collect();
+    // workers: ~4 threads per chromosome; a chromosome starting later takes a fair share of the free threads
+    let nworkers = slots.len().min((threads / 4).max(1));
+    struct Sched { next: usize, free: usize, idle: usize, failed: bool }
+    let sched = Arc::new(Mutex::new(Sched { next: 0, free: threads, idle: nworkers, failed: false }));
+    let msgs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(vec![]));
+    let errors: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(vec![]));
+    let stop = Arc::new(AtomicBool::new(false));
+    msgs.lock().unwrap().push(format!("scantk refine {}: {} chromosomes, {} threads ({} at a time)", cell, slots.len(), threads, nworkers));
+    let disp = { let (sl, m, st) = (slots.clone(), msgs.clone(), stop.clone()); std::thread::spawn(move || display(sl, m, st, t0, threads)) };
+    let mut hs = vec![];
+    for _ in 0..nworkers {
+        let (slots, sched, msgs, errors, cell, so, outdir, keep) =
+            (slots.clone(), sched.clone(), msgs.clone(), errors.clone(), cell.clone(), so.clone(), outdir.clone(), keep.clone());
+        hs.push(std::thread::spawn(move || loop {
+            let (k, nt) = {
+                let mut s = sched.lock().unwrap();
+                if s.failed || s.next >= slots.len() { s.idle -= 1; break; }
+                let rem = slots.len() - s.next;
+                let nt = (s.free / rem.min(s.idle).max(1)).max(1);
+                let k = s.next;
+                s.next += 1; s.free = s.free.saturating_sub(nt); s.idle -= 1;
+                (k, nt)
             };
-            let (bref, balt, balt1, bsrc) = (sum("ref")?, sum("alt")?, sum("alt1")?, bl.first().map(|b| get(b, "src")).transpose()?.unwrap_or(vec![0; n]));
-            // the bulk's genotype from joint reassembly (src 4; one bulk), where the region job has it
-            let bgt4: Option<Vec<u32>> = if bl.len() == 1 { col(&bl[0], "gt").ok().cloned() } else { None };
-            let bcig: Vec<Vec<u32>> = ["cig_m", "cig_id", "cig_hs", "cig_other", "cig_dp"].iter().map(|k| sum(k)).collect::<R<_>>()?;
-            let site: Vec<Vec<&str>> = r.sites.lines().filter(|l| !l.starts_with('#')).map(|l| l.split('\t').collect()).collect();
-            // catalog indels with their bulk alt counts, for bulk.indel.near
-            let indels: Vec<(u32, u32)> = site.iter().enumerate().filter(|(_, f)| f[4] == "indel")
-                .map(|(j, f)| (f[1].parse().unwrap_or(0), if balt[j] == NA { 0 } else { balt[j] })).collect();
-            for j in 0..n {
-                let f = &site[j];
-                let (mt, gr) = (f[4], &grows[j]);
-                if mt == "mnv" { continue; }
-                let phased = gr[4] != "NA";
-                if !phased && (calt[j] == NA || calt[j] == 0) { continue; }
-                if cref[j] == NA || calt[j] == NA { continue; }
-                let pos: u32 = f[1].parse().unwrap_or(0);
-                let near = if mt == "indel" {
-                    indels.iter().filter(|(p, _)| p.abs_diff(pos) <= window).map(|x| x.1).max().unwrap_or(0)
-                } else { 0 };
-                let joint = if bsrc[j] == 4 { bgt4.as_ref().map(|v| v[j]).unwrap_or(NA) } else { NA };
-                let bgt = match joint {
-                    // as SCAN2: the joint call's genotype
-                    1 => "0/0", 2 => "0/1", 3 => "1/1",
-                    _ => match gr[3] { "het" => "0/1", "homalt" => "1/1", _ => if bref[j] == NA { "./." } else { "0/0" } },
-                };
-                let training = gr[4] == "0|1" || gr[4] == "1|0";
-                if training { ntrain += 1; }
-                let allele = |src: u32| if src == 1 || src == 4 { 1 } else { 2 };
-                tab.write(format!("{}\t{}\t{}\t{}\t{}\t{}\tNA\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
-                    f[0], pos, gr[0], f[2], f[3], mt, cref[j], calt[j], allele(csrc[j]), bgt,
-                    if bref[j] == NA { 0 } else { bref[j] }, if balt[j] == NA { 0 } else { balt[j] }, s(balt1[j]),
-                    allele(bsrc[j]), near, gr[4], if training { "TRUE" } else { "FALSE" }).as_bytes())?;
-                let cg = |v: &Vec<Vec<u32>>| v.iter().map(|x| s(x[j])).collect::<Vec<_>>().join("\t");
-                cc.push_str(&format!("{}\t{}\t{}\n", f[0], pos, cg(&ccig)));
-                bc.push_str(&format!("{}\t{}\t{}\n", f[0], pos, cg(&bcig)));
-                if let Some(a) = annot.as_mut() {
-                    // r-scan2's talt and unique.cells count the bulk too
-                    let b = if balt[j] == NA { 0 } else { balt[j] } as u64;
-                    let (ca, at): (u64, u64) = (f[7].parse().unwrap_or(0), f[8].parse().unwrap_or(0));
-                    a.write(format!("{}\t{}\t{}\t{}\t{}\t{}\n", f[0], pos, f[2], f[3], at + b, ca + (b > 0) as u64).as_bytes())?;
-                }
-                nrows += 1;
+            let slot = &slots[k];
+            slot.threads.store(nt as i32, Relaxed);
+            *slot.start.lock().unwrap() = Some(Instant::now());
+            slot.state.store(ST_TABLES, Relaxed);
+            let r = score_chrom(slot, &cell, window, &so, nt, &outdir, &keep);
+            let el = slot.start.lock().unwrap().map(|t| hms(t.elapsed())).unwrap_or_default();
+            match r {
+                Ok(sum) => { slot.state.store(ST_DONE, Relaxed); msgs.lock().unwrap().push(format!("  done {} ({} threads at the start, {} at the end; {}): {}", slot.chrom, nt, slot.threads.load(Relaxed), el, sum)); }
+                Err(e) => { slot.state.store(ST_FAILED, Relaxed); errors.lock().unwrap().push(e.clone()); msgs.lock().unwrap().push(format!("  FAILED {}: {}", slot.chrom, e)); sched.lock().unwrap().failed = true; }
             }
-        }
-        tab.finish()?;
-        if let Some(a) = annot { a.finish()?; }
-        if let Some(p) = &depth_out {
-            let mut w = BgzfWriter::create(p)?;
-            w.write(format!("##chrom={}\n##clamp=500\n#cell_dp\tbulk_dp\tpositions\n", chrom).as_bytes())?;
-            for ((c, b), n) in &depth { w.write(format!("{}\t{}\t{}\n", c, b, n).as_bytes())?; }
-            w.finish()?;
-        }
-        std::fs::write(format!("{}/cell.cigars.tsv", tmp), cc).map_err(|e| e.to_string())?;
-        std::fs::write(format!("{}/bulk.cigars.tsv", tmp), bc).map_err(|e| e.to_string())?;
-        let exe = std::fs::canonicalize(std::env::current_exe().map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-        let scantk = exe.parent().and_then(|p| p.parent()).ok_or("cannot find scantk")?.join("bin/scantk");
-        let st = Command::new(scantk).args(["hc-score", "-s", &format!("{}/sites.tsv.gz", tmp), "-r", &chrom,
-            "--cell-cigars", &format!("{}/cell.cigars.tsv", tmp), "--bulk-cigars", &format!("{}/bulk.cigars.tsv", tmp),
-            "-o", &out, "--fit-out", &fit, "--amp", &amp, "-@", &threads]).args(&extra).status().map_err(|e| format!("hc-score: {}", e))?;
-        if !st.success() { return Err("hc-score failed".into()); }
-        Ok((nrows, ntrain))
-    })();
-    if keep.is_none() { let _ = std::fs::remove_dir_all(&tmp); }
-    let (nrows, ntrain) = res?;
-    eprintln!("scantk refine {} {}: {} rows ({} training sites), {:.1} s", cell, chrom, nrows, ntrain, t0.elapsed().as_secs_f64());
+            let mut s = sched.lock().unwrap();
+            s.free += slot.threads.load(Relaxed).max(0) as usize; s.idle += 1;
+            if s.next >= slots.len() && !s.failed {
+                // nothing left to start: the free threads go to the chromosomes still running
+                let running: Vec<&Arc<Slot>> = slots.iter().filter(|x| matches!(x.state.load(Relaxed), ST_TABLES | ST_SCORING)).collect();
+                if !running.is_empty() {
+                    let (each, mut extra) = (s.free / running.len(), s.free % running.len());
+                    for r in running {
+                        let add = each + if extra > 0 { extra -= 1; 1 } else { 0 };
+                        r.threads.fetch_add(add as i32, Relaxed);
+                    }
+                    s.free = 0;
+                }
+            }
+        }));
+    }
+    for h in hs { let _ = h.join(); }
+    stop.store(true, Relaxed);
+    let _ = disp.join();
+    let errs = errors.lock().unwrap();
+    if !errs.is_empty() { return Err(errs.join("; ")); }
+    eprintln!("scantk refine {}: {} chromosomes in {} ({:.0} CPU s)", cell, slots.len(), hms(t0.elapsed()), cpu_s());
     Ok(())
 }

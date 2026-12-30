@@ -8,7 +8,7 @@
 #   scantk crev set FILE.crev donor=ID  change the donor a CREV records (meta/sample.json)
 #   scantk collate region -r REGION -o OUT.collate --bulk NAME --sample CREV[,READS] ...  step 2: one region; roles from CREV donors
 #   scantk collate gather -o CHROM.json REGION.collate ...  step 2: germline, phasing, dbSNP per chromosome
-#   scantk refine -j CHROM.json -c CELL -o OUT.tsv.gz --fit-out FIT.tsv  step 3: one cell and chromosome
+#   scantk refine --collate DIR -c CELL -o OUTDIR [-@ N]       step 3: one cell, every chromosome
 #   scantk refine-genome --cell CELL --out PREFIX CHROM:SCORES:ANNOT:DEPTH ...  step 3: FDR, calls, burdens
 #   scantk crev make [-@ THREADS] -T REF.fa -o OUT.crev IN.bam
 #   scantk crev info [--json] FILE  what the CREV records (scheme, source, read counts)
@@ -272,7 +272,7 @@ case $cmd in
         esac
         preset_echo collate ${sub:+"$sub"} ${PRESET_OPTS[@]+"${PRESET_OPTS[@]}"} "$@"
         exec "$ROOT/build/scantk-collate" ${sub:+"$sub"} ${PRESET_OPTS[@]+"${PRESET_OPTS[@]}"} "$@" ;;
-    refine)  # step 3 of the three-step model: one cell and chromosome, without reads (Rust, then hc-score)
+    refine)  # step 3 of the three-step model: one cell, every chromosome, without reads (Rust + hc-score's core)
         [ -x "$ROOT/build/scantk-collate" ] || die "$ROOT/build/scantk-collate not built: run 'make' in $ROOT with cargo on PATH"
         exec "$ROOT/build/scantk-collate" refine "$@" ;;
     refine-genome)  # step 3, genome-wide for one cell: FDR, calls, burdens (R, r-scan2's functions)

@@ -41,7 +41,7 @@ else
   PLUGIN_LDFLAGS := -shared
 endif
 CREV_SRC := c/crev/zipmember.c c/crev/hfile_crev.c
-TOOLS_SRC := c/tools/main.c c/tools/crev_make.c c/tools/crev_info.c c/tools/crev_add.c c/tools/crev_meta.c c/tools/count_cigars.c c/tools/hc_sites.c c/tools/gvcf_pile.c c/tools/pack.c c/tools/pack_bg.c c/tools/depth_track.c c/tools/hc_score.c \
+TOOLS_SRC := c/tools/main.c c/tools/crev_make.c c/tools/crev_info.c c/tools/crev_add.c c/tools/crev_meta.c c/tools/count_cigars.c c/tools/hc_sites.c c/tools/gvcf_pile.c c/tools/pack.c c/tools/pack_bg.c c/tools/depth_track.c c/tools/hc_score.c c/rough/hc_score_core.c \
 	c/tools/libscantk_check.c c/crev/zipwrite.c $(CREV_SRC)
 C_HDR := $(wildcard c/crev/*.h c/tools/*.h c/rough/*.h)
 
@@ -49,7 +49,7 @@ C_HDR := $(wildcard c/crev/*.h c/tools/*.h c/rough/*.h)
 # Built when cargo is on PATH (or CARGO is set); it uses no crates, so it builds offline.
 CARGO ?= cargo
 COLLATE := $(if $(shell command -v $(CARGO) 2>/dev/null),build/scantk-collate)
-COLLATE_C_SRC := c/collate/shim.c c/collate/targeted.c c/tools/gvcf_pile.c c/crev/zipwrite.c $(CREV_SRC)
+COLLATE_C_SRC := c/collate/shim.c c/collate/targeted.c c/tools/gvcf_pile.c c/crev/zipwrite.c c/rough/hc_score_core.c $(CREV_SRC)
 
 # libscantk (c/libscantk, a git submodule shared with r-scan2): the AB model, mutation models and
 # CIGAR scores. Built for the same architecture as the C tools.
@@ -70,14 +70,15 @@ RMATH_LIB := $(RMATH_PREFIX)/lib/libRmath.a
 
 all: build/scantk-hc.jar $(NATIVE_LIB) build/scantk-tools $(PLUGIN) $(COLLATE)
 
-build/libscantkcollate.a: $(COLLATE_C_SRC) $(C_HDR)
+build/libscantkcollate.a: $(COLLATE_C_SRC) $(C_HDR) $(LIBSCANTK) $(RMATH_LIB)
 	@test -f "$(HTSLIB_PREFIX)/include/htslib/tbx.h" || { echo "htslib not found: set HTSLIB_PREFIX or put htsfile on PATH" >&2; exit 2; }
 	mkdir -p build/collate-obj
-	for f in $(COLLATE_C_SRC); do $(CC) $(C_ARCH) $(C_CFLAGS) -c $$f -o build/collate-obj/$$(basename $$f .c).o || exit 1; done
-	ar rcs $@.new build/collate-obj/shim.o build/collate-obj/targeted.o build/collate-obj/gvcf_pile.o build/collate-obj/zipwrite.o build/collate-obj/zipmember.o build/collate-obj/hfile_crev.o && mv $@.new $@
+	for f in $(COLLATE_C_SRC); do $(CC) $(C_ARCH) $(C_CFLAGS) -Ic/libscantk/include -I"$(RMATH_PREFIX)/include" -c $$f -o build/collate-obj/$$(basename $$f .c).o || exit 1; done
+	ar rcs $@.new build/collate-obj/shim.o build/collate-obj/targeted.o build/collate-obj/gvcf_pile.o build/collate-obj/zipwrite.o build/collate-obj/zipmember.o build/collate-obj/hfile_crev.o build/collate-obj/hc_score_core.o && mv $@.new $@
 
 build/scantk-collate: build/libscantkcollate.a $(wildcard rust/collate/src/*.rs) rust/collate/Cargo.toml rust/collate/build.rs
 	SCANTK_C_LIB_DIR="$(abspath build)" HTSLIB_PREFIX="$(HTSLIB_PREFIX)" CARGO_TARGET_DIR="$(abspath build/rust)" \
+		SCANTK_LINK_ARGS="$(abspath $(LIBSCANTK)) $(abspath $(RMATH_LIB)) $(BLAS_LIBS) -lm -pthread" \
 		$(CARGO) build --release --offline --manifest-path rust/collate/Cargo.toml
 	cp build/rust/release/scantk-collate $@.new && mv $@.new $@
 

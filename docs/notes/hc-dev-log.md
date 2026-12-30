@@ -2535,3 +2535,29 @@ can be reused without digging up metadata.
   --bulk and collate/samples.txt.
 - Tests (hc_sites): meta contents, inheritance, refusals, crev set (manifest unchanged), --sample order-free,
   CREV,READS, panel sample changes no cell rows or sites, role/donor/kind in the manifest.
+
+## 2026-12-30: refine runs every chromosome of a cell in one process (Joe approved; step 1 of 3)
+
+Joe: merge refine and refine-genome into one command, threaded for whole-genome runs, with results
+written into the cell's CREV and progress bars. Order agreed: threading first, then the merge, then
+the CREV. This entry is step 1.
+
+Measured first (ireads-experiments.md section 46): chr1 refine is ~907 CPU s per cell (mutation
+models 73%, AB fit 26%); hc-score's stages were already threaded with no CPU overhead (wall 913 /
+470 / 147 / 97 s at 1 / 2 / 8 / 16 threads), but one chromosome stops scaling near 8 threads (the
+AB fit's descent runs nbest = 5 starts in parallel). So the parallelism added is across chromosomes.
+
+- hc-score's computation is now a function, hc_score_run() (c/rough/hc_score_core.c), with no
+  global state (R's RNG and the sort key were globals), tables in memory, a progress callback and a
+  live thread count. `scantk hc-score` is a thin wrapper that reads files (kept for
+  tests/hc/identity_rscan2.R).
+- `scantk refine --collate DIR -c CELL -o OUTDIR -@ N` scores every chromosome of the collate run in
+  one process: ~4 threads per chromosome, largest first; once nothing is left to start, freed
+  threads go to the chromosomes still running (read between the 200 slices of the mutation models).
+  No temp directory: the site and CIGAR tables stay in memory (--keep-tables DIR writes them, for
+  testing). hc-score's options are refine options (no `--`). Progress on stderr: a redrawn display
+  on a terminal, else a line per chromosome and a status line a minute.
+- Identity: chr1 (neuron1, -@ 16) and chr1 + chr22 together (-@ 8) give byte-identical score, fit,
+  annot and depth tables to the old per-chromosome refine; CPU 912 s either way. Two chromosomes at
+  -@ 8: 255 s wall with fixed shares, 179 s with growing shares.
+- Pipeline: three_step_refine is one job per cell (threads 8, 6 GB).

@@ -16,8 +16,8 @@
 # CREVs (2026-12-30): pack writes W CREVs (binned qualities), the samples' long-term copies for later
 # runs' panels. This run never reads W reads: hc, pack and collate read the samples' own CRAMs (or
 # BAMs), listed next to their CREVs in collate/samples.txt.
-#   step 3, refine        scantk refine per cell and chromosome (AB model, mutation models, CIGAR
-#                         scores, static filters: scantk hc-score), then scantk refine-genome per
+#   step 3, refine        scantk refine per cell, all chromosomes in one job (AB model, mutation
+#                         models, CIGAR scores, static filters), then scantk refine-genome per
 #                         cell (FDR priors and FDR, calls, burdens: r-scan2's functions)
 #
 # Outputs per cell: three_step/calls/CELL.{calls.tsv,burden.tsv,summary.tsv,rda}.
@@ -291,28 +291,30 @@ rule three_step_collate_gather:
 
 rule three_step_refine:
     input:
-        json=TS + "/collate/{chr}.json"
+        json=expand(TS + "/collate/{chr}.json", chr=TS_CHRS)
     output:
-        score=TS + "/refine/{sample}/{chr}.score.tsv.gz",
-        fit=TS + "/refine/{sample}/{chr}.fit.tsv",
-        annot=TS + "/refine/{sample}/{chr}.annot.tsv.gz",
-        depth=TS + "/refine/{sample}/{chr}.depth.tsv.gz"
+        score=expand(TS + "/refine/{{sample}}/{chr}.score.tsv.gz", chr=TS_CHRS),
+        fit=expand(TS + "/refine/{{sample}}/{chr}.fit.tsv", chr=TS_CHRS),
+        annot=expand(TS + "/refine/{{sample}}/{chr}.annot.tsv.gz", chr=TS_CHRS),
+        depth=expand(TS + "/refine/{{sample}}/{chr}.depth.tsv.gz", chr=TS_CHRS)
     log:
-        TS + "/refine/{sample}/{chr}.log"
+        TS + "/refine/{sample}.log"
     benchmark:
-        TS + "/refine/{sample}/{chr}.benchmark.txt"
+        TS + "/refine/{sample}.benchmark.txt"
     params:
+        collate=TS + "/collate",
+        outdir=TS + "/refine/{sample}",
         amp=lambda wildcards: config['amplification_map'].get(wildcards.sample, 'pta').upper(),
         hc_score=' '.join('--{}-{} {}'.format(mt, o.replace('_', '-'), config['{}_{}'.format(mt, o)])
             for mt in [ 'snv', 'indel' ] for o in [ 'min_sc_alt', 'min_sc_dp', 'min_bulk_dp', 'max_bulk_alt' ])
-    threads: 2
+    # every chromosome of the cell in one job, several at once (scantk refine -@)
+    threads: 8
     resources:
-        mem_mb=2000
+        mem_mb=6000
     shell:
         """
-        scantk refine -j {input.json} -c {wildcards.sample} -o {output.score} --fit-out {output.fit} \
-            --annot-out {output.annot} --depth-out {output.depth} --amp {params.amp} -@ {threads} \
-            -- {params.hc_score} >& {log}
+        scantk refine --collate {params.collate} -c {wildcards.sample} -o {params.outdir} --amp {params.amp} \
+            -@ {threads} {params.hc_score} >& {log}
         """
 
 
