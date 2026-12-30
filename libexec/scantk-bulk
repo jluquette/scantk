@@ -1,56 +1,63 @@
 #!/usr/bin/env bash
-# scantk bulk: the bulk's part of rough calling (phase 2), one whole chromosome at a time.
+# scantk bulk: the bulk's part of the three-step pipeline, one whole chromosome at a time.
 #
-#   scantk bulk -R REF.fa -I BULK.bam --crev BULK.crev -L CHROM [-L CHROM ...]
-#       --eagle-ref 'PANEL_{chrom}.bcf' --genetic-map MAP.txt.gz
-#       [--dbsnp DBSNP.vcf.gz] [--min-dp 11] [--qual-quantile 0.05] [--min-gq 30]
-#       [--gvcf EXISTING.g.vcf.gz] [--wait SECONDS] [--keep-temp DIR] [--java-options "..."]
+#   scantk bulk -R REF.fa --crev BULK.crev -L CHROM [-L CHROM ...]
+#       [--dbsnp DBSNP.vcf.gz] [--gvcf EXISTING.g.vcf.gz] [--wait SECONDS] [--keep-temp DIR]
+#       [--java-options "..."]
 #       [--count-pairs-once]   (scantk hc --count-pairs-once; off by default)
+#       [--trace]              (any scantk command) print each command run, as "scantk trace: ..."
+#
+# BULK.crev is the bulk's CREV, normally from scantk pack (W qualities: the long-term copy), and --gvcf
+# is the bulk's GVCF from scantk hc on its CRAM (the one pack stored; it is not stored twice). The usual
+# order: scantk hc on the bulk's CRAM, scantk pack -g that GVCF, then scantk bulk --gvcf.
+# Without --gvcf, scantk hc runs on the reads in BULK.crev, which must then be a K CREV (scantk crev
+# make: lossless qualities; W reads are refused). There is no BAM input (removed 2026-12-30). A CREV
+# made without ghost records (the default) gives HaplotypeCaller's downsampler the reads in a slightly
+# different order than the BAM (about 1 read differs at 2 sites per 250 kb); for output identical to
+# scantk hc on the BAM, make the CREV with crev make --ghosts (tests only).
 #
 # For each chromosome:
-#   1. scantk hc on the bulk: a GVCF with a record at every position (MAPQ 60 calls, with the
-#      MAPQ 1 counts as AD_MMQ1/DP_MMQ1). Cells look up the bulk's evidence at their candidate
-#      sites here. (--gvcf: take this GVCF instead; one chromosome only.)
+#   1. scantk hc on the bulk's reads in BULK.crev: a GVCF with a record at every position (MAPQ 60 calls, with the
+#      MAPQ 1 counts as AD_MMQ1/DP_MMQ1). collate region reads the bulk's evidence here.
+#      (--gvcf: take this GVCF instead, e.g. joined from 10 Mb pieces; one chromosome only.)
 #   2. A rough GenotypeGVCFs on that GVCF.
-#   3. The SCAN2 pipeline's bulk filters for phasing (snakefile.phasing_shared): biallelic SNVs and
-#      indels, called non-reference, DP >= --min-dp, GQ >= --min-gq and QUAL at least the
-#      --qual-quantile quantile of the chromosome's QUAL (R's quantile(), type 7).
-#   4. Eagle against the reference panel (as snakefile.phasing_eagle), giving the phased hSNPs.
-#   5. Adds to the bulk's CREV (scantk crev add):
-#        hc/CHROM.g.vcf.gz(.tbi)            the GVCF
-#        bulk/CHROM.genotyped.vcf.gz(.tbi)  GenotypeGVCFs' output
+#   3. Adds to the bulk's CREV (scantk crev add):
+#        hc/CHROM.g.vcf.gz(.tbi)            the GVCF                         (collate region); left
+#                                           out when the CREV already holds it (scantk pack -g)
+#        bulk/CHROM.genotyped.vcf.gz(.tbi)  GenotypeGVCFs' output            (collate gather: germline
+#                                           classes and phasing; scantk pack --bulk)
 #        bulk/CHROM.forced.vcf.gz(.tbi)     its non-reference sites, without genotypes: scantk hc
 #                                           --bulk BULK.crev forces them into each cell's calling
-#        bulk/CHROM.phased.tsv.gz(.tbi)     chr pos refnt altnt phasedgt (as phase_info.tab.gz)
-#        bulk/CHROM.cigars.tsv.gz(.tbi)     the bulk's CIGAR counts at those hSNPs (count-cigars),
-#                                           the same for every cell (not with --gvcf alone: needs -I)
+#        bulk/CHROM.interval.txt            the part of CHROM covered: CHROM, or CHROM:START-END
+#                                           (scantk hc --bulk refuses cell intervals outside it)
 #
-# Whole chromosomes are the unit: the AB model is fit per chromosome, and phasing and the QUAL
-# cutoff are chromosome-wide, so splitting a chromosome changes the results. A sub-chromosome
-# interval (CHROM:START-END) is accepted for tests, with a warning.
+# Phasing is not done here: collate gather phases (libexec/scantk-phase) from bulk/CHROM.genotyped.
+# The bulk's CIGAR counts come from collate's bulk block. (Until 2026-12-29 this script also ran the
+# phasing filters, Eagle and count-cigars, for the retired scantk rough.)
 #
-# Needs bcftools, bgzip, tabix and eagle on PATH.
+# A part of a chromosome (-L CHROM:START-END) is accepted, with a warning: members are still named by
+# the chromosome, the interval is recorded, and cells and collate regions must lie inside it. Phasing and
+# the AB model use whole chromosomes, so real runs should give whole chromosomes. One -L per chromosome.
+#
+# Needs bcftools and tabix on PATH.
 set -euo pipefail
 
 die() { echo "scantk bulk: $*" >&2; exit 2; }
 warn() { echo "scantk bulk: WARNING: $*" >&2; }
 SCANTK=$(dirname "$0")/../bin/scantk
+# --trace (scantk's dispatcher sets SCANTK_TRACE): print each command before running it, shell-quoted
+q() { local a o=; for a in "$@"; do [ "$a" = "$SCANTK" ] && a=scantk; if [[ $a =~ ^[A-Za-z0-9_./=:,+@%^-]+$ ]]; then o+=" $a"; else o+=" '${a//\'/\'\\\'\'}'"; fi; done; printf '%s' "${o# }"; }
+trace() { [ -z "${SCANTK_TRACE:-}" ] || echo "scantk trace: $*" >&2; }
 
-REF= BAM= CREV= EAGLE_REF= GMAP= DBSNP= GVCF= KEEP= JOPTS= WAIT=3600 PAIRS=
-MIN_DP=11 QUANT=0.05 MIN_GQ=30
+REF= CREV= DBSNP= GVCF= KEEP= JOPTS= WAIT=3600 PAIRS=
 CHROMS=()
 while [ $# -gt 0 ]; do
     case $1 in
         -R) REF=$2; shift 2 ;;
-        -I) BAM=$2; shift 2 ;;
+        -I) die "-I was removed (2026-12-30): run scantk hc on the bulk's CRAM, scantk pack it, and give that GVCF with --gvcf (or, for tests, a K CREV from scantk crev make --ghosts without --gvcf)" ;;
         --crev) CREV=$2; shift 2 ;;
         -L) CHROMS+=("$2"); shift 2 ;;
-        --eagle-ref) EAGLE_REF=$2; shift 2 ;;
-        --genetic-map) GMAP=$2; shift 2 ;;
         --dbsnp) DBSNP=$2; shift 2 ;;
-        --min-dp) MIN_DP=$2; shift 2 ;;
-        --qual-quantile) QUANT=$2; shift 2 ;;
-        --min-gq) MIN_GQ=$2; shift 2 ;;
         --gvcf) GVCF=$2; shift 2 ;;
         --wait) WAIT=$2; shift 2 ;;
         --keep-temp) KEEP=$2; shift 2 ;;
@@ -60,100 +67,92 @@ while [ $# -gt 0 ]; do
         *) die "unknown argument: $1 (see scantk bulk --help)" ;;
     esac
 done
-[ -n "$REF" ] && [ -n "$CREV" ] && [ ${#CHROMS[@]} -gt 0 ] && [ -n "$EAGLE_REF" ] && [ -n "$GMAP" ] \
-    || die "needs -R, --crev, -L, --eagle-ref and --genetic-map (see scantk bulk --help)"
-[ -n "$GVCF" ] || [ -n "$BAM" ] || die "needs -I BULK.bam (or --gvcf)"
+[ -n "$REF" ] && [ -n "$CREV" ] && [ ${#CHROMS[@]} -gt 0 ] \
+    || die "needs -R, --crev and -L (see scantk bulk --help)"
 [ -z "$GVCF" ] || [ ${#CHROMS[@]} -eq 1 ] || die "--gvcf takes one chromosome"
-[ -f "$CREV" ] || die "$CREV not found (make it with scantk crev make)"
-for t in bcftools bgzip tabix eagle; do command -v $t > /dev/null || die "$t not found on PATH"; done
+dups=$(printf '%s\n' "${CHROMS[@]}" | sed -E 's/:[0-9,]+(-[0-9,]+)?$//' | sort | uniq -d | head -1)
+[ -z "$dups" ] || die "two -L intervals on chromosome $dups: give one per chromosome (its members are named by chromosome)"
+[ -f "$CREV" ] || die "$CREV not found (make it with scantk pack)"
+CREV_ABS=$(cd "$(dirname "$CREV")" && pwd -P)/$(basename "$CREV")
+if [ -z "$GVCF" ]; then
+    unzip -l "$CREV" reads.cram reads.cram.crai > /dev/null 2>&1 \
+        || die "$CREV has no reads.cram and reads.cram.crai (make it with scantk crev make)"
+    # hc on the CREV's reads only when they are lossless (a K CREV); W/W0 reads are binned
+    scheme=$(unzip -p "$CREV" manifest.json 2> /dev/null | tr -d ' \n' | sed -n 's/.*"scheme":"\([^"]*\)".*/\1/p')
+    [ -z "$scheme" ] || [ "$scheme" = K ] \
+        || die "$CREV holds $scheme reads (binned base qualities): run scantk hc on the bulk's CRAM and give its GVCF with --gvcf"
+fi
+READS="crev:$CREV_ABS!/reads.cram"
+for t in bcftools tabix; do command -v $t > /dev/null || die "$t not found on PATH"; done
 
 for L in "${CHROMS[@]}"; do
     case $L in
-        *:*) warn "$L is part of a chromosome: phasing, the QUAL cutoff and the AB model use whole" \
-                  "chromosomes, so results depend on how the chromosome is split. Use whole chromosomes" \
-                  "(one job each, or internal threads) for real runs." ;;
+        *:*) warn "$L is part of a chromosome: cells' -L and collate regions must lie inside it, and" \
+                  "collate gather's phasing and refine's AB model use whole chromosomes. Use whole chromosomes" \
+                  "for real runs." ;;
     esac
-    c=${L%%:*}            # chromosome
-    tag=${L//[:-]/_}      # member names
+    tag=$(printf '%s\n' "$L" | sed -E 's/:[0-9,]+(-[0-9,]+)?$//')   # member names: the chromosome
     W=$(mktemp -d "${TMPDIR:-/tmp}/scantk-bulk.XXXXXX")
     [ -n "$KEEP" ] || trap 'rm -rf "$W"' EXIT
     echo "scantk bulk: $L (work in $W)" >&2
 
     # 1. The bulk's GVCF.
+    trace "(work directory $W: removed at the end unless --keep-temp)"
     if [ -n "$GVCF" ]; then
+        trace "$(q cp "$GVCF" "$W/g.vcf.gz"); $(q cp "$GVCF.tbi" "$W/g.vcf.gz.tbi")"
         cp "$GVCF" "$W/g.vcf.gz"; cp "$GVCF.tbi" "$W/g.vcf.gz.tbi"
     else
-        "$SCANTK" hc ${JOPTS:+--java-options "$JOPTS"} -R "$REF" -I "$BAM" -L "$L" \
-            --dont-use-soft-clipped-bases ${DBSNP:+--dbsnp "$DBSNP"} \
-            --minimum-mapping-quality 1 --call-mmq 60 --min-base-quality-score 10 \
-            --emit-ref-confidence BP_RESOLUTION ${PAIRS:+$PAIRS} -O "$W/g.vcf.gz" > "$W/hc.log" 2>&1 \
-            || { tail -20 "$W/hc.log" >&2; die "scantk hc failed on $L"; }
+        cmd=("$SCANTK" hc ${JOPTS:+--java-options "$JOPTS"} -R "$REF" -I "$READS" -L "$L"
+             --dont-use-soft-clipped-bases ${DBSNP:+--dbsnp "$DBSNP"}
+             --minimum-mapping-quality 1 --call-mmq 60 --min-base-quality-score 10
+             --emit-ref-confidence BP_RESOLUTION ${PAIRS:+$PAIRS} -O "$W/g.vcf.gz")
+        trace "$(q "${cmd[@]}") > $(q "$W/hc.log") 2>&1"
+        "${cmd[@]}" > "$W/hc.log" 2>&1 || { tail -20 "$W/hc.log" >&2; die "scantk hc failed on $L"; }
     fi
 
     # 2. Rough genotyping.
-    "$SCANTK" gatk GenotypeGVCFs ${JOPTS:+--java-options "$JOPTS"} -R "$REF" -V "$W/g.vcf.gz" -L "$L" \
-        -O "$W/genotyped.vcf.gz" > "$W/genotype.log" 2>&1 \
-        || { tail -20 "$W/genotype.log" >&2; die "GenotypeGVCFs failed on $L"; }
+    cmd=("$SCANTK" gatk GenotypeGVCFs ${JOPTS:+--java-options "$JOPTS"} -R "$REF" -V "$W/g.vcf.gz" -L "$L"
+         -O "$W/genotyped.vcf.gz")
+    trace "$(q "${cmd[@]}") > $(q "$W/genotype.log") 2>&1"
+    "${cmd[@]}" > "$W/genotype.log" 2>&1 || { tail -20 "$W/genotype.log" >&2; die "GenotypeGVCFs failed on $L"; }
 
     # 2b. The bulk's non-reference sites, forced into each cell's calling (scantk hc --bulk).
+    trace "$(q bcftools view --include 'GT="alt"' "$W/genotyped.vcf.gz") | $(q bcftools view --drop-genotypes -Oz -o "$W/forced.vcf.gz")"
     bcftools view --include 'GT="alt"' "$W/genotyped.vcf.gz" | bcftools view --drop-genotypes -Oz -o "$W/forced.vcf.gz"
+    trace "$(q tabix -p vcf "$W/forced.vcf.gz")"
     tabix -p vcf "$W/forced.vcf.gz"
 
-    # 3. The pipeline's filters (select_analyzable_sites, phasing_prepare_bulk,
-    #    phasing_prepare_filter_by_qual).
-    bcftools view --trim-alt-alleles --include '(TYPE="snp" | TYPE="indel") & N_ALT=1 & GT != "mis"' \
-        "$W/genotyped.vcf.gz" | bcftools view --include 'ALT != "."' -Ob -o "$W/analyzable.bcf"
-    for mt in snp indel; do
-        bcftools view -Ou --trim-alt-alleles --include "TYPE=\"$mt\"" "$W/analyzable.bcf" \
-            | bcftools annotate -Ou --remove '^FORMAT/GT,^FORMAT/AD,^FORMAT/DP,^FORMAT/GQ,INFO' \
-            | bcftools view --include "ALT != \".\" & FORMAT/GT != \"mis\" & FORMAT/GT != \"ref\" & FORMAT/DP >= $MIN_DP" \
-                -Ob -o "$W/$mt.bcf"
-        # The pipeline's cutoff: cat(quantile(x, p)) in R. quantile() type 7 over the sorted QUALs:
-        # index = 1 + (n - 1) p, lo = floor(index), hi = ceiling(index), h = index - lo;
-        # (1 - h) x[lo] + h x[hi] where index > lo and x[hi] != x[lo], else x[lo]. cat() prints 7
-        # significant digits, and that printed value is the cutoff.
-        cut=$(bcftools query -f '%QUAL\n' "$W/$mt.bcf" | sort -g | awk -v p="$QUANT" '
-            { x[++n] = $1 + 0 }
-            END { if (n == 0) { print "Inf"; exit }
-                  index_ = 1 + (n - 1) * p; lo = int(index_); hi = (index_ > lo) ? lo + 1 : lo
-                  q = x[lo]
-                  if (index_ > lo && x[hi] != q) { h = index_ - lo; q = (1 - h) * q + h * x[hi] }
-                  printf "%.7g\n", q }')
-        echo "$mt QUAL cutoff $cut" >> "$W/filters.log"
-        bcftools filter -Ov -o "$W/$mt.qual.vcf" --include "FORMAT/GQ >= $MIN_GQ & QUAL >= $cut" "$W/$mt.bcf"
-    done
-    (bcftools concat "$W/snp.qual.vcf" "$W/indel.qual.vcf" | bcftools sort \
-        | bcftools norm --multiallelics +both --do-not-normalize -Oz -o "$W/for_phasing.vcf.gz") \
-        > "$W/prepare.log" 2>&1
-    tabix -p vcf "$W/for_phasing.vcf.gz"
-
-    # 4. Eagle.
-    panel=${EAGLE_REF//\{chrom\}/$c}
-    [ -f "$panel" ] || die "Eagle reference panel $panel not found"
-    eagle --vcfTarget "$W/for_phasing.vcf.gz" --vcfRef "$panel" --geneticMapFile "$GMAP" \
-        --vcfOutFormat v --outPrefix "$W/phased" > "$W/eagle.log" 2>&1 \
-        || { tail -20 "$W/eagle.log" >&2; die "eagle failed on $L"; }
-    (printf '#chr\tpos\trefnt\taltnt\tphasedgt\n'
-     bcftools query -f '%CHROM\t%POS\t%REF\t%ALT[\t%GT]\n' "$W/phased.vcf") | bgzip -c > "$W/phased.tsv.gz"
-    tabix -s 1 -b 2 -e 2 -S 1 "$W/phased.tsv.gz"
     tabix -f -p vcf "$W/genotyped.vcf.gz" 2> /dev/null || true
-    cig=()
-    if [ -n "$BAM" ]; then
-        "$SCANTK" count-cigars ${PAIRS:+$PAIRS} -T "$REF" "$BAM" "$W/phased.tsv.gz" "$W/cigars.tsv"
-        bgzip -c "$W/cigars.tsv" > "$W/cigars.tsv.gz"
-        tabix -s 1 -b 2 -e 2 -S 1 "$W/cigars.tsv.gz"
-        cig=("bulk/$tag.cigars.tsv.gz=$W/cigars.tsv.gz" "bulk/$tag.cigars.tsv.gz.tbi=$W/cigars.tsv.gz.tbi")
-    fi
 
-    # 5. Into the bulk's CREV.
-    "$SCANTK" crev add --wait "$WAIT" "$CREV" \
-        "hc/$tag.g.vcf.gz=$W/g.vcf.gz" "hc/$tag.g.vcf.gz.tbi=$W/g.vcf.gz.tbi" \
-        "bulk/$tag.genotyped.vcf.gz=$W/genotyped.vcf.gz" "bulk/$tag.genotyped.vcf.gz.tbi=$W/genotyped.vcf.gz.tbi" \
-        "bulk/$tag.forced.vcf.gz=$W/forced.vcf.gz" "bulk/$tag.forced.vcf.gz.tbi=$W/forced.vcf.gz.tbi" \
-        "bulk/$tag.phased.tsv.gz=$W/phased.tsv.gz" "bulk/$tag.phased.tsv.gz.tbi=$W/phased.tsv.gz.tbi" \
-        ${cig[@]+"${cig[@]}"}
-    n=$(($(gzip -dc "$W/phased.tsv.gz" | wc -l) - 1))
-    echo "scantk bulk: $L: $n phased hSNPs; $(cat "$W/filters.log" | tr '\n' ';') added to $CREV" >&2
+    printf '%s\n' "${L//,/}" > "$W/interval.txt"
+    trace "echo $(q "${L//,/}") > $(q "$W/interval.txt")"
+
+    # 3. Into the bulk's CREV. The GVCF is left out when the CREV already holds it byte for byte (scantk
+    # pack -g stored it); a different GVCF for this chromosome from pack is refused (two GVCFs would
+    # name the bulk's alleles twice).
+    have=
+    if [ -n "$GVCF" ]; then
+        for m in $(unzip -Z1 "$CREV" 2> /dev/null | grep '^hc/.*\.vcf\.gz$' || true); do
+            if unzip -p "$CREV" "$m" | cmp -s - "$GVCF"; then have=$m; break; fi
+        done
+        packed=$(unzip -p "$CREV" manifest.json 2> /dev/null | tr -d ' \n' | grep -o '"gvcfs":{[^}]*}' \
+                 | grep -o "\"$tag\":\[[^]]*\]" || true)
+        [ -n "$have" ] || [ -z "$packed" ] \
+            || die "$CREV holds the GVCF scantk pack was given for $tag ($packed), and --gvcf $GVCF differs from it: give that GVCF"
+    fi
+    hcm=("hc/$tag.g.vcf.gz=$W/g.vcf.gz" "hc/$tag.g.vcf.gz.tbi=$W/g.vcf.gz.tbi")
+    if [ -n "$have" ]; then
+        trace "(--gvcf is the CREV's $have already: not added again)"
+        hcm=()
+    fi
+    cmd=("$SCANTK" crev add --wait "$WAIT" "$CREV" ${hcm[@]+"${hcm[@]}"}
+        "bulk/$tag.genotyped.vcf.gz=$W/genotyped.vcf.gz" "bulk/$tag.genotyped.vcf.gz.tbi=$W/genotyped.vcf.gz.tbi"
+        "bulk/$tag.forced.vcf.gz=$W/forced.vcf.gz" "bulk/$tag.forced.vcf.gz.tbi=$W/forced.vcf.gz.tbi"
+        "bulk/$tag.interval.txt=$W/interval.txt")
+    trace "$(q "${cmd[@]}")"
+    "${cmd[@]}"
+    n=$(bcftools view -H "$W/forced.vcf.gz" | wc -l)
+    echo "scantk bulk: $L: $n non-reference sites; added to $CREV" >&2
     if [ -n "$KEEP" ]; then mkdir -p "$KEEP/$tag" && cp -R "$W"/. "$KEEP/$tag/"; fi
     rm -rf "$W"; trap - EXIT
 done

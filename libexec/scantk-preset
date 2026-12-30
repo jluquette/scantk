@@ -1,0 +1,400 @@
+#!/usr/bin/env bash
+# scantk preset: named sets of resource files (reference, dbSNP, Eagle panel, ...) that every scantk command
+# in a shell uses once the preset is activated there (docs/notes/presets.md).
+#
+#   scantk preset add NAME [--ref REF.fa] [--dbsnp DBSNP.vcf.gz] [--eagle-ref 'PANEL_{chrom}.bcf']
+#                          [--genetic-map MAP.txt.gz] [--chunks CHUNKS.txt] [key=value ...] [--force]
+#   scantk preset set NAME key=value [key=value ...]   add or change keys (all checked before any is written)
+#   scantk preset unset NAME key [key ...]             remove keys
+#   scantk preset edit NAME               open in $VISUAL/$EDITOR; checked on save (invalid: edit again or discard)
+#   scantk preset list                    presets; the one active in this shell marked *
+#   scantk preset show [NAME]             keys, paths, whether each file exists (default: the active one)
+#   scantk preset rm NAME
+#   scantk preset activate NAME           turn NAME on in this shell   (needs the shell hook)
+#   scantk preset deactivate              turn it off                  (needs the shell hook)
+#   scantk preset init [--bashrc yes|no] [--prompt yes|no]
+#                                         add the shell hook to ~/.bashrc (asks first), optionally with the
+#                                         active preset shown in the prompt
+#   scantk preset hook [--prompt yes|no]  print the shell hook, for: eval "$(scantk preset hook)"
+#
+# Keys: ref dbsnp eagle_ref genetic_map chunks (files; relative paths become absolute; files must exist;
+# ref needs its .fai; eagle_ref is a pattern with {chrom}). Settings: trace=yes|no (as --trace on every
+# command; --no-trace turns it off for one command).
+# set, unset and edit on the preset active in this shell re-activate it there (through the hook).
+#
+# Any other scantk command: --no-preset ignores the active preset. An option given on the command line
+# always wins over the preset's value for that option.
+#
+# activate freezes a snapshot of the preset (its keys, the size and modification time of every file they
+# name, a fingerprint of the reference's contigs); commands read the snapshot, so editing the preset later
+# does not change running or queued jobs. Commands warn while the preset differs from the active snapshot
+# and refuse if a file it names has changed.
+#
+# Presets: ${SCANTK_PRESET_HOME:-${XDG_CONFIG_HOME:-$HOME/.config}/scantk/presets}/NAME (key = value lines).
+set -euo pipefail
+shopt -s inherit_errexit 2> /dev/null || true
+
+die() { echo "scantk preset: $*" >&2; exit 2; }
+warn() { echo "scantk: WARNING: $*" >&2; }
+SELF=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/$(basename "${BASH_SOURCE[0]}")
+SCANTK_BIN=$(cd "$(dirname "$SELF")/../bin" && pwd -P)/scantk
+DIR=${SCANTK_PRESET_HOME:-${XDG_CONFIG_HOME:-$HOME/.config}/scantk/presets}
+SNAP=$DIR/.snapshots
+FILE_KEYS="ref dbsnp eagle_ref genetic_map chunks"
+SETTING_KEYS="trace"   # settings: add the key here and its check to check_value
+KEYS="$FILE_KEYS${SETTING_KEYS:+ $SETTING_KEYS}"
+
+sha256() { if command -v sha256sum > /dev/null; then sha256sum | cut -d' ' -f1; else shasum -a 256 | cut -d' ' -f1; fi; }
+fstat() { stat -c '%s %Y' "$1" 2> /dev/null || stat -f '%z %m' "$1"; }   # size mtime (Linux, then BSD/macOS)
+valid_name() { [[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || die "bad preset name '$1' (letters, digits, . _ -)"; }
+abspath() { (cd "$(dirname "$1")" 2> /dev/null && printf '%s/%s\n' "$(pwd -P)" "$(basename "$1")") || die "$1: no such directory"; }
+
+# keys FILE: "key<TAB>value" lines from a preset or snapshot file, in file order
+keys() {
+    awk '/^[ \t]*(#|@|$)/ { next }
+         { line = $0; i = index(line, "=")
+           if (i == 0) { print "bad line: " $0 > "/dev/stderr"; exit 3 }
+           k = substr(line, 1, i - 1); v = substr(line, i + 1)
+           gsub(/^[ \t]+|[ \t]+$/, "", k); gsub(/^[ \t]+|[ \t]+$/, "", v)
+           print k "\t" v }' "$1"
+}
+check_keys() {  # check_keys FILE: every line is key = value, every key is known and given once
+    local k v dup
+    keys "$1" > /dev/null || die "$1: not a preset file (key = value lines)"
+    while IFS=$'\t' read -r k v; do
+        case " $KEYS " in *" $k "*) ;; *) die "$1: unknown key '$k' (known: $KEYS)" ;; esac
+    done < <(keys "$1")
+    dup=$(keys "$1" | cut -f1 | sort | uniq -d | head -1)
+    [ -z "$dup" ] || die "$1: key '$dup' given more than once"
+}
+# check_value KEY VALUE [strict]: print the value as stored (paths made absolute) or die. strict (edit):
+# paths must already be absolute.
+check_value() {
+    local k=$1 v=$2 strict=${3:-}
+    case " $KEYS " in *" $k "*) ;; *) die "unknown key '$k' (known: $KEYS)" ;; esac
+    [ -n "$v" ] || die "$k: empty value (scantk preset unset removes a key)"
+    case " $FILE_KEYS " in
+        *" $k "*)
+            if [ -n "$strict" ]; then case $v in /*) ;; *) die "$k: $v is not an absolute path" ;; esac; fi
+            if [ "$k" = eagle_ref ]; then
+                case $v in *"{chrom}"*) ;; *) die "eagle_ref needs {chrom} in its pattern, e.g. /path/ALL.chr{chrom}.bcf" ;; esac
+                v=$(abspath "$v"); [ -n "$(files eagle_ref "$v")" ] || die "eagle_ref: no file matches $v"
+            else
+                v=$(abspath "$v"); [ -f "$v" ] || die "$k: $v does not exist"
+                [ "$k" != ref ] || [ -f "$v.fai" ] || die "ref: $v has no .fai index (samtools faidx $v)"
+            fi ;;
+    esac
+    case $k in
+        trace) case $v in yes|true|on|1) v=yes ;; no|false|off|0) v=no ;; *) die "trace: yes or no, not '$v'" ;; esac ;;
+    esac
+    printf '%s\n' "$v"
+}
+validate_file() {  # validate_file FILE [strict]: the whole preset is valid
+    local k v
+    check_keys "$1"
+    while IFS=$'\t' read -r k v; do check_value "$k" "$v" "${2:-}" > /dev/null; done < <(keys "$1")
+}
+# rewrite FILE PAIRS OUT: FILE with the keys in PAIRS (key<TAB>value lines; value "\001" = remove) replaced
+# where they are, removed, or appended in PAIRS order; comments and other lines kept
+rewrite() {
+    awk -F'\t' 'NR == FNR { if (!($1 in val)) order[++n] = $1; val[$1] = $2; next }
+         /^[ \t]*(#|$)/ { print; next }
+         { i = index($0, "="); k = substr($0, 1, i - 1); gsub(/^[ \t]+|[ \t]+$/, "", k)
+           if (k in val) { if (!(k in done) && val[k] != "\001") print k " = " val[k]; done[k] = 1 } else print }
+         END { for (j = 1; j <= n; j++) { k = order[j]; if (!(k in done) && val[k] != "\001") print k " = " val[k] } }' "$2" "$1" > "$3"
+}
+# setkeys NAME KEY VALUE [KEY VALUE ...]: check every value, then write them all (VALUE "\001": remove KEY)
+setkeys() {
+    local name=$1; shift
+    local f=$DIR/$name pairs t
+    pairs=$(mktemp "${TMPDIR:-/tmp}/scantk-preset.XXXXXX")
+    while [ $# -gt 0 ]; do
+        if [ "$2" = $'\001' ]; then printf '%s\t\001\n' "$1" >> "$pairs"
+        else local cv; cv=$(check_value "$1" "$2") || { rm -f "$pairs"; exit 2; }; printf '%s\t%s\n' "$1" "$cv" >> "$pairs"; fi
+        shift 2
+    done
+    t=$(mktemp "$DIR/.set.XXXXXX")
+    rewrite "$f" "$pairs" "$t"; rm -f "$pairs"
+    mv "$t" "$f"
+}
+# files KEY VALUE: the files a key names (eagle_ref: every file its {chrom} pattern matches; ref: also its .fai)
+files() {
+    case $1 in
+        eagle_ref) local g=${2//\{chrom\}/*} f
+                   for f in $g; do [ -e "$f" ] && echo "$f"; done ;;
+        ref) echo "$2"; echo "$2.fai" ;;
+        *) echo "$2" ;;
+    esac
+}
+fingerprint() { cut -f1,2 "$1.fai" | sha256; }
+
+# snapshot NAME: write the snapshot of preset NAME, print its SHA
+snapshot() {
+    local f=$DIR/$1 k v x t
+    [ -f "$f" ] || die "no preset '$1' (scantk preset list)"
+    check_keys "$f"
+    t=$(mktemp "${TMPDIR:-/tmp}/scantk-preset.XXXXXX")
+    {
+        echo "# scantk preset snapshot of $1 (do not edit)"
+        echo "name = $1"
+        while IFS=$'\t' read -r k v; do echo "$k = $v"; done < <(keys "$f")
+        while IFS=$'\t' read -r k v; do
+            case " $SETTING_KEYS " in *" $k "*) continue ;; esac   # settings name no files
+            local n=0
+            while read -r x; do
+                [ -n "$x" ] || continue
+                [ -e "$x" ] || { rm -f "$t"; die "preset $1: $k: $x does not exist"; }
+                echo "@file $k $(fstat "$x") $x"; n=$((n + 1))
+            done < <(files "$k" "$v")
+            [ $n -gt 0 ] || { rm -f "$t"; die "preset $1: $k: no file matches $v"; }
+            [ "$k" != ref ] || echo "@fingerprint $(fingerprint "$v")"
+        done < <(keys "$f")
+    } > "$t"
+    local sha; sha=$(sha256 < "$t")
+    mkdir -p "$SNAP"
+    if [ ! -f "$SNAP/$sha" ]; then chmod 444 "$t"; mv "$t" "$SNAP/$sha"; else rm -f "$t"; fi
+    echo "$sha"
+}
+
+# resolve: print "key<TAB>value" from the active preset (SCANTK_PRESET[_SHA]) for the dispatcher; warn if the
+# preset was edited since activation; refuse if a file it names changed
+resolve() {
+    local name=${SCANTK_PRESET:-} sha=${SCANTK_PRESET_SHA:-} s
+    [ -n "$name" ] || return 0
+    if [ -z "$sha" ]; then   # SCANTK_PRESET=NAME on a command line: snapshot it now
+        sha=$(snapshot "$name")
+    fi
+    s=$SNAP/$sha
+    [ -f "$s" ] || die "the snapshot of preset $name ($sha) is gone; run 'scantk preset activate $name' again (or --no-preset)"
+    local k sz mt rest
+    while read -r k sz mt rest; do
+        local now; now=$(fstat "$rest" 2> /dev/null || echo missing)
+        [ "$now" = "$sz $mt" ] || die "preset $name: $rest changed since the preset was activated (was size $sz mtime $mt, now $now); check it, then run 'scantk preset activate $name' again"
+    done < <(awk '$1 == "@file" { $1 = ""; sub(/^ /, ""); print }' "$s")
+    local fp ref; fp=$(awk '$1 == "@fingerprint" { print $2 }' "$s"); ref=$(keys "$s" | awk -F'\t' '$1 == "ref" { print $2 }')
+    if [ -n "$fp" ] && [ "$(fingerprint "$ref")" != "$fp" ]; then
+        die "preset $name: the contigs of $ref changed since the preset was activated; run 'scantk preset activate $name' again"
+    fi
+    if [ ! -f "$DIR/$name" ]; then
+        warn "preset $name was removed after activation; this shell still uses the version activated ${SCANTK_PRESET_TIME:-earlier}"
+    elif ! cmp -s <(keys "$DIR/$name") <(keys "$s" | awk -F'\t' '$1 != "name"'); then
+        warn "preset $name was edited after activation; this shell still uses the version activated ${SCANTK_PRESET_TIME:-earlier} (run 'scantk preset activate $name' to switch)"
+    fi
+    keys "$s" | awk -F'\t' '$1 != "name"'
+}
+
+hook() {
+    local prompt=no
+    while [ $# -gt 0 ]; do case $1 in --prompt) prompt=$2; shift 2 ;; *) die "hook: unknown argument $1" ;; esac; done
+    cat <<EOF
+# scantk preset shell hook (scantk preset hook): activate/deactivate set this shell's preset
+__scantk_bin=$(printf '%q' "$SCANTK_BIN")
+scantk() {
+    if [ "\${1:-}" = preset ]; then
+        case "\${2:-}" in
+            activate)
+                local __o; __o=\$("\$__scantk_bin" preset _activate "\${@:3}") || return \$?
+                eval "\$__o"; return 0 ;;
+            set|unset|edit)
+                "\$__scantk_bin" "\$@" || return \$?
+                if [ -n "\${SCANTK_PRESET:-}" ] && [ "\${3:-}" = "\$SCANTK_PRESET" ]; then
+                    echo "scantk: re-activating \$SCANTK_PRESET in this shell (it changed)" >&2
+                    local __o; __o=\$("\$__scantk_bin" preset _activate "\$SCANTK_PRESET") || return \$?
+                    eval "\$__o"
+                fi
+                return 0 ;;
+            deactivate)
+                [ \$# -eq 2 ] || { echo "usage: scantk preset deactivate" >&2; return 2; }
+                if [ -n "\${SCANTK_PRESET:-}" ]; then echo "scantk: preset \$SCANTK_PRESET deactivated" >&2
+                else echo "scantk: no preset is active" >&2; fi
+                unset SCANTK_PRESET SCANTK_PRESET_SHA SCANTK_PRESET_TIME; return 0 ;;
+        esac
+    fi
+    "\$__scantk_bin" "\$@"
+}
+if [[ \$- == *i* ]] && [ -n "\${SCANTK_PRESET:-}" ]; then
+    echo "scantk: preset \$SCANTK_PRESET active (activated \${SCANTK_PRESET_TIME:-earlier})" >&2
+fi
+EOF
+    if [ "$prompt" = yes ]; then
+        cat <<'EOF'
+__scantk_prompt() {
+    [ -z "${__scantk_mark:-}" ] || PS1=${PS1/"$__scantk_mark"/}
+    __scantk_mark=; [ -z "${SCANTK_PRESET:-}" ] || __scantk_mark="[$SCANTK_PRESET] "
+    PS1="$__scantk_mark$PS1"
+}
+case ";${PROMPT_COMMAND:-};" in *";__scantk_prompt;"*) ;; *) PROMPT_COMMAND="__scantk_prompt${PROMPT_COMMAND:+;$PROMPT_COMMAND}" ;; esac
+EOF
+    fi
+}
+
+ask() {  # ask QUESTION DEFAULT(yes|no): yes or no from the terminal
+    local a d=$2 hint="[y/N]"; [ "$d" = yes ] && hint="[Y/n]"
+    read -r -p "$1 $hint " a < /dev/tty || a=
+    case $a in [yY]*) echo yes ;; [nN]*) echo no ;; *) echo "$d" ;; esac
+}
+
+init() {
+    local bashrc= prompt=
+    while [ $# -gt 0 ]; do
+        case $1 in
+            --bashrc) bashrc=$2; shift 2 ;;
+            --prompt) prompt=$2; shift 2 ;;
+            *) die "init: unknown argument $1" ;;
+        esac
+    done
+    if [ -z "$bashrc" ] || [ -z "$prompt" ]; then
+        [ -t 0 ] && [ -r /dev/tty ] || die "init: not a terminal; give --bashrc yes|no and --prompt yes|no"
+    fi
+    [ -n "$prompt" ] || prompt=$(ask "Show the active scantk preset in your prompt, e.g. [hs37d5]?" yes)
+    [ -n "$bashrc" ] || bashrc=$(ask "Add the scantk preset hook to ~/.bashrc (scantk preset activate needs it)?" yes)
+    case "$bashrc $prompt" in yes\ yes|yes\ no|no\ yes|no\ no) ;; *) die "init: --bashrc and --prompt take yes or no" ;; esac
+    local line="[ -x $(printf '%q' "$SCANTK_BIN") ] && eval \"\$($(printf '%q' "$SCANTK_BIN") preset hook --prompt $prompt)\""
+    if [ "$bashrc" = no ]; then
+        echo "Not changing ~/.bashrc. To use scantk preset activate, add this line to it yourself:"
+        echo "  $line"
+        echo "or run it in each shell."
+        return 0
+    fi
+    local rc=$HOME/.bashrc t
+    [ -e "$rc" ] || : > "$rc"
+    [ -e "$rc.scantk-backup" ] || cp -p "$rc" "$rc.scantk-backup"
+    t=$(mktemp "${TMPDIR:-/tmp}/scantk-bashrc.XXXXXX")
+    awk '/^# >>> scantk preset >>>$/ { skip = 1 } !skip { print } /^# <<< scantk preset <<<$/ { skip = 0 }' "$rc" > "$t"
+    printf '# >>> scantk preset >>>\n%s\n# <<< scantk preset <<<\n' "$line" >> "$t"
+    cat "$t" > "$rc"; rm -f "$t"
+    echo "Added the scantk preset hook to $rc (backup of the original: $rc.scantk-backup)."
+    echo "Open a new shell, or run: source ~/.bashrc"
+}
+
+add() {
+    local name=${1:-}; [ $# -gt 0 ] && shift
+    [ -n "$name" ] || die "usage: scantk preset add NAME [--ref REF.fa] [--dbsnp F] [--eagle-ref 'P_{chrom}.bcf'] [--genetic-map F] [--chunks F] [key=value ...] [--force]"
+    valid_name "$name"
+    local force= kv=()
+    while [ $# -gt 0 ]; do
+        case $1 in
+            --ref|--dbsnp|--eagle-ref|--genetic-map|--chunks)
+                [ $# -ge 2 ] || die "add: $1 needs a value"
+                local k=${1#--}; k=${k//-/_}
+                kv+=("$k" "$2"); shift 2 ;;
+            --force) force=1; shift ;;
+            *=*) kv+=("${1%%=*}" "${1#*=}"); shift ;;
+            *) die "add: unknown argument $1" ;;
+        esac
+    done
+    [ -z "$force" ] && [ -e "$DIR/$name" ] && die "preset $name exists (scantk preset set changes keys; --force replaces it)"
+    local i; for ((i = 0; i < ${#kv[@]}; i += 2)); do check_value "${kv[i]}" "${kv[i+1]}" > /dev/null; done
+    mkdir -p "$DIR"
+    local t; t=$(mktemp "$DIR/.add.XXXXXX")
+    echo "# scantk preset $name (scantk preset add, $(date '+%Y-%m-%d %H:%M'))" > "$t"
+    mv "$t" "$DIR/$name"
+    [ ${#kv[@]} -eq 0 ] || setkeys "$name" "${kv[@]}"
+    echo "scantk: preset $name saved ($DIR/$name)" >&2
+}
+
+pset() {
+    local name=${1:-}; [ $# -gt 0 ] && shift
+    [ -n "$name" ] && [ $# -gt 0 ] || die "usage: scantk preset set NAME key=value [key=value ...]"
+    [ -f "$DIR/$name" ] || die "no preset '$name' (scantk preset add $name ...)"
+    local kv=() a
+    for a in "$@"; do
+        case $a in *=*) kv+=("${a%%=*}" "${a#*=}") ;; *) die "set: '$a' is not key=value" ;; esac
+    done
+    setkeys "$name" "${kv[@]}"
+    echo "scantk: preset $name: set ${*}" >&2
+}
+
+punset() {
+    local name=${1:-}; [ $# -gt 0 ] && shift
+    [ -n "$name" ] && [ $# -gt 0 ] || die "usage: scantk preset unset NAME key [key ...]"
+    [ -f "$DIR/$name" ] || die "no preset '$name'"
+    local kv=() k
+    for k in "$@"; do
+        case " $KEYS " in *" $k "*) ;; *) die "unset: unknown key '$k' (known: $KEYS)" ;; esac
+        keys "$DIR/$name" | cut -f1 | grep -qx "$k" || echo "scantk: preset $name: $k was not set" >&2
+        kv+=("$k" $'\001')
+    done
+    setkeys "$name" "${kv[@]}"
+    echo "scantk: preset $name: unset $*" >&2
+}
+
+pedit() {
+    [ $# -eq 1 ] || die "usage: scantk preset edit NAME"
+    local name=$1 f=$DIR/$1 t err
+    [ -f "$f" ] || die "no preset '$name' (scantk preset add $name first)"
+    local ed=${VISUAL:-${EDITOR:-vi}}
+    t=$(mktemp "$DIR/.edit.XXXXXX"); cp "$f" "$t"
+    while :; do
+        $ed "$t" || { rm -f "$t"; die "edit: the editor ($ed) failed; preset $name unchanged"; }
+        if err=$( (validate_file "$t" strict) 2>&1 ); then break; fi
+        echo "$err" | sed "s#$t#$name#g" >&2
+        if [ -t 0 ] && [ -r /dev/tty ] && [ "$(ask "Edit again? (no: discard your changes)" yes)" = yes ]; then continue; fi
+        rm -f "$t"; die "preset $name unchanged (your edit was not valid)"
+    done
+    if cmp -s "$t" "$f"; then rm -f "$t"; echo "scantk: preset $name unchanged" >&2; return 0; fi
+    mv "$t" "$f"
+    echo "scantk: preset $name saved" >&2
+}
+
+list() {
+    [ -d "$DIR" ] || { echo "no presets (scantk preset add NAME ...)" >&2; return 0; }
+    local f n=0
+    for f in "$DIR"/*; do
+        [ -f "$f" ] || continue
+        local b; b=$(basename "$f"); n=$((n + 1))
+        if [ "$b" = "${SCANTK_PRESET:-}" ]; then echo "* $b"; else echo "  $b"; fi
+    done
+    [ $n -gt 0 ] || echo "no presets (scantk preset add NAME ...)" >&2
+}
+
+show() {
+    local name=${1:-${SCANTK_PRESET:-}} src
+    [ -n "$name" ] || die "show: no preset named and none active"
+    if [ "$name" = "${SCANTK_PRESET:-}" ] && [ -n "${SCANTK_PRESET_SHA:-}" ]; then
+        src=$SNAP/$SCANTK_PRESET_SHA
+        echo "preset $name: active in this shell since ${SCANTK_PRESET_TIME:-?} (snapshot $SCANTK_PRESET_SHA)"
+        [ -f "$src" ] || die "the snapshot is gone; run 'scantk preset activate $name' again"
+    else
+        src=$DIR/$name; [ -f "$src" ] || die "no preset '$name'"
+        echo "preset $name: $src (not active in this shell)"
+    fi
+    local k v x
+    keys "$src" | awk -F'\t' '$1 != "name"' | while IFS=$'\t' read -r k v; do
+        case " $SETTING_KEYS " in *" $k "*) printf '  %-12s %s  [setting]\n' "$k" "$v"; continue ;; esac
+        local st=ok c=0
+        while read -r x; do [ -n "$x" ] || continue; c=$((c + 1)); [ -e "$x" ] || st="MISSING $x"; done < <(files "$k" "$v")
+        [ $c -gt 0 ] || st="MISSING (nothing matches)"
+        printf '  %-12s %s  [%s]\n' "$k" "$v" "$st"
+    done
+}
+
+cmd=${1:-help}; [ $# -gt 0 ] && shift
+case $cmd in
+    add) add "$@" ;;
+    set) pset "$@" ;;
+    unset) punset "$@" ;;
+    edit) pedit "$@" ;;
+    list|ls) list ;;
+    show) show "$@" ;;
+    rm|remove)
+        [ $# -eq 1 ] || die "usage: scantk preset rm NAME"
+        [ -f "$DIR/$1" ] || die "no preset '$1'"
+        rm -f "$DIR/$1"
+        echo "scantk: preset $1 removed" >&2
+        [ "$1" != "${SCANTK_PRESET:-}" ] || warn "preset $1 is active in this shell; its snapshot still works until you deactivate" ;;
+    init) init "$@" ;;
+    hook) hook "$@" ;;
+    activate|deactivate)
+        die "'scantk preset $cmd' must run through scantk's shell hook, which is not loaded in this shell.
+  Run 'scantk preset init' once (then open a new shell), or in this shell: eval \"\$($SCANTK_BIN preset hook)\"" ;;
+    _activate)   # the hook's activate: print the export statements
+        [ $# -eq 1 ] || die "usage: scantk preset activate NAME"
+        valid_name "$1"
+        sha=$(snapshot "$1")
+        printf 'export SCANTK_PRESET=%q SCANTK_PRESET_SHA=%q SCANTK_PRESET_TIME=%q\n' "$1" "$sha" "$(date '+%Y-%m-%d %H:%M')"
+        printf 'echo %q >&2\n' "scantk: preset $1 activated" ;;
+    _resolve) resolve ;;
+    help|-h|--help) sed -n '2,/^set -euo/p' "$SELF" | sed '$d' | sed 's/^# \{0,1\}//' ;;
+    *) die "unknown command '$cmd' (scantk preset help)" ;;
+esac

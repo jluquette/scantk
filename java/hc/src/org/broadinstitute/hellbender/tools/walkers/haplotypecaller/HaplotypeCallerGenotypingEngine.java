@@ -1,6 +1,7 @@
 /*
  * SCANTK: copy of GATK 4.7.0.0's HaplotypeCallerGenotypingEngine (BSD 3-Clause, Broad Institute),
- * shadowed on scantk's classpath, with two changes marked SCANTK in assignGenotypeLikelihoods:
+ * shadowed on scantk's classpath, with changes marked SCANTK in assignGenotypeLikelihoods (also: with combine
+ * --panel-sample, ScantkPanel makes the run samples alone decide each call; unchanged when unset):
  * each annotated call passes through ScantkLowMq, which adds the lower-MAPQ FORMAT fields when
  * scantk has set lower-MAPQ reads for the region; and the read likelihoods go to ScantkIReads,
  * which records I reads when scantk has turned it on. With neither set it is unchanged.
@@ -271,7 +272,8 @@ public class HaplotypeCallerGenotypingEngine extends GenotypingEngine<StandardCa
 
             final GenotypesContext genotypes = calculateGLsForThisEvent(readAlleleLikelihoods, mergedVC, noCallAlleles, ref, loc - refLoc.getStart(), dragstrs);
             final GenotypePriorCalculator gpc = resolveGenotypePriorCalculator(dragstrs, loc - refLoc.getStart() + 1, snpHeterozygosity, indelHeterozygosity);
-            final VariantContext call = calculateGenotypes(new VariantContextBuilder(mergedVC).genotypes(genotypes).make(), gpc, givenAlleles);
+            // SCANTK: with combine --panel-sample, the run samples alone decide the call (ScantkPanel; unchanged when unset)
+            final VariantContext call = ScantkPanel.call(mergedVC, genotypes, gpc, vc -> calculateGenotypes(vc, gpc, givenAlleles));
             if( call != null ) {
                 readAlleleLikelihoods = prepareReadAlleleLikelihoodsForAnnotation(readLikelihoods, perSampleFilteredReadList,
                         emitReferenceConfidence, alleleMapper, readAlleleLikelihoods, call, variantCallingRelevantOverlap);

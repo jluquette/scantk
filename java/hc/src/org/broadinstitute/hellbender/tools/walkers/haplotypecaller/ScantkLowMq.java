@@ -271,6 +271,9 @@ public final class ScantkLowMq {
         boolean anyVariant = false;
         boolean anyRef = false;
         for (final VariantContext vc : calls) {
+            if (vc.getAlternateAlleles().isEmpty()) {
+                continue; // a REF-only record (a forced site no allele survived at): no allele, nothing to add
+            }
             if (isRefRecord(vc)) {
                 anyRef = true;
             } else {
@@ -291,6 +294,10 @@ public final class ScantkLowMq {
         Map<Integer, ReadPileup> hIn = null, hOut = null;
         final List<VariantContext> out = new ArrayList<>(calls.size());
         for (final VariantContext vc : calls) {
+            if (vc.getAlternateAlleles().isEmpty()) {
+                out.add(vc);
+                continue;
+            }
             if (!isRefRecord(vc)) {
                 out.add(vc);
                 continue;

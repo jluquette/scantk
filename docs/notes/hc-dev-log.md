@@ -2365,3 +2365,112 @@ from classic, but is correct: alt=1 is likely noise, alt=2 much rarer). CIGAR co
 - `scantk-refine-genome.R` gained `--panel`, `--amp MDA`, `--ref`, `--mutsigs-bcftools`; default output unchanged.
 - I-read panel: indels 21 of classic's 23 found, 22 extra (classic panel: 22 found, 72 extra). Most extras sit next to
   germline variants that classic represents differently and have bulk alt 0.
+
+### 2026-12-28: collate reassembly supersedes inside indel intervals (prototype, uncommitted)
+- Found (ireads-experiments.md 33-34): collate was union-like inside combine's indel intervals, keeping GVCF and
+  sharing-test alleles combine did not emit, so one germline repeat event could be counted twice (aligner placement and
+  HaplotypeCaller's).
+- Decided with Joe: inside the intervals, combine's output is the only source; no switch (incoherent otherwise).
+  Sharing-test indel gains are forced in two rounds (round 1 around them only, survivors need >= 2 MAPQ 60 alt reads
+  in a cell; round 2 the normal pass with survivors forced).
+- Result on 1:206-207 Mb (section 35): non-classic catalog sites 1,119 -> 306, classic alleles 969 -> 950 of 976;
+  12 of the 19 lost are ScantkBranchPrune losses (back with SCANTK_PRUNE=0, QUAL identical to classic). CPU +27%.
+
+## 2026-12-29: combine carrier admission default >= 2 alt reads
+
+A run cell (not `--panel-sample`) whose GVCF calls a union allele inside an indel interval with >= 2 alt reads joins
+that interval's assembly. Joe chose 2 to match the 1-read locus filter; CPU was flat at 10-83 samples for 1, 3, 5
+(ireads-experiments.md section 36). Combine's heap (~100-120 MB per sample per 1 Mb region) is the 1,000-cell problem.
+
+## 2026-12-29: collate joint SNV QUAL gate (ireads-experiments.md section 39)
+
+Outside combine's indel intervals, an SNV allele stays in collate's catalog only at joint QUAL >= 30, computed as
+GenotypeGVCFs does from the run samples' GVCF PLs (`<NON_REF>` PLs for samples without the allele) with a port of GATK
+4.7.0.0's AlleleFrequencyCalculator (qual.rs). No assembly, no switch. Panel samples are not scored. Joe accepted ~90%
+recovery of classic SNV candidates (the rest are low-level shared noise, no classic calls). On 1:200-201 Mb it matches
+GenotypeGVCFs' keep/drop exactly and removes 606 of 1,912 catalog SNVs. sites.tsv.gz gains a last column `snv_qual`.
+
+## 2026-12-29: scantk bulk trimmed; scantk rough removed
+
+Joe asked (during the by-hand walkthrough) why scantk bulk writes so many files. In the three-step pipeline only
+three of its CREV members are read: hc/CHROM.g.vcf.gz (collate region), bulk/CHROM.genotyped.vcf.gz (collate gather's
+germline classes and phasing; pack --bulk) and bulk/CHROM.forced.vcf.gz (hc --bulk). Its phasing filters + Eagle were
+repeated identically by collate gather (libexec/scantk-phase), and its count-cigars at the hSNPs fed only scantk rough
+(the interim per-cell scoring idea, which did not pan out; refine takes the bulk's CIGARs from collate's bulk block).
+Removed: scantk bulk steps 3-4 and count-cigars, its --eagle-ref/--genetic-map/--min-dp/--qual-quantile/--min-gq options
+(snakefile.three_step's bulk rule updated), libexec/scantk-rough and the dispatcher entry. tests/hc/hc_sites.sh now runs
+scantk bulk --gvcf and checks its exact member list instead of testing rough. Old bulk CREVs still carry
+bulk/CHROM.{phased,cigars}.tsv.gz members; nothing reads them.
+Found while testing: tests/collate/check_region.sh still assumes the catalog is the union of the GVCFs' alleles, which
+the 1-read locus filter and the SNV QUAL gate broke (16 + 7 sites dropped in the test region); the test fails there.
+
+## 2026-12-29: scantk hc defaults to SCAN2's settings
+
+Joe (walkthrough): users should not have to type SCAN2's hc settings each time. bin/scantk's hc_main now adds, when the
+command line does not set them (long or short name; --arguments_file not inspected): --dont-use-soft-clipped-bases,
+--minimum-mapping-quality 1, --min-base-quality-score 10, --emit-ref-confidence BP_RESOLUTION, and --call-mmq 60 (only
+when none of --minimum-mapping-quality/--call-mmq/--mmq-output is given and ERC is BP_RESOLUTION or NONE, so GATK-style
+exactness runs that set their own threshold get no --call-mmq). Prints "scantk hc: defaults added: ..." on stderr.
+Checked on the hc_sites mini chromosome: hc --bulk with defaults == the explicit-argument GVCF (header aside).
+A GATK-exact run that wants GATK's soft-clip default must now say --dont-use-soft-clipped-bases false (tests pass it
+explicitly). Pipeline rules and scantk bulk still pass the settings explicitly (harmless).
+
+## 2026-12-29: scantk preset (phase 1); check_region updated
+
+Design: docs/notes/presets.md (Joe's decisions: name `preset`; per-shell activation like conda; no shared presets;
+explicit options override; edits after activation warn and keep the frozen snapshot; changed files refuse; init asks
+about ~/.bashrc and the prompt marker). Built: libexec/scantk-preset (add/list/show/rm/init/hook, activate/deactivate
+through the hook, snapshots with file size+mtime and a .fai fingerprint), bin/scantk preset_opts for hc, bulk, pack,
+crev make, count-cigars, collate region/gather, and --no-preset. Test: tests/preset/run.sh (in make test). Not yet:
+phase 2, recording the reference fingerprint in outputs and refusing mixed fingerprints in pack -b/collate/refine.
+A hs37d5 preset was saved in ~/.config/scantk/presets for the walkthrough (not activated; init left to Joe).
+tests/collate/check_region.sh now allows collate's two site filters: GVCF-named catalog alleles must lie in the
+GVCFs' union and exactly stages.snv_qual.dropped + stages.min_cell_alt_reads.dropped of the union may be missing
+(mini test region: 16 + 7). tests/hc/hc_sites.sh passes end to end again; it now sets SCANTK itself and unsets presets.
+2026-12-29 (later): scantk preset set NAME key=value..., unset NAME key..., edit NAME (validated on save); add no longer
+needs --ref (and takes key=value too); the hook re-activates the shell's active preset after set/unset/edit.
+tests/preset/run.sh covers them (all-or-nothing set, in-place rewrite, invalid edits rejected, re-activation).
+2026-12-29 (later): --trace on any scantk command (SCANTK_TRACE, inherited by nested commands) prints each command a
+wrapper runs as "scantk trace: CMD" on stderr, shell-quoted so it can be pasted: scantk bulk (hc, GenotypeGVCFs,
+forced sites, crev add), hc --bulk (unzip/tabix/concat), every java launch, scantk-phase (filters, concat, eagle).
+Rust collate (combine spawn, gather's phase/crev add, refine's hc-score) not yet: waits for the rebuild after task 146.
+Preset setting trace=yes|no turns it on for every command while the preset is active; --no-trace overrides it.
+2026-12-29 (open, discuss with Joe): panel_single task 146 (1:145000001-146000000) combine rescoring: cells 1-29 took
+4-54 s each, the last ~9 cells 10-23+ min each (one new HC engine per cell; log shows the PairHMM setup per cell).
+v2 took 93 min for the whole region. Joe: "it must be implemented in a very weird way" -- review the per-cell
+rescoring design (which cells are slow, and why) before more panel runs.
+2026-12-29 (later): scantk bulk -L CHROM:START-END names members by chromosome and records bulk/CHROM.interval.txt;
+hc --bulk refuses a cell -L outside it. pack records per-chromosome GVCF coverage in the manifest, refuses gaps
+(--partial allows them, tests only) and warns for part of a chromosome; collate region refuses a region a sample's
+GVCF does not cover. Rebuilt after task 146 (C flags as on O2: no -Werror, -D_GNU_SOURCE); hc_sites and preset pass.
+2026-12-30: scantk bulk has no -I (Joe): its hc reads the bulk from --crev (crev:BULK.crev!/reads.cram). -I is refused
+with a message. Exact agreement with scantk hc on the BAM needs a CREV made with crev make --ghosts; tests/hc/hc_sites.sh
+checks that (50,000 GVCF records identical on the mini data). snakefile.three_step's bulk rule no longer passes the
+BAM; its chunked bulk hc (three_step_bulk_hc_chunk, joined into --gvcf) and crev make still read config bulk_bam.
+2026-12-30: scantk crev info lists every file in the CREV after the manifest (scantk bulk's hc/ and bulk/, pack's
+evidence and stats, depth/ summarized), sizes with indexes folded in (FRICTION 7). Makefile: build/scantk-tools is
+built to .new and renamed. tests/crev/run.sh's ZIP check was stale (crev make has written depth/ members for a while):
+it now allows them; crev and hc_sites tests pass.
+2026-12-30: crev info shows at most 25 items of a manifest array (depth contigs), then "[ ... and N more ]"; --json unchanged.
+
+## 2026-12-30: W CREVs as the long-term product; the run's own samples read from their CRAMs (Joe approved)
+
+Joe: K CREVs have no long-term use; the pipeline should leave W CREVs for later runs' panels; W reads must never be
+used for the run's own samples, and panel samples always use W CREVs. Before this, the pipeline made K CREVs
+(bulk: crev make; cells: pack -s K) and collate read the run's reads from them; W was used only in experiments.
+- scantk pack: default --scheme W (was K). Evidence, noise/germline tables and depth still come from the CRAM/BAM
+  (pack sees each read before its qualities are binned), so they equal K's (tests/hc/hc_sites.sh).
+- collate region: a bulk or (non-panel) cell whose reads come from a W or W0 CREV is refused; give its CRAM/BAM as
+  the second column of --bulks-file/--cells-file. K CREVs are still accepted (tests). --panel-sample samples may use
+  any CREV. The scheme is read from the CREV manifest (no field: K).
+- collate region: a bulk's evidence table is not used (a packed bulk has one; crev make bulks had none), so packing
+  the bulk changes no output. Test: W CREVs + BAMs give the same collate file as K CREVs (reassembly none).
+- scantk bulk: the bulk's CREV normally comes from scantk pack; --gvcf is the GVCF pack stored, which is not stored
+  again (byte-identical check); a different --gvcf for a chromosome pack stored is refused; without --gvcf, hc on
+  the CREV's reads needs a K CREV (W refused).
+- Pipeline (snakefile.three_step): no crev make. Bulk hc chunks on the CRAM (also in test-region mode) -> join ->
+  three_step_bulk_pack -> scantk bulk --gvcf; cells' pack W; three_step_collate_lists writes collate/bulks.txt and
+  collate/cells.txt (CREV<TAB>CRAM) for collate region.
+- Not changed: the reassembly step's reads now come from the CRAMs (all reads, including duplicates and MAPQ 0,
+  which HaplotypeCaller's filters drop) instead of K CREVs; previously measured differences between the two are the
+  ghost-record effect (downsampler order). A chr1 rerun would show the size on real data.

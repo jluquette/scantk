@@ -4,13 +4,18 @@
 # "Three-step model"), in place of joint HaplotypeCaller, the integrated table and the chunked
 # R pipeline. All under three_step/:
 #
-#   bulk/                 the bulk's CREV (scantk crev make), then scantk bulk per chromosome: its
-#                         GVCF, rough genotypes, phasing (Eagle) and CIGAR counts, added to the CREV
+#   bulk/                 scantk hc on the bulk's CRAM, scantk pack (the bulk's CREV), then scantk
+#                         bulk --gvcf per chromosome: rough genotypes and forced sites, added to the
+#                         CREV (phasing is in collate gather)
 #   step 1, per cell      scantk hc --bulk per chromosome (BP_RESOLUTION GVCF, MAPQ 60 calls with
 #                         MAPQ 1 counts), then scantk pack: the cell's CREV (reads, GVCFs, pileup
 #                         evidence, noise and germline background tables)
 #   step 2, collate       scantk collate region per region (config three_step_region_mb, default
 #                         10 Mb) across all cells and the bulk; scantk collate gather per chromosome
+#
+# CREVs (2026-12-30): pack writes W CREVs (binned qualities), the samples' long-term copies for later
+# runs' panels. This run never reads W reads: hc, pack and collate read the samples' own CRAMs (or
+# BAMs), listed next to their CREVs in collate/bulks.txt and collate/cells.txt.
 #   step 3, refine        scantk refine per cell and chromosome (AB model, mutation models, CIGAR
 #                         scores, static filters: scantk hc-score), then scantk refine-genome per
 #                         cell (FDR priors and FDR, calls, burdens: r-scan2's functions)
@@ -100,40 +105,45 @@ TS_PAIRS = "--count-pairs-once" if config.get('three_step_count_pairs_once', Fal
 TS_COLLATE_ENV = "SCANTK_COLLATE_PAIR_ONCE=1 " if config.get('three_step_count_pairs_once', False) else ""
 
 
-rule three_step_bulk_crev:
+# The bulk's CREV: scantk pack (W) on its CRAM with its per-chromosome GVCFs (no --bulk: it is the bulk).
+rule three_step_bulk_pack:
     input:
         bam=config['bulk_bam'],
-        ref=config['ref']
+        ref=config['ref'],
+        gvcfs=expand(TS + "/bulk/hc/{chr}.g.vcf.gz", chr=TS_CHRS),
+        tbis=expand(TS + "/bulk/hc/{chr}.g.vcf.gz.tbi", chr=TS_CHRS)
     output:
         crev=TS_BULK_CREV
     log:
-        TS + "/bulk/crev_make.log"
+        TS + "/bulk/pack.log"
     benchmark:
-        TS + "/bulk/crev_make.benchmark.txt"
-    threads: 1
+        TS + "/bulk/pack.benchmark.txt"
+    params:
+        gvcfs=lambda wildcards, input: ' '.join('-g ' + g for g in input.gvcfs),
+        partial='--partial' if TS_TEST is not None else ''
+    threads: 2
     resources:
-        mem_mb=4000
+        mem_mb=2000
     shell:
-        "scantk crev make -T {input.ref} -o {output.crev} {input.bam} >& {log}"
+        "scantk pack {params.partial} {TS_PAIRS} -@ {threads} -T {input.ref} {params.gvcfs} -o {output.crev} {input.bam} >& {log}"
 
 
 # scantk bulk adds its members to the bulk's CREV (crev add, which waits for other writers), so
-# its outputs are flag files; the CREV itself is the input of every later rule.
+# its outputs are flag files; the CREV itself is the input of every later rule. Its --gvcf is the
+# GVCF pack stored (not stored again).
 rule three_step_bulk:
     input:
         crev=TS_BULK_CREV,
-        bam=config['bulk_bam'],
         ref=config['ref'],
         dbsnp=config['dbsnp'],
-        eagle_ref=lambda wildcards: ts_eagle_ref(wildcards.chr),
-        genmap=config['eagle_genmap'],
-        gvcf=lambda wildcards: [ TS + "/bulk/hc/" + wildcards.chr + ".g.vcf.gz" ] if TS_HC_CHUNK_BP > 0 and TS_TEST is None else [],
+        gvcf=TS + "/bulk/hc/{chr}.g.vcf.gz",
         # the index too: both are temp() outputs of the join, kept until this rule has read them
-        gvcf_tbi=lambda wildcards: [ TS + "/bulk/hc/" + wildcards.chr + ".g.vcf.gz.tbi" ] if TS_HC_CHUNK_BP > 0 and TS_TEST is None else []
+        gvcf_tbi=TS + "/bulk/hc/{chr}.g.vcf.gz.tbi"
     output:
         done=touch(TS + "/bulk/{chr}.done")
     params:
-        gvcf=lambda wildcards, input: ('--gvcf ' + input.gvcf[0]) if len(input.gvcf) > 0 else ''
+        gvcf=lambda wildcards, input: '--gvcf ' + input.gvcf,
+        L=lambda wildcards: TS_TEST if TS_TEST is not None else wildcards.chr
     log:
         TS + "/bulk/{chr}.log"
     benchmark:
@@ -143,14 +153,13 @@ rule three_step_bulk:
         mem_mb=6000
     shell:
         """
-        scantk bulk -R {input.ref} -I {input.bam} --crev {input.crev} -L {wildcards.chr} {params.gvcf} \
-            --dbsnp {input.dbsnp} --eagle-ref {input.eagle_ref} --genetic-map {input.genmap} \
-            --wait 3600 {TS_PAIRS} --java-options "-Xmx$(({resources.mem_mb} - 1500))M" >& {log}
+        scantk bulk -R {input.ref} --crev {input.crev} -L {params.L} {params.gvcf} \
+            --dbsnp {input.dbsnp} --wait 3600 {TS_PAIRS} --java-options "-Xmx$(({resources.mem_mb} - 1500))M" >& {log}
         """
 
 
-# The bulk's scantk hc in chunks (as scantk bulk's own hc: same arguments, no --bulk); joined, it is
-# scantk bulk's --gvcf.
+# The bulk's scantk hc in chunks (as scantk bulk's own hc: same arguments, no --bulk) on its CRAM;
+# joined per chromosome, it goes into the bulk's CREV (pack) and is scantk bulk's --gvcf.
 rule three_step_bulk_hc_chunk:
     input:
         bam=config['bulk_bam'],
@@ -264,12 +273,28 @@ rule three_step_pack:
         "scantk pack {params.partial} {TS_PAIRS} -@ {threads} -T {input.ref} -b {input.bulk} {params.gvcfs} -o {output.crev} {input.bam} >& {log}"
 
 
+# The run's samples for collate: each CREV with its CRAM (or BAM), where collate reads the reads (the
+# CREVs' W reads are only for later runs' panels).
+rule three_step_collate_lists:
+    output:
+        bulks=TS + "/collate/bulks.txt",
+        cells=TS + "/collate/cells.txt"
+    run:
+        with open(output.bulks, 'w') as f:
+            f.write(os.path.abspath(TS_BULK_CREV) + '\t' + os.path.abspath(config['bulk_bam']) + '\n')
+        with open(output.cells, 'w') as f:
+            for s in TS_CELLS:
+                f.write(os.path.abspath(TS + "/crev/" + s + ".crev") + '\t' + os.path.abspath(config['sc_bams'][s]) + '\n')
+
+
 rule three_step_collate_region:
     input:
         ref=config['ref'],
         dbsnp=config['dbsnp'],
         bulk=TS_BULK_CREV,
-        cells=expand(TS + "/crev/{sample}.crev", sample=TS_CELLS)
+        cells=expand(TS + "/crev/{sample}.crev", sample=TS_CELLS),
+        bulks_list=TS + "/collate/bulks.txt",
+        cells_list=TS + "/collate/cells.txt"
     output:
         TS + "/collate/{chr}/{region}.collate"
     log:
@@ -290,7 +315,7 @@ rule three_step_collate_region:
         """
         {TS_COLLATE_ENV}scantk collate region -@ {threads} -T {input.ref} -r {params.region} -o {output} \
             --reassembly {params.reassembly} --dbsnp {input.dbsnp} --combine-java-options "-Xmx{params.xmx}M" \
-            -b {input.bulk} {input.cells} >& {log}
+            --bulks-file {input.bulks_list} --cells-file {input.cells_list} >& {log}
         """
 
 

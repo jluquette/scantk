@@ -26,8 +26,10 @@
  * and scalt (reads with the allele). Rows are in the BAM's contig order, tabix-indexed.
  *
  * The GVCFs (scantk hc, --emit-ref-confidence BP_RESOLUTION) may be split any way, one file
- * per chromosome or several parts, but every chromosome they cover must be covered whole: one
- * record at every position, or pack stops (--partial skips this check, for tests).
+ * per chromosome or several parts. Each chromosome's records must be one unbroken stretch (one
+ * record at every position from its first to its last; a gap, an overlap or disorder stops pack).
+ * A stretch that is not the whole chromosome is accepted with a warning and recorded in the
+ * manifest (pack.coverage); collate refuses regions outside it. --partial (tests) also allows gaps.
  *
  * Threads: each chromosome's GVCF is read by a worker thread (finding the positions to pile up)
  * ahead of the pass over the reads, which uses htslib's threads to decode and compress.
@@ -67,6 +69,7 @@ typedef struct {
     long long length;       /* from the GVCF header's ##contig */
     part_t *parts; int nparts, mparts;
     /* from the worker */
+    long long cov_first, cov_last;   /* the positions the GVCF records cover (first to last) */
     trigs_t T;
     char **pv;              /* per position: the GVCF's call at pos-1 ("REF\tALTS"), or NULL */
     pend_t *pd;             /* --count-pairs-once: per position, first mates pending (main thread) */
@@ -100,23 +103,26 @@ typedef struct {
 static void usage(FILE *f)
 {
     fprintf(f,
-        "Usage: scantk pack [-@ THREADS] -T REF.fa -g CELL.g.vcf.gz [-g ...] -o CELL.crev CELL.bam\n"
+        "Usage: scantk pack [-@ THREADS] -T REF.fa -g SAMPLE.g.vcf.gz [-g ...] -o SAMPLE.crev SAMPLE.cram\n"
         "\n"
-        "Writes a cell's CREV file in one pass over its coordinate-sorted BAM: its reads (as\n"
-        "scantk crev make keeps them), its GVCFs, and the pileup evidence table: alleles the\n"
-        "cell's reads show at reference-block positions of its GVCF that the GVCF does not name.\n"
+        "Writes a sample's CREV file (a cell's, or a bulk's before scantk bulk) in one pass over its\n"
+        "coordinate-sorted CRAM or BAM: its reads (as scantk crev make keeps them, W qualities by\n"
+        "default), its GVCFs, and the pileup evidence table: alleles the reads show at\n"
+        "reference-block positions of its GVCF that the GVCF does not name. The CREV is the\n"
+        "sample's long-term copy (e.g. for later runs' panels); its own run reads the CRAM (W reads\n"
+        "are lossy, so scantk collate refuses them for the run's own samples).\n"
         "  -T, --reference FILE     reference FASTA (with .fai)\n"
         "  -g, --gvcf FILE          the cell's GVCF from scantk hc (BP_RESOLUTION, tabix-indexed);\n"
         "                           repeat for several files; each chromosome must be covered whole\n"
         "  -o, --output FILE        the CREV file to write; written whole, then renamed into place\n"
         "  -@, --threads INT        threads: GVCF readers, and htslib's for the reads [0: one reader]\n"
-        "  -s, --scheme NAME        base qualities in the CREV: K (unchanged), W0 or W (see crev make) [K]\n"
+        "  -s, --scheme NAME        base qualities in the CREV: K (unchanged), W0 or W (see crev make) [W]\n"
         "  -b, --bulk FILE          the individual's bulk CREV (scantk bulk); repeatable. For the\n"
         "                           background tables: noise leaves out positions near the bulks'\n"
         "                           variant sites, and the germline table counts the cell at them\n"
         "      --pileup-min-alt INT positions with at least this many <NON_REF> reads are piled up,\n"
         "                           and alleles with at least this many reads are kept [2]\n"
-        "      --partial            do not require whole chromosomes (for tests)\n"
+        "      --partial            also accept gaps inside a chromosome's GVCF records (for tests)\n"
         "      --count-pairs-once   evidence counts: overlapping mates of a read pair count once at a\n"
         "                           position (same allele: once; different: the higher base quality;\n"
         "                           a tie: neither) [off: every read counts, as classic SCAN2]\n"
@@ -208,7 +214,7 @@ static int part_cmp(const void *a, const void *b)
 /* A worker's job: read a chromosome's GVCF parts in order, find the positions to pile up. */
 static int scan_job(pack_t *P, job_t *j)
 {
-    long long expect = 1, prevpos = -1;
+    long long expect = -1, prevpos = -1;
     kstring_t prev = {0};
     int ret = 0;
     bgscan_t bs; bgacc_t acc;
@@ -223,13 +229,18 @@ static int scan_job(pack_t *P, job_t *j)
         int r;
         while ((r = gvcf_next(&g)) == 0) {
             rec_t *x = &g.r;
-            if (!P->partial && x->pos != expect) {
-                tool_err(TOOL, "the GVCFs do not cover %s whole (%lld positions): no record at %s:%lld. Give every "
-                         "part of each chromosome (scantk hc --emit-ref-confidence BP_RESOLUTION); --partial skips "
-                         "this check, for tests.", j->chrom, j->length, j->chrom, expect);
+            if (expect < 0) j->cov_first = x->pos;
+            else if (x->pos != expect && !(P->partial && x->pos > expect)) {
+                if (x->pos > expect)
+                    tool_err(TOOL, "the GVCFs for %s have a gap: no record at %s:%lld (records cover %s:%lld-%lld, then "
+                             "resume at %lld). Give every part of the stretch (scantk hc --emit-ref-confidence BP_RESOLUTION).",
+                             j->chrom, j->chrom, expect, j->chrom, j->cov_first, expect - 1, x->pos);
+                else
+                    tool_err(TOOL, "the GVCFs for %s overlap or are out of order at %s:%lld (after %s:%lld). Give each "
+                             "position once.", j->chrom, j->chrom, x->pos, j->chrom, expect - 1);
                 ret = -1; break;
             }
-            expect = x->pos + 1;
+            expect = x->pos + 1; j->cov_last = x->pos;
             parse_sample(x);
             if (bg_record(&bs, &acc, x) < 0) { ret = -1; break; }
             if (!(x->n_alt == 1 && x->nonref == 0)) {   /* a call: remember its alleles for pos+1 */
@@ -255,11 +266,10 @@ static int scan_job(pack_t *P, job_t *j)
         if (r < 0) ret = -1;
         gvcf_close(&g);
     }
-    if (ret == 0 && !P->partial && expect != j->length + 1) {
-        tool_err(TOOL, "the GVCFs do not cover %s whole (%lld positions): no record at %s:%lld. Give every part "
-                 "of each chromosome; --partial skips this check, for tests.", j->chrom, j->length, j->chrom, expect);
-        ret = -1;
-    }
+    if (ret == 0 && (j->cov_first != 1 || j->cov_last != j->length))
+        fprintf(stderr, "scantk pack: WARNING: the GVCFs cover only %s:%lld-%lld of %s (%lld positions). collate regions "
+                "must lie inside it; refine's AB model and phasing use whole chromosomes, so use whole chromosomes for "
+                "real runs.\n", j->chrom, j->cov_first, j->cov_last, j->chrom, j->length);
     free(prev.s);
     if (ret == 0) { pthread_mutex_lock(&P->mu); bg_acc_add(&P->bg, &acc); pthread_mutex_unlock(&P->mu); }
     bg_acc_free(&acc); bg_scan_free(&bs);
@@ -431,8 +441,13 @@ static int on_done(void *ctx, const sam_hdr_t *hdr, kstring_t *m)
     tbx_conf_t conf = tbx_conf_vcf;
     conf.preset = TBX_GENERIC; conf.sc = 1; conf.bc = 2; conf.ec = 2; conf.meta_char = '#'; conf.line_skip = 0;
     if (tbx_index_build(P->ev_path, 0, &conf) < 0) { tool_err(TOOL, "cannot index %s", P->ev_path); return -1; }
-    ksprintf(m, "  \"pack\": {\"pileup_min_alt\": %d, \"whole_chromosomes\": %s, %s\"gvcfs\": {", P->pmin, P->partial ? "false" : "true",
+    int whole = 1;
+    for (int k = 0; k < P->nj; k++) if (P->J[k].cov_first != 1 || P->J[k].cov_last != P->J[k].length) whole = 0;
+    ksprintf(m, "  \"pack\": {\"pileup_min_alt\": %d, \"whole_chromosomes\": %s, %s\"coverage\": {", P->pmin, whole ? "true" : "false",
              P->pairs_once ? "\"count_pairs_once\": true, " : "");
+    for (int k = 0; k < P->nj; k++)
+        ksprintf(m, "%s\"%s\": \"%lld-%lld\"", k ? ", " : "", P->J[k].chrom, P->J[k].cov_first, P->J[k].cov_last);
+    ksprintf(m, "}, \"gvcfs\": {");
     for (int k = 0; k < P->nj; k++) {
         ksprintf(m, "%s\"%s\": [", k ? ", " : "", P->J[k].chrom);
         for (int q = 0; q < P->J[k].nparts; q++) ksprintf(m, "%s\"hc/%s\"", q ? ", " : "", base_name(P->J[k].parts[q].path));
@@ -482,7 +497,7 @@ int pack_main(int argc, char **argv)
         {"remove-gvcfs", no_argument, NULL, OPT_REMOVE}, {"bulk", required_argument, NULL, 'b'}, {"help", no_argument, NULL, 'h'}, {NULL, 0, NULL, 0}
     };
     const char *ref = NULL, *out = NULL;
-    int threads = 0, scheme = 0, c;
+    int threads = 0, scheme = 2, c;   /* W */
     pack_t P;
     memset(&P, 0, sizeof P);
     P.pmin = 2;

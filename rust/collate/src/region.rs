@@ -23,12 +23,13 @@ use std::sync::Mutex;
 use crate::block::{Block, NA};
 use crate::ffi::{self, depth_read, indexed_url, member_url, zip_list, zip_read, BgzfWriter, Fasta, Tbx, ZipWriter, R, TARGETED_COLS};
 use crate::gvcf::{self, is_real, normalize, Key};
+use crate::qual::{self, PlRec};
 use crate::json::J;
 use crate::noise::{self, Model};
 use crate::reassembly;
 use crate::sha256::{self, Sha256};
 
-pub const SITES_HEADER: &str = "#chr\tpos\trefnt\taltnt\tmuttype\tsource\tcells_cov\tcells_alt\talt_total\tshare_p\tpanel\n";
+pub const SITES_HEADER: &str = "#chr\tpos\trefnt\taltnt\tmuttype\tsource\tcells_cov\tcells_alt\talt_total\tshare_p\tpanel\tsnv_qual\n";
 pub const NEARMISS_HEADER: &str = "#chr\tpos\trefnt\taltnt\tstage\trule\tvalue\tthreshold\tcells_alt\talt_total\tbulk_alt\n";
 
 /// src values in sample blocks.
@@ -66,7 +67,7 @@ pub struct Opts {
     pub alpha_screen: f64, pub alpha_gain: f64, pub alpha_near: f64,
     pub calibrate: Option<(u32, String)>,
     /// C4: joint reassembly (scantk combine) with every sample; its java options
-    pub reassembly: String, pub combine_java: String, pub dbsnp: Option<String>, pub events_dir: Option<String>,
+    pub reassembly: String, pub combine_java: String, pub dbsnp: Option<String>, pub events_dir: Option<String>, pub panel: Vec<String>,
     /// the 1-read locus filter: a site no cell supports with this many alt reads (MAPQ 60, final
     /// counts) is dropped unless the bulk's GVCF names the allele; 0 keeps every site
     pub min_cell_alt_reads: u32,
@@ -95,6 +96,8 @@ struct Sample { path: String, role: &'static str, name: String, gvcfs: Vec<Strin
                 /// the sample's reads: for htslib (with ##idx##) and for scantk combine; the --cells-file/--bulks-file
                 /// override, if any (None: the CREV's reads.cram)
                 reads_hts: String, reads_url: String, reads_override: Option<String>,
+                /// the scheme of the CREV the reads come from (K, W0, W; "file" for a CRAM or BAM path)
+                reads_scheme: String,
                 /// contigs with a depth track (depth/CHROM.u16.gz, made by crev make and pack); None: no tracks
                 depth: Option<HashSet<String>> }
 
@@ -136,7 +139,9 @@ fn open_sample(spec: &Spec, role: &'static str) -> R<Sample> {
         .cloned().collect();
     gvcfs.sort();
     if gvcfs.is_empty() { return Err(format!("{}: no indexed GVCF under hc/ (made by scantk pack, or scantk bulk for a bulk)", path)); }
-    let evidence = if have.contains("evidence.tsv.gz") && have.contains("evidence.tsv.gz.tbi") { Some("evidence.tsv.gz".to_string()) } else { None };
+    // a bulk's evidence table (a bulk CREV from scantk pack has one) is not used: the bulk is counted from its GVCF
+    // and reads as before bulks were packed (crev make CREVs had none), so packing the bulk changes no output
+    let evidence = if role != "bulk" && have.contains("evidence.tsv.gz") && have.contains("evidence.tsv.gz.tbi") { Some("evidence.tsv.gz".to_string()) } else { None };
     if role == "cell" && evidence.is_none() { return Err(format!("{}: no evidence.tsv.gz: a cell's CREV must come from scantk pack", path)); }
     let mut name: Option<String> = None;
     for g in &gvcfs {
@@ -154,7 +159,47 @@ fn open_sample(spec: &Spec, role: &'static str) -> R<Sample> {
         .filter_map(|m| m.strip_prefix("depth/").and_then(|c| c.strip_suffix(".u16.gz")))
         .filter(|c| have.contains(format!("depth/{}.u16.gz.gzi", c).as_str())).map(|c| c.to_string()).collect();
     let depth = if tracks.is_empty() { None } else { Some(tracks) };
-    Ok(Sample { path: path.into(), role, name, gvcfs, evidence, size, manifest_sha, depth, reads_hts, reads_url, reads_override: spec.reads.clone() })
+    let reads_scheme = match spec.reads.as_deref() {
+        None => crev_scheme(path)?,
+        Some(r) if r.starts_with("crev:") => crev_scheme(r[5..].split_once("!/").map(|x| x.0).unwrap_or(&r[5..]))?,
+        Some(_) => "file".to_string(),
+    };
+    Ok(Sample { path: path.into(), role, name, gvcfs, evidence, size, manifest_sha, depth, reads_hts, reads_url, reads_override: spec.reads.clone(),
+                reads_scheme })
+}
+
+/// A CREV's base-quality scheme, from its manifest ("scheme"; CREVs from before the field are K).
+fn crev_scheme(path: &str) -> R<String> {
+    let m = String::from_utf8_lossy(&zip_read(path, "manifest.json")?).into_owned();
+    let Some(i) = m.find("\"scheme\"") else { return Ok("K".into()) };
+    let rest = &m[i + 8..];
+    let v = rest.split('"').nth(1).ok_or_else(|| format!("{}: cannot read the manifest's scheme", path))?;
+    Ok(v.to_string())
+}
+
+/// The sample's GVCFs have a record at the region's first and last positions (BP_RESOLUTION GVCFs have one
+/// at every position, so a GVCF made for part of the chromosome, by scantk hc -L or scantk bulk -L, may not).
+fn covers(s: &Sample, reg: &Region) -> R<()> {
+    for pos in [reg.start, reg.end] {
+        let mut found = false;
+        for g in &s.gvcfs {
+            let mut t = Tbx::open(&indexed_url(&s.path, g))?;
+            if !t.query(&format!("{}:{}-{}", reg.chrom, pos, pos))? { continue; }
+            while let Some(l) = t.next()? {
+                let mut f = l.split(|&b| b == b'\t');
+                f.next();
+                if f.next().and_then(|x| std::str::from_utf8(x).ok()).and_then(|x| x.parse::<u32>().ok()) == Some(pos) { found = true; break; }
+            }
+            if found { break; }
+        }
+        if !found {
+            return Err(format!("{} ({}): its GVCF has no record at {}:{}, so it does not cover the region {}:{}-{}. It was \
+                                made for part of {} (scantk hc -L or scantk bulk -L; scantk pack warned and recorded its \
+                                coverage). Give regions inside what every sample covers.",
+                               s.name, s.path, reg.chrom, pos, reg.chrom, reg.start, reg.end, reg.chrom));
+        }
+    }
+    Ok(())
 }
 
 /// The reference around the region: base(pos) for pos in [beg, beg + len).
@@ -348,17 +393,34 @@ fn has_real_alt(line: &[u8]) -> bool {
 /// reference block's 0/0 only when GQ > 0 (GenotypeGVCFs no-calls GQ 0 blocks), else NA.
 struct PosInfo { dp: u32, dp1: u32, refc: u32, ref1: u32, nonref: u32, nonref1: u32, anyalt: u32, rate: f64, gt: u32 }
 
-/// Pass 2: the sample's GVCF records at the given positions.
-fn pass2(s: &Sample, q: &Region, positions: &HashSet<u32>, seq: &Seq, model: Option<&Model>) -> R<HashMap<u32, PosInfo>> {
+/// Pass 2: the sample's GVCF records at the given positions, and (for the joint SNV QUAL) the
+/// records' genotype likelihoods at those positions: a record at the position, or a longer record
+/// naming an SNV there (HaplotypeCaller writes an SNV next to an indel as e.g. CA>AA).
+fn pass2(s: &Sample, q: &Region, positions: &HashSet<u32>, seq: &Seq, model: Option<&Model>) -> R<(HashMap<u32, PosInfo>, HashMap<u32, PlRec>)> {
     let mut info = HashMap::new();
+    let mut pls: HashMap<u32, PlRec> = HashMap::new();
     for g in &s.gvcfs {
         let mut t = Tbx::open(&indexed_url(&s.path, g))?;
         if !t.query(&q.query())? { continue; }
         while let Some(line) = t.next()? {
-            let p = line.split(|&c| c == b'\t').nth(1).and_then(|x| std::str::from_utf8(x).ok()).and_then(|x| x.parse::<u32>().ok());
+            let mut fs = line.split(|&c| c == b'\t');
+            let p = fs.nth(1).and_then(|x| std::str::from_utf8(x).ok()).and_then(|x| x.parse::<u32>().ok());
             let Some(p) = p else { return Err(format!("{} {}: bad record", s.path, g)) };
-            if !positions.contains(&p) || info.contains_key(&p) { continue; }
+            let long_ref = fs.nth(1).map(|x| x.len() > 1).unwrap_or(false);
+            if !positions.contains(&p) && !long_ref { continue; }
             let r = gvcf::parse(line).map_err(|e| format!("{} {}: {}", s.path, g, e))?;
+            let nonref = r.alts.iter().position(|a| *a == "<NON_REF>").map(|i| i + 1);
+            if positions.contains(&p) && !pls.contains_key(&p) {
+                pls.insert(p, PlRec { snv: vec![], nonref, pl: r.pl.clone() });
+            }
+            for (i, a) in r.alts.iter().enumerate() {
+                if !is_real(a) { continue; }
+                let k = normalize(p, r.refa, a);
+                if gvcf::muttype(&k) != "snv" || !positions.contains(&k.pos) { continue; }
+                let e = pls.entry(k.pos).or_insert_with(|| PlRec { snv: vec![], nonref, pl: r.pl.clone() });
+                if e.pl == r.pl && !e.snv.iter().any(|(b, _)| *b == k.alt.as_bytes()[0]) { e.snv.push((k.alt.as_bytes()[0], i + 1)); }
+            }
+            if !positions.contains(&p) || info.contains_key(&p) { continue; }
             let nr = r.alts.iter().position(|a| *a == "<NON_REF>").map(|i| i + 1);
             let at = |v: &Vec<i32>, j: Option<usize>| j.and_then(|j| v.get(j).copied()).unwrap_or(-1);
             let anyalt: u32 = r.ad.iter().skip(1).map(|&x| if x > 0 { x as u32 } else { 0 }).sum();
@@ -373,7 +435,7 @@ fn pass2(s: &Sample, q: &Region, positions: &HashSet<u32>, seq: &Seq, model: Opt
             });
         }
     }
-    Ok(info)
+    Ok((info, pls))
 }
 
 /// Runs f(i) for i in 0..n on up to `threads` threads; results in order.
@@ -419,9 +481,28 @@ pub fn run(o: &Opts) -> R<()> {
     drop(fa);
 
     let specs: Vec<(&Spec, &'static str)> = o.bulks.iter().map(|p| (p, "bulk")).chain(o.cells.iter().map(|p| (p, "cell"))).collect();
-    let samples: Vec<Sample> = par_map(specs.len(), o.threads, |i| open_sample(specs[i].0, specs[i].1)).into_iter().collect::<R<_>>()?;
+    let mut samples: Vec<Sample> = par_map(specs.len(), o.threads, |i| open_sample(specs[i].0, specs[i].1)).into_iter().collect::<R<_>>()?;
+    // --panel-sample: another donor's sample, only counted at the run's catalog sites (role "panel"): it adds no
+    // catalog allele, is not in the sharing test, the cells' counts or the 1-read filter, never assembles in
+    // combine, and is not in the SNV QUAL gate
+    for s in samples.iter_mut() { if s.role == "cell" && o.panel.contains(&s.name) { s.role = "panel"; } }
+    for n in &o.panel {
+        if !samples.iter().any(|s| s.name == *n && s.role == "panel") { return Err(format!("--panel-sample {}: no such cell", n)); }
+    }
+    // the run's own samples (bulks, cells) are read losslessly: their CRAM or BAM, or a K CREV; W and W0 CREVs
+    // (binned base qualities, the long-term copy) are only for --panel-sample samples
+    for s in &samples {
+        if s.role != "panel" && s.reads_scheme != "file" && s.reads_scheme != "K" {
+            return Err(format!("{}: the reads of {} {} are in a {} CREV (binned base qualities), which only --panel-sample \
+                samples may use: give its CRAM or BAM as the second column of {} (CREV<TAB>READS)",
+                s.reads_override.as_deref().unwrap_or(&s.path), s.role, s.name, s.reads_scheme,
+                if s.role == "bulk" { "--bulks-file" } else { "--cells-file" }));
+        }
+    }
     let mut seen = HashSet::new();
     for s in &samples { if !seen.insert(s.name.clone()) { return Err(format!("two samples are named {} (the second: {})", s.name, s.path)); } }
+    // every sample's GVCF must cover the region (a GVCF made for part of a chromosome may not)
+    for r in par_map(samples.len(), o.threads, |i| covers(&samples[i], &reg)) { r?; }
     let models: Vec<Option<Model>> = par_map(samples.len(), o.threads, |i| -> R<Option<Model>> {
         if samples[i].role == "cell" { Model::load(&samples[i].path).map(Some) } else { Ok(None) }
     }).into_iter().collect::<R<_>>()?;
@@ -452,6 +533,7 @@ pub fn run(o: &Opts) -> R<()> {
 
     let mut catalog: BTreeMap<Key, [bool; 4]> = BTreeMap::new();   // source: cell GVCF, bulk GVCF, shared, reassembly
     for (s, (named, _, _)) in samples.iter().zip(&p1) {
+        if s.role == "panel" { continue; }
         for k in named.keys() { catalog.entry(k.clone()).or_insert([false; 4])[if s.role == "cell" { 0 } else { 1 }] = true; }
     }
     // the bulks' variant sites, +-10 bp: left out of the calibration sample (as of the noise table)
@@ -478,8 +560,9 @@ pub fn run(o: &Opts) -> R<()> {
     for &p in &screened { if p > 1 { positions.insert(p - 1); } }
 
     // Pass 2: each sample at those positions.
-    let p2: Vec<HashMap<u32, PosInfo>> = par_map(samples.len(), o.threads, |i| pass2(&samples[i], &q, &positions, &seq, models[i].as_ref()))
-        .into_iter().collect::<R<_>>()?;
+    let (p2, pls): (Vec<HashMap<u32, PosInfo>>, Vec<HashMap<u32, PlRec>>) =
+        par_map(samples.len(), o.threads, |i| pass2(&samples[i], &q, &positions, &seq, models[i].as_ref()))
+        .into_iter().collect::<R<Vec<_>>>()?.into_iter().unzip();
     let mut tests: HashMap<u32, Test> = HashMap::new();
     for &pos in &tested {
         let mut ps = Vec::with_capacity(ncells);
@@ -503,7 +586,10 @@ pub fn run(o: &Opts) -> R<()> {
     // Gains and near misses, at screened positions the GVCF calls do not already explain: a
     // called site's position and reference span (an indel's anchor and its deleted bases), +1.
     let mut covered: HashSet<u32> = HashSet::new();
-    for (_, _, spans) in &p1 { for &(a, b) in spans { for p in a..=b { covered.insert(p); } } }
+    for (s, (_, _, spans)) in samples.iter().zip(&p1) {
+        if s.role == "panel" { continue; }
+        for &(a, b) in spans { for p in a..=b { covered.insert(p); } }
+    }
     let mut nearmiss: Vec<String> = Vec::new();
     let (mut n_gain_pos, mut n_gain_sites, mut n_noallele) = (0usize, 0usize, 0usize);
     for &pos in &screened {
@@ -535,20 +621,57 @@ pub fn run(o: &Opts) -> R<()> {
     }
     // C4: joint reassembly with every sample (scantk combine); alleles only it finds join the catalog
     let rdir = format!("{}.reassembly.d", o.out);
+    let mut superseded = 0usize;
     let rea = if o.reassembly != "none" {
         let _ = std::fs::remove_dir_all(&rdir);
         std::fs::create_dir_all(&rdir).map_err(|e| format!("{}: {}", rdir, e))?;
         let inputs: Vec<reassembly::Input> = samples.iter().map(|s| reassembly::Input { name: &s.name, crev: &s.path, reads: &s.reads_url, gvcfs: &s.gvcfs }).collect();
         let always: Vec<String> = samples.iter().filter(|s| s.role == "bulk").map(|s| s.name.clone()).collect();
+        // the sharing test's indel gains (no GVCF names them): scored by combine like GVCF alleles, so the
+        // bulk and the cells are counted against the same haplotypes (a pileup allele can be HaplotypeCaller's
+        // allele placed elsewhere in a repeat; ireads-experiments.md section 33)
+        let extra: Vec<(u32, String, String)> = catalog.iter()
+            .filter(|(k, src)| src[2] && !src[0] && !src[1] && gvcf::muttype(k) == "indel")
+            .map(|(k, _)| (k.pos, k.refa.clone(), k.alt.clone())).collect();
         let r = reassembly::run(&reassembly::Cfg { java_options: o.combine_java.clone(), pad: 1000,
             dbsnp: o.dbsnp.clone().ok_or("--reassembly needs --dbsnp (scantk combine's rescoring)")?,
-            mode: o.reassembly.clone(), events_dir: o.events_dir.clone(), always }, &o.reference, &reg.chrom,
+            mode: o.reassembly.clone(), events_dir: o.events_dir.clone(), panel: o.panel.clone(), always, extra, min_alt: o.min_cell_alt_reads }, &o.reference, &reg.chrom,
                                 reg.start, reg.end, clen, &inputs, &rdir, o.threads);
-        if r.is_err() { let _ = std::fs::remove_dir_all(&rdir); }
+        if r.is_err() {
+            // keep combine's logs (the exception is above the tail quoted in the error) before removing the work dir
+            for (src, dst) in [("combine.log", "combine.log"), ("round1/combine.log", "round1.combine.log")] {
+                let _ = std::fs::copy(format!("{}/{}", rdir, src), format!("{}.failed.{}", o.out, dst));
+            }
+            let _ = std::fs::remove_dir_all(&rdir);
+        }
         let r = r?;
+        // inside combine's indel intervals its calls supersede: alleles it does not emit there (GVCF or
+        // sharing-test) leave the catalog, so no event is counted twice in two representations
+        let before = catalog.len();
+        catalog.retain(|k, _| !r.inside(k.pos) || r.counts.contains_key(k));
+        superseded = before - catalog.len();
         for k in r.counts.keys() { if reg.has(k.pos) { catalog.entry(k.clone()).or_insert([false; 4])[3] = true; } }
         Some(r)
     } else { None };
+    // C5: the joint SNV QUAL (qual.rs; ireads-experiments.md section 39). Outside combine's indel intervals,
+    // an SNV allele stays only at QUAL >= 30 over the run samples (bulks and run cells, not --panel-sample
+    // cells), as classic SCAN2's joint HaplotypeCaller (QUAL from the samples' GVCF genotype likelihoods, as
+    // GenotypeGVCFs: no assembly). Inside the intervals combine's own QUAL >= 30 already applies.
+    let mut quals: HashMap<Key, f64> = HashMap::new();
+    let run_idx: Vec<usize> = (0..samples.len()).filter(|&i| !o.panel.contains(&samples[i].name)).collect();
+    let mut by_pos: BTreeMap<u32, Vec<Key>> = BTreeMap::new();
+    for k in catalog.keys() {
+        if gvcf::muttype(k) == "snv" && !rea.as_ref().map(|r| r.inside(k.pos)).unwrap_or(false) { by_pos.entry(k.pos).or_default().push(k.clone()); }
+    }
+    for (pos, ks) in &by_pos {
+        let alts: Vec<u8> = ks.iter().map(|k| k.alt.as_bytes()[0]).collect();
+        let gls: Vec<Vec<f64>> = run_idx.iter().filter_map(|&i| qual::sample_gl(pls[i].get(pos), &alts)).collect();
+        let qv = if gls.is_empty() { vec![0.0; alts.len()] } else { qual::allele_quals(&gls, alts.len() + 1) };
+        for (k, v) in ks.iter().zip(qv) { quals.insert(k.clone(), v); }
+    }
+    let snv_scored = quals.len();
+    catalog.retain(|k, _| quals.get(k).map(|&v| v >= qual::MIN_QUAL).unwrap_or(true));
+    let snv_dropped = snv_scored - quals.values().filter(|&&v| v >= qual::MIN_QUAL).count();
     let keys: Vec<Key> = catalog.keys().cloned().collect();
     let n0 = keys.len();
     let sha0 = keys_sha(keys.iter().map(|k| (reg.chrom.as_str(), k.pos, k.refa.as_str(), k.alt.as_str())));
@@ -688,8 +811,9 @@ pub fn run(o: &Opts) -> R<()> {
         for (j, (k, src)) in catalog.iter().enumerate() {
             if !keep[j] { continue; }
             let s: Vec<&str> = ["gvcf", "bulk", "shared", "reassembly"].iter().zip(src).filter(|(_, &b)| b).map(|(x, _)| *x).collect();
-            sites.write(format!("{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t.\n", reg.chrom, k.pos, k.refa, k.alt, gvcf::muttype(k),
-                                s.join(","), cov[j], calt[j], atot[j], fmt_p(share_p(k))).as_bytes())?;
+            let sq = quals.get(k).map(|v| format!("{:.2}", v)).unwrap_or_else(|| ".".into());
+            sites.write(format!("{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t.\t{}\n", reg.chrom, k.pos, k.refa, k.alt, gvcf::muttype(k),
+                                s.join(","), cov[j], calt[j], atot[j], fmt_p(share_p(k)), sq).as_bytes())?;
         }
         sites.finish()?;
         for (smp, h) in samples.iter().zip(&depth) {
@@ -721,6 +845,9 @@ pub fn run(o: &Opts) -> R<()> {
             ])).collect())),
             ("stages", J::obj(vec![
                 ("catalog", J::s("gvcf union + sharing test")),
+                ("snv_qual", J::obj(vec![
+                    ("rule", J::s("outside combine's indel intervals an SNV allele stays only at joint QUAL >= 30 over the run samples (bulks, run cells; not --panel-sample), from their GVCF genotype likelihoods as GenotypeGVCFs (a sample without the allele: its <NON_REF> likelihoods), GATK 4.7.0.0's AlleleFrequencyCalculator (heterozygosity 0.001, sd 0.01); column snv_qual")),
+                    ("scored", J::n(snv_scored as u64)), ("dropped", J::n(snv_dropped as u64))])),
                 ("min_cell_alt_reads", J::obj(vec![("min", J::n(o.min_cell_alt_reads as u64)),
                     ("rule", J::s("sites where no cell has this many alt reads (MAPQ 60, final counts) are dropped unless the bulk's GVCF names the allele")),
                     ("catalog_sites", J::n(n0 as u64)), ("dropped", J::n(dropped as u64))])),
@@ -738,6 +865,12 @@ pub fn run(o: &Opts) -> R<()> {
                         ("what", J::s("src 4, gt: scantk combine (GATK HaplotypeCaller engine) over the region; AD at MAPQ 60, AD_MMQ1 at MAPQ >= 1; gt 1 0/0, 2 het, 3 hom alt")), ("mode", J::s(&o.reassembly)),
                         ("command", J::s(&r.command)), ("records", J::n(r.records as u64)), ("seconds", J::Num(r.seconds)),
                         ("log", J::s("reassembly/combine.log")),
+                        ("indel_intervals", J::n(r.intervals.len() as u64)),
+                        ("superseded", J::s(&format!("{} catalog alleles inside the indel intervals that combine did not emit, removed", superseded))),
+                        ("forced", match &r.round1 {
+                            Some((n, k, c, t)) => J::obj(vec![("what", J::s("the sharing test's indel gains, forced; round 1 (around them only) keeps those with >= min_cell_alt_reads MAPQ 60 alt reads in some cell, round 2 (the output) forces the survivors")),
+                                ("alleles", J::n(*n as u64)), ("survivors", J::n(*k as u64)), ("round1_command", J::s(c)), ("round1_seconds", J::Num(*t))]),
+                            None => J::Null }),
                         ("locus_metrics", J::s("reassembly/locus_metrics.tsv: one row per union allele, what activity, assembly and PairHMM scoring used and got"))]),
                     None => J::Null }), ("panel", J::Null),
                 ("nearmiss", J::obj(vec![("rows", J::n(nearmiss.len() as u64))])),

@@ -79,7 +79,9 @@ for s in sys.argv[1:]:
                               (s + '.W0.crev', False, 'W0'), (s + '.W.crev', False, 'W')):
         with zipfile.ZipFile(f) as z:
             names = z.namelist()
-            if names != ['manifest.json', 'reads.cram.crai', 'reads.cram']:
+            # crev make also writes depth/CHROM.u16.gz(.gzi) (the MAPQ 60 depth track)
+            if [n for n in names if not n.startswith('depth/')] != ['manifest.json', 'reads.cram.crai', 'reads.cram'] \
+                    or not any(n.endswith('.u16.gz') for n in names):
                 print('  %s: members %s' % (f, names)); ok = False
             for i in z.infolist():
                 if i.compress_type != zipfile.ZIP_STORED:

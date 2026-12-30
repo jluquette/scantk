@@ -14,6 +14,8 @@ pub struct Rec<'a> {
     /// GT as written ("" when absent) and GQ (-1 when missing)
     pub gt: &'a str,
     pub gq: i32,
+    /// PL as written (-1 for a missing value; empty when absent)
+    pub pl: Vec<i32>,
 }
 
 fn int(s: &str) -> i32 { s.parse::<i32>().unwrap_or(-1) }
@@ -31,7 +33,7 @@ pub fn parse(line: &[u8]) -> R<Rec<'_>> {
         pos, refa: f[3], alts: f[4].split(',').collect(),
         ad: list("AD"), ad1: list("AD_MMQ1"),
         dp: get("DP").map(int).unwrap_or(-1), dp1: get("DP_MMQ1").map(int).unwrap_or(-1),
-        gt: get("GT").unwrap_or(""), gq: get("GQ").map(int).unwrap_or(-1),
+        gt: get("GT").unwrap_or(""), gq: get("GQ").map(int).unwrap_or(-1), pl: list("PL"),
     })
 }
 
@@ -104,6 +106,7 @@ mod tests {
         assert_eq!((r.pos, r.ad.clone(), r.ad1.clone(), r.dp, r.dp1), (100, vec![5, 3, 0], vec![6, 3, 0], 8, 9));
         assert_eq!(r.alts, vec!["T", "<NON_REF>"]);
         assert_eq!((r.gt, r.gq), ("0/1", 40));
+        assert_eq!(r.pl, vec![1, 2, 3]);
     }
     #[test]
     fn gtx() {

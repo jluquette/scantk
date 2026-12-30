@@ -327,6 +327,34 @@ public final class ScantkCombine extends GATKTool {
     public int minCellAltReads = 0;
     private long locusDropped = 0, droppedSitesSkipped = 0;
 
+    @Argument(fullName = "extra-alleles",
+              doc = "A sites VCF of alleles no GVCF names (collate's sharing-test gains, found by pileup) to treat as "
+                    + "union alleles: the same filters, rescoring and indel intervals as GVCF alleles, and force-genotyped "
+                    + "in the indel stage (emitted whatever their QUAL), so that every sample is counted against the same "
+                    + "haplotypes there", optional = true)
+    public String extraAlleles = null;
+    /** --extra-alleles by position: {REF, ALT} pairs */
+    private TreeMap<Integer, List<String[]>> extra = null;
+    private FeatureInput<VariantContext> extraInput = null;
+    private long extraAdded = 0;
+
+    @Argument(fullName = "indel-intervals-output",
+              doc = "Write the indel intervals (CHROM, START, END; 1-based, inclusive) to this file: inside them the "
+                    + "indel stage's calls are the only output", optional = true)
+    public String indelIntervalsOutput = null;
+
+    @Argument(fullName = "panel-sample",
+              doc = "A cross-sample panel sample (another donor's): never admitted to an indel interval's assembly for carrying "
+                    + "an allele there (see --carrier-min-alt); joint calls (QUAL, surviving alleles) come from the run samples alone "
+                    + "(ScantkPanel). May be given more than once", optional = true)
+    public List<String> panelSamples = new ArrayList<>();
+
+    @Argument(fullName = "carrier-min-alt",
+              doc = "A run cell whose GVCF calls a union allele inside an indel interval with at least this many alt reads "
+                    + "(GVCF AD) joins that interval's assembly (default 2, as the 1-read locus filter). Testing: a negative value turns carrier admission off",
+              optional = true)
+    public int carrierMinAlt = 2;
+
     @Argument(fullName = "locus-metrics",
               doc = "Write one row per union allele to this TSV: what activity, assembly and PairHMM scoring used there "
                     + "(samples, reads, haplotypes, time) and the counts it got", optional = true)
@@ -1171,6 +1199,15 @@ public final class ScantkCombine extends GATKTool {
                 }
             }
         }
+        final Map<Integer, List<String[]>> ex = extraIn(w);
+        for (final Map.Entry<Integer, List<String[]>> e : ex.entrySet()) {
+            for (final String[] ra : e.getValue()) {
+                final String longest = w.refs.get(e.getKey());
+                if (longest == null || ra[0].length() > longest.length()) {
+                    w.refs.put(e.getKey(), ra[0]);
+                }
+            }
+        }
         for (final Cell c : cells) {
             for (final Map.Entry<Integer, Cand> e : c.cands.subMap(w.iv.getStart(), true, w.iv.getEnd(), true).entrySet()) {
                 final String lr = w.refs.get(e.getKey());
@@ -1180,6 +1217,73 @@ public final class ScantkCombine extends GATKTool {
                 }
             }
         }
+        // --extra-alleles: union alleles like the GVCFs' (no cell's GVCF holds them, so every cell whose reads show
+        // one lacks it; the filters below apply as to any allele)
+        for (final Map.Entry<Integer, List<String[]>> e : ex.entrySet()) {
+            final String lr = w.refs.get(e.getKey());
+            final TreeSet<String> u = w.union.computeIfAbsent(e.getKey(), k -> new TreeSet<>());
+            for (final String[] ra : e.getValue()) {
+                if (lr.startsWith(ra[0]) && u.add(ra[1] + lr.substring(ra[0].length()))) {
+                    extraAdded++;
+                }
+            }
+        }
+    }
+
+    /** The --extra-alleles inside w's interval (empty without the option); loaded on first use. */
+    private Map<Integer, List<String[]>> extraIn(final Work w) {
+        if (extraAlleles == null) {
+            return Collections.emptyMap();
+        }
+        if (extra == null) {
+            extra = new TreeMap<>();
+            try {
+                for (final String l : java.nio.file.Files.readAllLines(java.nio.file.Paths.get(extraAlleles))) {
+                    if (l.isEmpty() || l.startsWith("#")) {
+                        continue;
+                    }
+                    final String[] f = l.split("\t");
+                    if (f.length < 5) {
+                        throw new UserException.BadInput("--extra-alleles: a record with " + f.length + " columns: " + l);
+                    }
+                    for (final String alt : f[4].split(",")) {
+                        extra.computeIfAbsent(Integer.parseInt(f[1]), k -> new ArrayList<>()).add(new String[] {f[3], alt});
+                    }
+                }
+            } catch (final java.io.IOException ex) {
+                throw new UserException.CouldNotReadInputFile(extraAlleles, ex);
+            }
+            logger.info("--extra-alleles: " + extra.values().stream().mapToInt(List::size).sum() + " alleles at "
+                    + extra.size() + " positions");
+        }
+        return extra.subMap(w.iv.getStart(), true, w.iv.getEnd(), true);
+    }
+
+    /** Is vc at an --extra-alleles position (forced, emitted whatever its QUAL)? */
+    private boolean extraAt(final VariantContext vc) {
+        return extra != null && !extra.subMap(vc.getStart(), true, vc.getEnd(), true).isEmpty();
+    }
+
+    /** The indel stage's HaplotypeCaller arguments, with --extra-alleles as given alleles. */
+    private HcArgs indelHcArgs() {
+        final HcArgs a = parseHcArgs(indelHcExtra());
+        if (extraAlleles != null) {
+            if (extraInput == null) {
+                // a plain VCF: index it (GATK queries given alleles by interval)
+                final File vf = new File(extraAlleles), ix = new File(extraAlleles + ".idx");
+                try {
+                    htsjdk.tribble.index.IndexFactory.createDynamicIndex(vf, new htsjdk.variant.vcf.VCFCodec()).write(ix);
+                } catch (final IOException ex) {
+                    throw new UserException.CouldNotCreateOutputFile(ix, ex);
+                }
+                @SuppressWarnings("unchecked")
+                final FeatureInput<VariantContext> fi = (FeatureInput<VariantContext>)
+                        addFeatureInputsAfterInitialization(extraAlleles, "extra_alleles", VariantContext.class, 0);
+                extraInput = fi;
+            }
+            a.hc.alleles = extraInput;
+        }
+        return a;
     }
 
     // ---- stage 2: pileup of all cells' W reads at the candidates
@@ -1459,9 +1563,39 @@ public final class ScantkCombine extends GATKTool {
                     keep.add(c.sample);
                 }
             }
+            // a run cell whose GVCF calls a union allele inside the interval (>= --carrier-min-alt alt reads) assembles
+            // too: the indel stage's calls replace every other source there, so its allele must reach the assembly
+            if (carrierMinAlt >= 0) {
+                for (final Map.Entry<Integer, TreeSet<String>> e : w.union.subMap(x.getStart(), true, x.getEnd(), true).entrySet()) {
+                    final String lr = w.refs.get(e.getKey());
+                    for (final Cell c : cells) {
+                        if (!keep.contains(c.sample) && !panelSamples.contains(c.sample)
+                                && e.getValue().stream().anyMatch(a -> heldAd(c, e.getKey(), lr, a) >= carrierMinAlt)) {
+                            keep.add(c.sample);
+                            carriersAdded++;
+                        }
+                    }
+                }
+            }
             w.screen.add(keep);
         }
         return new int[] {before, after};
+    }
+
+    private long carriersAdded = 0;
+
+    /** The cell's GVCF AD for union allele a at p (-1 if its GVCF does not call it). */
+    private static int heldAd(final Cell c, final int p, final String lr, final String a) {
+        final Cand k = c.cands.get(p);
+        if (k == null) {
+            return -1;
+        }
+        for (int i = 0; i < k.alts.size(); i++) {
+            if ((k.alts.get(i) + lr.substring(k.ref.length())).equals(a)) {
+                return i < k.ads.size() ? k.ads.get(i) : 0;
+            }
+        }
+        return -1;
     }
 
     private static boolean holds(final Cell c, final int p, final String lr, final String a) {
@@ -2471,7 +2605,7 @@ public final class ScantkCombine extends GATKTool {
                         }
                     }
                 }
-                if (vc.getPhredScaledQual() >= indelMinQual && w.insideIndel(vc.getStart())) {
+                if ((vc.getPhredScaledQual() >= indelMinQual || extraAt(vc)) && w.insideIndel(vc.getStart())) {
                     final VariantContextBuilder b = new VariantContextBuilder(
                             screened.isEmpty() ? vc : homRefFromGvcf(vc, screened, cursors));
                     if (!seen.isEmpty()) {
@@ -2740,6 +2874,7 @@ public final class ScantkCombine extends GATKTool {
 
     @Override
     public void traverse() {
+        org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkPanel.set(panelSamples);
         if (countPairsOnce) {
             org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkPairs.ON = true;
         }
@@ -2846,7 +2981,9 @@ public final class ScantkCombine extends GATKTool {
             }
             logger.info(String.format("scantk combine: union alleles %d -> %d after the read filter; lacking positions per cell %.1f; "
                     + "%d indel intervals, cells kept per interval %.2f of %d; QUAL bound dropped %d", before, after, lack / (double) cells.size(),
-                    nIndel, kept / (double) Math.max(1, nIndel), cells.size(), qualPruned));
+                    nIndel, kept / (double) Math.max(1, nIndel), cells.size(), qualPruned)
+                    + (extraAlleles == null ? "" : "; --extra-alleles added to the union " + extraAdded)
+                    + "; carrier cells added to interval assemblies " + carriersAdded);
 
             HcArgs indelArgs = null;
             final Map<String, SAMFileHeader> cellHeader = decodeOnceOn && !patchMode() && !queryPerRegion
@@ -2857,7 +2994,7 @@ public final class ScantkCombine extends GATKTool {
             }
             HcArgs onceScoreArgs = null;
             if (!noIndel && patchMode()) {
-                indelArgs = parseHcArgs(indelHcExtra());
+                indelArgs = indelHcArgs();
                 indelEngine = engine(indelArgs, all.getHeader());
                 for (final Work w : works) {
                     indels(w, indelEngine, indelArgs, all, cells);
@@ -2917,7 +3054,7 @@ public final class ScantkCombine extends GATKTool {
             }
             if (once) {
                 if (!noIndel) {
-                    indelArgs = parseHcArgs(indelHcExtra());
+                    indelArgs = indelHcArgs();
                     indelEngine = engine(indelArgs, all.getHeader());
                 }
                 decodeOnce(works, cells, all, onceScoreArgs, cellHeader, indelArgs, indelEngine);
@@ -2945,7 +3082,7 @@ public final class ScantkCombine extends GATKTool {
                     works.forEach(w -> w.indelIntervals.clear());
                 }
             } else if (!noIndel && !patchMode()) {
-                indelArgs = parseHcArgs(indelHcExtra());
+                indelArgs = indelHcArgs();
                 indelEngine = engine(indelArgs, all.getHeader());
                 for (final Work w : works) {
                     indels(w, indelEngine, indelArgs, all, cells);
@@ -2980,6 +3117,17 @@ public final class ScantkCombine extends GATKTool {
         if (screenRefGq > 0) {
             lines.add(new htsjdk.variant.vcf.VCFFormatHeaderLine(SCREENED, 1, htsjdk.variant.vcf.VCFHeaderLineType.Integer,
                     "scantk combine: 1 if --screen-ref-gq took this genotype from the GVCF reference record (not scored)"));
+        }
+        if (indelIntervalsOutput != null) {
+            try (java.io.PrintWriter pw = new java.io.PrintWriter(indelIntervalsOutput)) {
+                for (final Work w : works) {
+                    for (final SimpleInterval x : w.indelIntervals) {
+                        pw.printf("%s\t%d\t%d%n", x.getContig(), x.getStart(), x.getEnd());
+                    }
+                }
+            } catch (final java.io.IOException ex) {
+                throw new UserException.CouldNotCreateOutputFile(indelIntervalsOutput, ex);
+            }
         }
         VariantContextWriter writer = createVCFWriter(outputFile);
         writer = engine.setupVCFWriter(lines, keepCombined, dbsnp, writer);

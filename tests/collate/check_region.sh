@@ -1,7 +1,10 @@
 #!/bin/bash
 # Checks a collate region file against its samples' GVCFs, independently of scantk collate:
-#   - the site catalog is the union of the non-reference alleles the GVCFs call in the region
-#     (alleles normalized: common suffix, then common prefix, trimmed);
+#   - the GVCF-named part of the site catalog is the union of the non-reference alleles the GVCFs call in
+#     the region (alleles normalized: common suffix, then common prefix, trimmed), less exactly as many
+#     alleles as collate's manifest says its two site filters dropped (stages.snv_qual.dropped, the joint
+#     SNV QUAL gate, and stages.min_cell_alt_reads.dropped, the 1-read locus filter): no allele outside the
+#     union, and the number missing equals the two counts' sum;
 #   - every count a sample's GVCF names (DP, DP_MMQ1, AD and AD_MMQ1 of ref and allele) is in the
 #     sample's block, unchanged, with src 1.
 # usage: check_region.sh REGION.collate CHROM START END NAME=GVCF [NAME=GVCF ...]
@@ -45,6 +48,13 @@ for spec in "$@"; do
     [ "$bad" -eq 0 ] || { echo "check_region: $bad of $name's GVCF-named counts differ from its GVCF"; exit 1; }
     checked=$((checked + $(wc -l < "$W/named.$name")))
 done
-cmp -s <(sort -u "$W/union" | sort -k1,1n -k2,2 -k3,3) <(sort -k1,1n -k2,2 -k3,3 "$W/called") \
-    || { echo "check_region: the site catalog is not the union of the GVCFs' non-reference alleles"; exit 1; }
-echo "check_region: OK ($(wc -l < "$W/called") of $(wc -l < "$W/sites") sites from GVCFs = union of the GVCFs' alleles; $checked GVCF-named counts equal)"
+sort -u "$W/union" > "$W/union.s"; sort -u "$W/called" > "$W/called.s"
+extra=$(comm -13 "$W/union.s" "$W/called.s" | wc -l)
+[ "$extra" -eq 0 ] || { echo "check_region: $extra GVCF-named catalog alleles are not in the GVCFs' union"; comm -13 "$W/union.s" "$W/called.s" | head -5; exit 1; }
+missing=$(comm -23 "$W/union.s" "$W/called.s" | wc -l)
+man=$(unzip -p "$cf" manifest.json)
+dropped() { printf '%s' "$man" | tr -d '\n' | grep -o "\"$1\": *{[^}]*}" | grep -o '"dropped": *[0-9]*' | grep -o '[0-9]*$' || echo 0; }
+dq=$(dropped snv_qual); d1=$(dropped min_cell_alt_reads)
+[ "$missing" -eq $((dq + d1)) ] \
+    || { echo "check_region: $missing GVCF alleles are not in the catalog, but collate reports dropping $dq (SNV QUAL) + $d1 (1-read filter)"; exit 1; }
+echo "check_region: OK ($(wc -l < "$W/called.s") of $(wc -l < "$W/sites") sites from GVCFs = union of the GVCFs' alleles less $missing dropped ($dq SNV QUAL, $d1 1-read filter); $checked GVCF-named counts equal)"

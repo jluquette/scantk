@@ -9,13 +9,15 @@
 #   - a cell GVCF missing the chromosome's end is refused, naming the first missing position;
 #   - --partial accepts it;
 #   - -r mini:1-20000 warns that the region is part of a chromosome;
-#   - scantk rough end to end: a bulk CREV holding what scantk bulk would add (its GVCF, the phased
-#     table, its CIGAR counts at the hSNPs), then rough on the cell's whole GVCF and on the GVCF in
-#     two parts; the cell's CREV gets its members; a truncated GVCF is refused.
+#   - scantk bulk from a ghost CREV (no BAM): GVCF records equal scantk hc on the BAM; -I refused
+#   - scantk bulk --gvcf: exactly its members (GVCF, genotyped and forced sites); scantk hc --bulk;
+#     then scantk pack and scantk collate on that bulk CREV.
 # Needs samtools, bgzip and tabix on PATH, and `make` run first. Exits 1 on failure.
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
+export SCANTK=$ROOT/bin/scantk   # the tests/collate helpers run this (a shell may set SCANTK to something else)
+unset SCANTK_PRESET SCANTK_PRESET_SHA   # run exactly what the tests say
 DATA=$ROOT/tests/data/na12878
 OUT=${1:-$ROOT/build/hc-sites}
 rm -rf "$OUT" && mkdir -p "$OUT"
@@ -72,19 +74,63 @@ $T hc-sites -c cell.g.vcf.gz -b bulk.g.vcf.gz -p phased.tsv.gz -r mini:1-20000 -
     || { cat sub.err; fail "sub-chromosome region refused"; }
 grep -q "WARNING: mini:1-20000 is part of a chromosome" sub.err || fail "no warning for a sub-chromosome region"
 
-# scantk rough, end to end
+# the bulk's CREV, then scantk bulk on it
 for s in bulk cell; do "$ROOT/bin/scantk" crev make -T ref.fa -o $s.crev $s.bam > crev_$s.log 2>&1 || fail "crev make $s"; done
-$T count-cigars -T ref.fa bulk.bam phased.tsv.gz bulk_cigars.tsv
-bgzip -c bulk_cigars.tsv > bulk_cigars.tsv.gz && tabix -s 1 -b 2 -e 2 -S 1 bulk_cigars.tsv.gz
-"$ROOT/bin/scantk" crev add bulk.crev hc/mini.g.vcf.gz=bulk.g.vcf.gz hc/mini.g.vcf.gz.tbi=bulk.g.vcf.gz.tbi \
-    bulk/mini.phased.tsv.gz=phased.tsv.gz bulk/mini.phased.tsv.gz.tbi=phased.tsv.gz.tbi \
-    bulk/mini.cigars.tsv.gz=bulk_cigars.tsv.gz bulk/mini.cigars.tsv.gz.tbi=bulk_cigars.tsv.gz.tbi
-# scantk hc --bulk: the bulk's non-reference sites (as scantk bulk writes them) forced into the cell
-"$ROOT/bin/scantk" gatk GenotypeGVCFs --java-options "-Xmx1g" -R ref.fa -V bulk.g.vcf.gz -O bulk.geno.vcf.gz > geno.log 2>&1 \
-    || { tail -20 geno.log >&2; fail "GenotypeGVCFs on the bulk"; }
-bcftools view --include 'GT="alt"' bulk.geno.vcf.gz | bcftools view --drop-genotypes -Oz -o forced.vcf.gz && tabix -p vcf forced.vcf.gz
-"$ROOT/bin/scantk" crev add bulk.crev bulk/mini.forced.vcf.gz=forced.vcf.gz bulk/mini.forced.vcf.gz.tbi=forced.vcf.gz.tbi \
-    bulk/mini.genotyped.vcf.gz=bulk.geno.vcf.gz bulk/mini.genotyped.vcf.gz.tbi=bulk.geno.vcf.gz.tbi
+cp bulk.crev bulk_crev_only.crev
+"$ROOT/bin/scantk" bulk -R ref.fa --crev bulk.crev -L mini --gvcf bulk.g.vcf.gz --java-options "-Xmx1g" > bulk.log 2>&1 \
+    || { tail -20 bulk.log >&2; fail "scantk bulk"; }
+bm=$(unzip -l bulk.crev | awk '$4 ~ /^(hc|bulk)\// {print $4}' | sort | tr '\n' ' ')
+[ "$bm" = "bulk/mini.forced.vcf.gz bulk/mini.forced.vcf.gz.tbi bulk/mini.genotyped.vcf.gz bulk/mini.genotyped.vcf.gz.tbi bulk/mini.interval.txt hc/mini.g.vcf.gz hc/mini.g.vcf.gz.tbi " ] \
+    || fail "scantk bulk's members: $bm"
+cmp -s <(unzip -p bulk.crev hc/mini.g.vcf.gz) bulk.g.vcf.gz || fail "scantk bulk --gvcf changed the GVCF"
+"$ROOT/bin/scantk" crev info bulk.crev > bulk.info.txt || fail "crev info on the bulk's CREV"
+for m in hc/mini.g.vcf.gz bulk/mini.genotyped.vcf.gz bulk/mini.forced.vcf.gz bulk/mini.interval.txt; do
+    grep -q "^  $m " bulk.info.txt || { cat bulk.info.txt; fail "crev info does not list $m"; }; done
+unzip -p bulk.crev bulk/mini.genotyped.vcf.gz > bulk.geno.vcf.gz && tabix -p vcf bulk.geno.vcf.gz
+unzip -p bulk.crev bulk/mini.forced.vcf.gz > forced.vcf.gz && tabix -p vcf forced.vcf.gz
+[ "$(bcftools view -H forced.vcf.gz | wc -l)" -gt 0 ] || fail "scantk bulk: no forced sites"
+[ "$(bcftools view -H forced.vcf.gz | wc -l)" -eq "$(bcftools view -H --include 'GT="alt"' bulk.geno.vcf.gz | wc -l)" ] \
+    || fail "scantk bulk: forced sites are not the genotyped non-reference sites"
+# scantk bulk on part of the chromosome: members still named by chromosome, the interval recorded;
+# scantk hc --bulk refuses a -L outside it
+cp bulk_crev_only.crev bulkpart.crev
+"$ROOT/bin/scantk" bulk -R ref.fa --crev bulkpart.crev -L mini:1-30000 --gvcf bulk.g.vcf.gz --java-options "-Xmx1g" > bulkpart.log 2>&1 \
+    || { tail -20 bulkpart.log >&2; fail "scantk bulk -L mini:1-30000"; }
+grep -q "WARNING: mini:1-30000 is part of a chromosome" bulkpart.log || fail "scantk bulk: no warning for part of a chromosome"
+[ "$(unzip -p bulkpart.crev bulk/mini.interval.txt)" = "mini:1-30000" ] || fail "scantk bulk: interval not recorded"
+unzip -l bulkpart.crev | grep -q " bulk/mini.forced.vcf.gz$" || fail "scantk bulk -L part: members not named by chromosome"
+[ "$(unzip -p bulk.crev bulk/mini.interval.txt)" = "mini" ] || fail "scantk bulk -L mini: interval not recorded"
+if "$ROOT/bin/scantk" hc -R ref.fa -I cell.bam -L mini:20001-40000 --bulk bulkpart.crev -O out.g.vcf.gz > hcout.log 2>&1; then
+    fail "hc --bulk accepted -L outside the bulk's interval"; fi
+grep -q "covers only mini:1-30000" hcout.log || { cat hcout.log; fail "hc --bulk outside the interval: wrong message"; }
+if "$ROOT/bin/scantk" bulk -R ref.fa --crev bulkpart.crev -L mini:1-100 -L mini:200-300 --gvcf bulk.g.vcf.gz > two.log 2>&1; then
+    fail "scantk bulk accepted two -L on one chromosome"; fi
+# scantk bulk without --gvcf reads the bulk from its CREV (no -I since 2026-12-30): from a CREV with ghost
+# records, the GVCF's records equal scantk hc on the BAM
+"$ROOT/bin/scantk" crev make --ghosts -T ref.fa -o bulkg.crev bulk.bam > crev_bulkg.log 2>&1 || fail "crev make --ghosts bulk"
+"$ROOT/bin/scantk" bulk -R ref.fa --crev bulkg.crev -L mini --java-options "-Xmx1g" > bulkg.log 2>&1 \
+    || { tail -20 bulkg.log >&2; fail "scantk bulk (reads from the CREV)"; }
+cmp -s <(unzip -p bulkg.crev hc/mini.g.vcf.gz | gzip -dc | grep -v '^#') <(gzip -dc bulk.g.vcf.gz | grep -v '^#') \
+    || fail "scantk bulk from a ghost CREV: GVCF records differ from scantk hc on the BAM"
+if "$ROOT/bin/scantk" bulk -R ref.fa -I bulk.bam --crev bulkg.crev -L mini > bulkI.log 2>&1; then fail "scantk bulk accepted -I"; fi
+grep -q -- "-I was removed" bulkI.log || { cat bulkI.log; fail "scantk bulk -I: wrong message"; }
+# the pipeline's bulk (2026-12-30): scantk pack (W, the default) on the bulk's BAM with its GVCF, then
+# scantk bulk --gvcf: the GVCF pack stored is not stored again, and the bulk's sites equal bulk.crev's
+"$ROOT/bin/scantk" pack -T ref.fa -g bulk.g.vcf.gz -o bulkw.crev bulk.bam > bulkw_pack.log 2>&1 || { cat bulkw_pack.log; fail "pack on the bulk"; }
+cp bulkw.crev bulkw2.crev
+"$ROOT/bin/scantk" bulk -R ref.fa --crev bulkw.crev -L mini --gvcf bulk.g.vcf.gz --java-options "-Xmx1g" > bulkw.log 2>&1 \
+    || { tail -20 bulkw.log >&2; fail "scantk bulk on a packed (W) CREV"; }
+[ "$(unzip -Z1 bulkw.crev | grep -c '^hc/.*\.vcf\.gz$')" -eq 1 ] || { unzip -Z1 bulkw.crev; fail "scantk bulk stored the packed GVCF twice"; }
+for m in forced genotyped; do
+    cmp -s <(unzip -p bulkw.crev bulk/mini.$m.vcf.gz | gzip -dc | grep -v '^#') <(unzip -p bulk.crev bulk/mini.$m.vcf.gz | gzip -dc | grep -v '^#') \
+        || fail "scantk bulk on the packed CREV: bulk/mini.$m.vcf.gz differs from the crev make one"
+done
+if "$ROOT/bin/scantk" bulk -R ref.fa --crev bulkw2.crev -L mini > bulkwr.log 2>&1; then fail "scantk bulk ran hc on W reads"; fi
+grep -q "holds W reads" bulkwr.log || { cat bulkwr.log; fail "scantk bulk on W reads: wrong message"; }
+if "$ROOT/bin/scantk" bulk -R ref.fa --crev bulkw2.crev -L mini --gvcf cell.g.vcf.gz > bulkwg.log 2>&1; then
+    fail "scantk bulk accepted a --gvcf other than the one pack stored"; fi
+grep -q "differs from it" bulkwg.log || { cat bulkwg.log; fail "scantk bulk, other --gvcf: wrong message"; }
+# scantk hc --bulk: the bulk's non-reference sites forced into the cell
 hc forced_bulk cell.bam -L mini --bulk bulk.crev &
 hc forced_two cell.bam -L mini --bulk bulk.crev --bulk bulk.crev &
 hc forced_manual cell.bam -L mini --alleles forced.vcf.gz &
@@ -97,38 +143,16 @@ cmp -s <(gzip -dc forced_bulk.g.vcf.gz | grep -v '^#') <(gzip -dc cell.g.vcf.gz 
     && fail "forcing the bulk's sites changed nothing (expected new alleles)"
 if "$ROOT/bin/scantk" hc -R ref.fa -I cell.bam --bulk bulk.crev -O x.g.vcf.gz > nol.log 2>&1; then fail "--bulk without -L accepted"; fi
 grep -q "needs -L" nol.log || { cat nol.log; fail "--bulk without -L: wrong message"; }
-cp cell.crev cell2.crev
-nreads() { HTS_PATH=$("$ROOT/bin/scantk" crev htspath) samtools view -c -T ref.fa \
-     "crev:$PWD/$1!/reads.cram##idx##crev:$PWD/$1!/reads.cram.crai" 2> /dev/null || echo 0; }
-nr0=$(nreads cell.crev)
-rough() { "$ROOT/bin/scantk" rough -R ref.fa --bulk bulk.crev -L mini -@ 2 "$@"; }
-rough --cell cell.crev --gvcf cell.g.vcf.gz > rough.log 2>&1 || { cat rough.log; fail "scantk rough (whole GVCF)"; }
-rough --cell cell2.crev --gvcf cellpart.g.vcf.gz --gvcf cellpart2.g.vcf.gz > rough2.log 2>&1 \
-    || { cat rough2.log; fail "scantk rough (GVCF in two parts)"; }
-for f in cell.crev cell2.crev; do
-    for mem in hc/mini.g.vcf.gz rough/mini.sites.tsv.gz rough/mini.sites.tsv.gz.tbi rough/mini.abfit.tsv \
-               rough/mini.cigars.tsv.gz rough/mini.bulk_cigars.tsv.gz; do
-        unzip -l "$f" | grep -q " $mem\$" || fail "$f has no member $mem"
-    done
-done
-nr=$(nreads cell.crev)
-[ "$nr0" -gt 0 ] && [ "$nr" -eq "$nr0" ] || fail "cell.crev's reads changed after rough ($nr0 -> $nr reads)"
-# rough's table = hc-sites with the pileup rows (score columns aside)
+# hc-sites with the pileup rows (compared with pack's evidence below)
 $T hc-sites -c cell.g.vcf.gz -b bulk.g.vcf.gz -p phased.tsv.gz -r mini -o pile.tsv.gz --reads cell.bam -T ref.fa 2> pile.err \
     || { cat pile.err; fail "hc-sites with --reads"; }
 np=$(($(gzip -dc pile.tsv.gz | wc -l) - 1))
 [ "$np" -gt "$n" ] || fail "the pileup added no rows ($np vs $n)"
-unzip -p cell.crev rough/mini.sites.tsv.gz | gzip -dc | cut -f1-18 > rough_cols.tsv
-cmp -s rough_cols.tsv <(gzip -dc pile.tsv.gz) || fail "rough's site table differs from hc-sites --reads"
-cmp -s <(unzip -p cell.crev rough/mini.sites.tsv.gz | gzip -dc) <(unzip -p cell2.crev rough/mini.sites.tsv.gz | gzip -dc) \
-    || fail "rough on a split GVCF differs from rough on the whole GVCF"
-cp cell.crev cell3.crev
-if rough --cell cell3.crev --gvcf cellpart.g.vcf.gz > rough3.log 2>&1; then fail "scantk rough accepted a truncated GVCF"; fi
-grep -q "no record at mini:40001" rough3.log || { cat rough3.log; fail "rough's refusal does not name mini:40001"; }
 # scantk pack: the cell's CREV (reads, GVCFs, evidence table) in one pass over the BAM
 pack() { "$ROOT/bin/scantk" pack -T ref.fa "$@"; }
-pack -@ 2 -g cell.g.vcf.gz -o pack.crev cell.bam > pack.log 2>&1 || { cat pack.log; fail "scantk pack"; }
-pack -g cellpart.g.vcf.gz -g cellpart2.g.vcf.gz -o pack2.crev cell.bam > pack2.log 2>&1 || { cat pack2.log; fail "scantk pack on two parts"; }
+# K: the reads are compared with crev make's below, and collate reads the run's samples from K CREVs here
+pack -@ 2 -s K -g cell.g.vcf.gz -o pack.crev cell.bam > pack.log 2>&1 || { cat pack.log; fail "scantk pack"; }
+pack -s K -g cellpart.g.vcf.gz -g cellpart2.g.vcf.gz -o pack2.crev cell.bam > pack2.log 2>&1 || { cat pack2.log; fail "scantk pack on two parts"; }
 for m in manifest.json reads.cram reads.cram.crai evidence.tsv.gz evidence.tsv.gz.tbi hc/cell.g.vcf.gz hc/cell.g.vcf.gz.tbi; do
     unzip -l pack.crev | awk '{print $4}' | grep -qx "$m" || fail "pack.crev has no $m"
 done
@@ -145,10 +169,18 @@ unzip -p pack.crev evidence.tsv.gz | gzip -dc | awk -F'\t' 'NR > 1 {print $2"\t"
 gzip -dc phased.tsv.gz | awk 'NR > 1 {print $2}' > hpos.txt
 extra=$(comm -13 hs_pile.txt pk.txt | awk -F'\t' 'NR == FNR {h[$1] = 1; next} !(($1 in h) || (($1 + 1) in h))' hpos.txt - | wc -l)
 [ "$extra" -eq 0 ] || fail "pack has $extra evidence rows hc-sites --reads does not explain"
-if pack -g cellpart.g.vcf.gz -o pack3.crev cell.bam > pack3.log 2>&1; then fail "pack accepted a GVCF missing part of mini"; fi
-grep -q "no record at mini:40001" pack3.log || { cat pack3.log; fail "pack's refusal does not name mini:40001"; }
-[ ! -e pack3.crev ] || fail "pack left a CREV behind after refusing"
-pack --partial -g cellpart.g.vcf.gz -o pack4.crev cell.bam > pack4.log 2>&1 || { cat pack4.log; fail "pack --partial"; }
+pack -s K -g cellpart.g.vcf.gz -o pack3.crev cell.bam > pack3.log 2>&1 || { cat pack3.log; fail "pack refused a GVCF covering part of mini"; }
+grep -q "WARNING: the GVCFs cover only mini:1-40000 of mini" pack3.log || { cat pack3.log; fail "pack: no warning for a partial GVCF"; }
+unzip -p pack3.crev manifest.json | tr -d ' \n' | grep -q '"whole_chromosomes":false,"coverage":{"mini":"1-40000"}' \
+    || fail "pack: coverage not recorded in the manifest"
+unzip -p pack.crev manifest.json | tr -d ' \n' | grep -q '"whole_chromosomes":true,"coverage":{"mini":"1-50000"}' \
+    || fail "pack: whole coverage not recorded in the manifest"
+bcftools view -r mini:1-20000 -Oz -o gapA.g.vcf.gz cell.g.vcf.gz && tabix -p vcf gapA.g.vcf.gz
+bcftools view -r mini:30001-$LEN -Oz -o gapB.g.vcf.gz cell.g.vcf.gz && tabix -p vcf gapB.g.vcf.gz
+if pack -g gapA.g.vcf.gz -g gapB.g.vcf.gz -o pack5.crev cell.bam > pack5.log 2>&1; then fail "pack accepted GVCFs with a gap"; fi
+grep -q "have a gap: no record at mini:20001" pack5.log || { cat pack5.log; fail "pack's gap refusal does not name mini:20001"; }
+[ ! -e pack5.crev ] || fail "pack left a CREV behind after refusing"
+pack --partial -g gapA.g.vcf.gz -g gapB.g.vcf.gz -o pack4.crev cell.bam > pack4.log 2>&1 || { cat pack4.log; fail "pack --partial (gaps)"; }
 # background tables: noise always, germline with --bulk; both equal an independent recount
 unzip -l pack.crev | awk '{print $4}' | grep -qx stats/noise.tsv.gz || fail "pack.crev has no stats/noise.tsv.gz"
 ! unzip -l pack.crev | awk '{print $4}' | grep -qx stats/germline.tsv.gz || fail "pack without --bulk wrote a germline table"
@@ -163,6 +195,11 @@ nb60=$(unzip -p packbg.crev stats/noise.tsv.gz | gzip -dc | awk -F'\t' '$2 == 60
     || fail "pack: noise positions != reference blocks - excluded - no context"
 if pack -b cell.crev -g cell.g.vcf.gz -o packbad.crev cell.bam > packbad.log 2>&1; then fail "pack accepted a --bulk CREV without genotyped sites"; fi
 grep -q "has no bulk/mini.genotyped.vcf.gz" packbad.log || { cat packbad.log; fail "pack's --bulk refusal does not say why"; }
+# the default scheme, W: everything but the reads comes from the BAM, so it equals the K CREV's
+pack -g cell.g.vcf.gz -o packw.crev cell.bam > packw.log 2>&1 || { cat packw.log; fail "scantk pack (W)"; }
+unzip -p packw.crev manifest.json | tr -d ' \n' | grep -q '"scheme":"W"' || fail "pack: the default scheme is not W"
+for m in evidence.tsv.gz stats/noise.tsv.gz hc/cell.g.vcf.gz; do
+    cmp -s <(unzip -p packw.crev $m) <(unzip -p pack.crev $m) || fail "pack W: $m differs from pack K"; done
 echo "pack: PASS ($ne evidence rows; reads as crev make; two parts == whole; truncated GVCF refused; --partial ok;"
 echo "      background tables: $(cut -d'(' -f2 bgcheck.log | tr -d ')'); totals consistent; bulk without genotyped sites refused)"
 
@@ -173,6 +210,11 @@ if [ -x "$ROOT/build/scantk-collate" ]; then
     clt region --reassembly none -T ref.fa -r mini:1-30000 -o p1.collate -b bulk.crev pack.crev 2>> clt.log || { cat clt.log; fail "collate region (part 1)"; }
     clt region --reassembly none -T ref.fa -r mini:30001-$LEN -o p2.collate -b bulk.crev pack.crev 2>> clt.log || { cat clt.log; fail "collate region (part 2)"; }
     clt view --check whole.collate > /dev/null || fail "collate view --check on a fresh region file"
+    if clt region --reassembly none -T ref.fa -r mini -o cov.collate -b bulk.crev pack3.crev > cov.log 2>&1; then
+        fail "collate accepted a cell whose GVCF does not cover the region"; fi
+    grep -q "has no record at mini:50000, so it does not cover the region mini:1-50000" cov.log || { cat cov.log; fail "collate's coverage refusal: wrong message"; }
+    clt region --reassembly none -T ref.fa -r mini:1-30000 -o cov2.collate -b bulk.crev pack3.crev 2> cov2.log \
+        || { cat cov2.log; fail "collate refused a region inside the cell's coverage"; }
     ns=$(($(clt view whole.collate | wc -l) - 1))
     [ "$ns" -gt 0 ] || fail "collate: empty site catalog"
     cname=$(tabix -H cell.g.vcf.gz | awk '/^#CHROM/ {print $10}')
@@ -199,12 +241,22 @@ if [ -x "$ROOT/build/scantk-collate" ]; then
     "$ROOT/bin/scantk" crev add bad.collate "samples/$cname.bin=other.bin"
     if clt view --check bad.collate > bad.log 2>&1; then fail "collate view accepted another region's sample block"; fi
     grep -q "written for another site block" bad.log || { cat bad.log; fail "collate's refusal does not say why"; }
+    # the run's own samples must be read losslessly: a W CREV's reads are refused, its CRAM/BAM accepted
+    if clt region --reassembly none -T ref.fa -r mini -o w.collate -b bulk.crev packw.crev > w.log 2>&1; then
+        fail "collate read a run cell from W reads"; fi
+    grep -q "which only --panel-sample" w.log || { cat w.log; fail "collate's W refusal: wrong message"; }
+    printf 'packw.crev\tcell.bam\n' > wcells.txt; printf 'bulkw.crev\tbulk.bam\n' > wbulks.txt
+    clt region --reassembly none -T ref.fa -r mini -o w.collate --bulks-file wbulks.txt --cells-file wcells.txt 2> w.log \
+        || { cat w.log; fail "collate with W CREVs and their BAMs"; }
+    for v in "" "--sample $cname" "--sample $bname"; do
+        # shellcheck disable=SC2086
+        cmp -s <(clt view $v w.collate) <(clt view $v whole.collate) || fail "collate: W CREVs + BAMs differ from K CREVs (view $v)"
+    done
     if clt region --reassembly none -T ref.fa -r mini -o dup.collate pack.crev pack2.crev > dup.log 2>&1; then fail "collate accepted two samples with one name"; fi
     grep -q "two samples are named" dup.log || { cat dup.log; fail "collate's duplicate-name refusal does not say why"; }
     [ ! -e dup.collate ] || fail "collate left a region file behind after refusing"
-    echo "collate: PASS ($ns sites; two regions == whole; $(cut -d'(' -f2 cltcheck.log | tr -d ')'); targeted, CIGAR and depth checks; gather; swapped block and duplicate names refused)"
+    echo "collate: PASS ($ns sites; two regions == whole; $(cut -d'(' -f2 cltcheck.log | tr -d ')'); targeted, CIGAR and depth checks; gather; swapped block and duplicate names refused; W reads refused, W CREVs + BAMs == K)"
 else
     echo "collate: SKIPPED (build/scantk-collate not built: cargo was not on PATH)"
 fi
-echo "hc-sites: PASS ($n rows on the whole chromosome, $np with pileup rows; partial GVCF refused; --partial and sub-chromosome warning ok;"
-echo "          scantk rough on the whole GVCF and on two parts, members in the cell CREV, truncated GVCF refused)"
+echo "hc-sites: PASS ($n rows on the whole chromosome, $np with pileup rows; partial GVCF refused; --partial and sub-chromosome warning ok)"

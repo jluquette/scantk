@@ -6,6 +6,7 @@ mod gather;
 mod gvcf;
 mod json;
 mod noise;
+mod qual;
 mod refine;
 mod reassembly;
 mod region;
@@ -27,7 +28,9 @@ more cells show non-reference reads than their noise tables (scantk pack) allow.
                          be CREV<TAB>READS: the cell's reads come from READS instead of the CREV's\n\
                          reads.cram (a .cram or .bam path with its index next to it, or a crev: URL\n\
                          crev:FILE.crev!/MEMBER.cram with MEMBER.cram.crai in that CREV); GVCFs,\n\
-                         evidence, noise table and depth tracks still come from the CREV\n\
+                         evidence, noise table and depth tracks still come from the CREV. The run's\n\
+                         bulks and cells must be read losslessly (their CRAM/BAM, or a K CREV): a W or\n\
+                         W0 CREV's reads (scantk pack's default) are refused unless --panel-sample\n\
   --bulks-file FILE      bulk CREVs, the same way (with or instead of -b)\n\
   -@, --threads N        samples read in parallel (default 1)\n\
   --alpha-gain P         sharing p-value at or below which a position's alleles join the catalog [1e-6]\n\
@@ -49,13 +52,15 @@ more cells show non-reference reads than their noise tables (scantk pack) allow.
   --min-cell-alt-reads N  drop sites where no cell has N alt reads (MAPQ 60, final counts) unless the\n\
                          bulk's GVCF names the allele; 0 keeps every site [2]\n\
   --indel-events-dir D   D/NAME.events.tsv per sample: indel events for combine's assembly screen\n\
+  --panel-sample NAME    a cross-sample panel cell (another donor's; repeatable): counted, never admitted to\n\
+                         joint reassembly for carrying an allele there\n\
   --combine-java-options S  java options for scantk combine [-Xmx4g]\n\
   --dbsnp FILE           dbSNP VCF for scantk combine (needed with --reassembly all)\n\
 view: prints a region file as text, or checks it (see scantk collate view --help).";
 
 fn region_main(args: &[String]) -> ffi::R<()> {
     let mut o = region::Opts { region: String::new(), out: String::new(), reference: String::new(), bulks: vec![], cells: vec![], threads: 1,
-                               alpha_screen: 1e-3, alpha_gain: 1e-6, alpha_near: 1e-4, calibrate: None, reassembly: "s1".into(), min_cell_alt_reads: 2, events_dir: None, combine_java: "-Xmx4g".into(), dbsnp: None,
+                               alpha_screen: 1e-3, alpha_gain: 1e-6, alpha_near: 1e-4, calibrate: None, reassembly: "s1".into(), min_cell_alt_reads: 2, events_dir: None, panel: vec![], combine_java: "-Xmx4g".into(), dbsnp: None,
                                command: std::iter::once("scantk collate region".to_string()).chain(args.iter().cloned()).collect::<Vec<_>>().join(" ") };
     let mut i = 0;
     let val = |i: &mut usize| -> ffi::R<String> { *i += 1; args.get(*i).cloned().ok_or_else(|| format!("{} needs a value", args[*i - 1])) };
@@ -80,6 +85,7 @@ fn region_main(args: &[String]) -> ffi::R<()> {
                 o.reassembly = m;
             }
             "--indel-events-dir" => o.events_dir = Some(val(&mut i)?),
+            "--panel-sample" => o.panel.push(val(&mut i)?),
             "--combine-java-options" => o.combine_java = val(&mut i)?,
             "--dbsnp" => o.dbsnp = Some(val(&mut i)?),
             "-@" | "--threads" => o.threads = val(&mut i)?.parse().map_err(|_| "--threads: not a number")?,

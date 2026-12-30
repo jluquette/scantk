@@ -1,5 +1,6 @@
 /* scantk crev info FILE.crev: print the CREV's manifest.json (its scheme,
- * format version, source, read counts, ...), as stored, for people or jq. */
+ * format version, source, read counts, ...) for people, then every file in the CREV
+ * (scantk bulk's, pack's and crev add's too); --json: the manifest as stored, for jq. */
 #define _POSIX_C_SOURCE 200809L  /* pread() under -std=c11 on glibc */
 #include <errno.h>
 #include <fcntl.h>
@@ -76,6 +77,9 @@ static void jobject(jcur *c, FILE *out, int indent)  /* at '{' */
     }
 }
 
+#define ARRAY_SHOWN 25   /* longer arrays (e.g. thousands of contigs) end in "... and N more" */
+static FILE *jsink(void) { static FILE *f; if (!f) f = fopen("/dev/null", "w"); return f; }
+
 static void jvalue(jcur *c, FILE *out, int indent)  /* a scalar or an array, on the current line */
 {
     jspace(c);
@@ -83,17 +87,113 @@ static void jvalue(jcur *c, FILE *out, int indent)  /* a scalar or an array, on 
     if (*c->p == '{') { fputc('\n', out); jobject(c, out, indent); return; }
     if (*c->p != '[') { jscalar(c, out); return; }
     c->p++;
-    int first = 1;
+    long n = 0;
     for (;;) {
         jspace(c);
         if (c->p >= c->end) { c->bad = 1; return; }
-        if (*c->p == ']') { c->p++; return; }
+        if (*c->p == ']') {
+            c->p++;
+            if (n > ARRAY_SHOWN) fprintf(out, ", [ ... and %ld more ]", n - ARRAY_SHOWN);
+            return;
+        }
         if (*c->p == ',') { c->p++; continue; }
-        if (!first) fputs(", ", out);
-        first = 0;
-        jvalue(c, out, indent);
+        FILE *o = n < ARRAY_SHOWN || !jsink() ? out : jsink();
+        if (n > 0 && n < ARRAY_SHOWN) fputs(", ", out);
+        n++;
+        jvalue(c, o, indent);
         if (c->bad) return;
     }
+}
+
+/* The "files" section: every ZIP member, including those scantk bulk, pack and crev add write after
+ * crev make (the manifest's "members" names only the reads). Index files (.tbi .csi .crai .gzi of a
+ * member present) are folded into their file's size. Top-level files one per line; a directory's
+ * files one per line when it has at most 8, else a count with the first and last names. */
+static int is_index_of(const crev_entry *e, uint64_t n, uint64_t i)
+{
+    static const char *sfx[] = {".tbi", ".csi", ".crai", ".gzi"};
+    size_t l = strlen(e[i].name);
+    for (size_t k = 0; k < sizeof sfx / sizeof *sfx; k++) {
+        size_t s = strlen(sfx[k]);
+        if (l <= s || strcmp(e[i].name + l - s, sfx[k])) continue;
+        for (uint64_t j = 0; j < n; j++)
+            if (j != i && strlen(e[j].name) == l - s && !strncmp(e[j].name, e[i].name, l - s)) return (int)j + 1;
+    }
+    return 0;
+}
+
+static void human(uint64_t b, char *out, size_t n)
+{
+    const char *u[] = {"B", "kB", "MB", "GB", "TB"};
+    double v = (double)b;
+    int k = 0;
+    while (v >= 1000 && k < 4) { v /= 1000; k++; }
+    if (k == 0) snprintf(out, n, "%llu B", (unsigned long long)b);
+    else snprintf(out, n, "%.1f %s", v, u[k]);
+}
+
+static const char *dirname_of(const char *name, size_t *len)  /* top directory, or NULL */
+{
+    const char *s = strchr(name, '/');
+    if (!s) return NULL;
+    *len = (size_t)(s - name);
+    return name;
+}
+
+static int print_files(int fd)
+{
+    crev_entry *e;
+    uint64_t n, cd;
+    if (crev_list_members(fd, &e, &n, &cd) < 0) return -1;
+    uint64_t *size = calloc(n ? n : 1, sizeof *size);
+    char *idx = calloc(n ? n : 1, 1), *done = calloc(n ? n : 1, 1);
+    if (!size || !idx || !done) { free(size); free(idx); free(done); crev_free_entries(e, n); return -1; }
+    for (uint64_t i = 0; i < n; i++) size[i] = e[i].size;
+    for (uint64_t i = 0; i < n; i++) {
+        int j = is_index_of(e, n, i);
+        if (j) { idx[i] = 1; size[j - 1] += e[i].size; idx[j - 1] |= 2; }
+    }
+    char h[32];
+    printf("files (in the CREV; sizes include indexes, \"+ index\" when one is there):\n");
+    for (uint64_t i = 0; i < n; i++) {  /* top-level files */
+        size_t dl;
+        if ((idx[i] & 1) || dirname_of(e[i].name, &dl)) continue;
+        human(size[i], h, sizeof h);
+        printf("  %-40s %10s%s\n", e[i].name, h, idx[i] & 2 ? "  + index" : "");
+    }
+    for (uint64_t i = 0; i < n; i++) {  /* directories, in order of first appearance */
+        size_t dl;
+        const char *d = dirname_of(e[i].name, &dl);
+        if (!d || done[i] || (idx[i] & 1)) continue;
+        uint64_t cnt = 0, tot = 0, first = i, last = i;
+        int anyidx = 0;
+        for (uint64_t j = i; j < n; j++) {
+            size_t l2;
+            const char *d2 = dirname_of(e[j].name, &l2);
+            if (!d2 || l2 != dl || strncmp(d2, d, dl)) continue;
+            done[j] = 1;
+            if (idx[j] & 1) continue;
+            cnt++; tot += size[j]; last = j; anyidx |= idx[j] & 2;
+        }
+        if (cnt <= 8) {
+            for (uint64_t j = i; j < n; j++) {
+                size_t l2;
+                const char *d2 = dirname_of(e[j].name, &l2);
+                if (!d2 || l2 != dl || strncmp(d2, d, dl) || (idx[j] & 1)) continue;
+                human(size[j], h, sizeof h);
+                printf("  %-40s %10s%s\n", e[j].name, h, idx[j] & 2 ? "  + index" : "");
+            }
+        } else {
+            char label[64];
+            human(tot, h, sizeof h);
+            snprintf(label, sizeof label, "%.*s/ (%llu files)", (int)dl, d, (unsigned long long)cnt);
+            printf("  %-40s %10s%s  %s ... %s\n", label, h, anyidx ? "  + indexes" : "",
+                   e[first].name + dl + 1, e[last].name + dl + 1);
+        }
+    }
+    free(size); free(idx); free(done);
+    crev_free_entries(e, n);
+    return 0;
 }
 
 int crev_info_main(int argc, char **argv)
@@ -104,7 +204,8 @@ int crev_info_main(int argc, char **argv)
         fprintf(argc == 2 && strcmp(argv[1], "-h") && strcmp(argv[1], "--help") ? stderr : stdout,
                 "Usage: scantk crev info [--json] FILE.crev\n\n"
                 "Prints what the CREV file's manifest records: format version, scheme, source\n"
-                "BAM, reference, read counts (kept, dropped, ghosts) and members.\n"
+                "BAM, reference, read counts (kept, dropped, ghosts) and members, then every file\n"
+                "in it, including those scantk bulk, pack and crev add wrote, with sizes.\n"
                 "  --json   the manifest itself (JSON), exactly as stored\n");
         return argc == 2 && (!strcmp(argv[1], "-h") || !strcmp(argv[1], "--help")) ? 0 : 2;
     }
@@ -121,9 +222,9 @@ int crev_info_main(int argc, char **argv)
     if (m.size > (64u << 20)) { tool_err("crev info", "%s: manifest too large", path); close(fd); return 1; }
     char *buf = malloc(m.size ? m.size : 1);
     ssize_t got = buf ? pread(fd, buf, m.size, (off_t)m.offset) : -1;
-    close(fd);
     if (got < 0 || (uint64_t)got != m.size) {
         tool_err("crev info", "cannot read the manifest of %s", path);
+        close(fd);
         free(buf);
         return 1;
     }
@@ -133,8 +234,10 @@ int crev_info_main(int argc, char **argv)
         jcur c = {buf, buf + m.size, 0};
         jspace(&c);
         if (c.p < c.end && *c.p == '{') jobject(&c, stdout, 0); else c.bad = 1;
-        if (c.bad) { tool_err("crev info", "%s: the manifest is not valid JSON; try --json", path); free(buf); return 1; }
+        if (c.bad) { tool_err("crev info", "%s: the manifest is not valid JSON; try --json", path); free(buf); close(fd); return 1; }
+        if (print_files(fd) < 0) { tool_err("crev info", "cannot list the files of %s", path); free(buf); close(fd); return 1; }
     }
+    close(fd);
     free(buf);
     return fflush(stdout) == 0 ? 0 : 1;
 }

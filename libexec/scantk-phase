@@ -5,10 +5,10 @@
 #       --genetic-map MAP.txt.gz --out PHASED.tsv.gz [--extra SITES.tsv]
 #       [--min-dp 11] [--min-gq 30] [--qual-quantile 0.05]
 #
-# Steps 3 and 4 of scantk bulk (libexec/scantk-bulk), unchanged: the SCAN2 pipeline's bulk filters
-# for phasing (biallelic SNVs and indels, called non-reference, DP >= --min-dp, GQ >= --min-gq, QUAL
+# The SCAN2 pipeline's bulk filters for phasing (snakefile.phasing_shared: biallelic SNVs and
+# indels, called non-reference, DP >= --min-dp, GQ >= --min-gq, QUAL
 # at least the --qual-quantile quantile of the chromosome's QUAL), then Eagle against the reference
-# panel. Without --extra the output equals scantk bulk's bulk/CHROM.phased.tsv.gz.
+# panel (as snakefile.phasing_eagle). (Until 2026-12-29 scantk bulk ran the same steps too.)
 #
 # --extra: more germline het sites to phase (chr, pos, ref, alt; tab-separated, no header), for
 # example those found by sharing across cells; added with genotype 0/1 to the filtered sites.
@@ -41,10 +41,16 @@ panel=${EAGLE_REF//\{chrom\}/$CHROM}
 
 W=$(mktemp -d "${TMPDIR:-/tmp}/scantk-phase.XXXXXX")
 trap 'rm -rf "${W:?}"' EXIT
+# --trace (SCANTK_TRACE): print each command before running it, shell-quoted
+q() { local a o=; for a in "$@"; do if [[ $a =~ ^[A-Za-z0-9_./=:,+@%^-]+$ ]]; then o+=" $a"; else o+=" '${a//\'/\'\\\'\'}'"; fi; done; printf '%s' "${o# }"; }
+trace() { [ -z "${SCANTK_TRACE:-}" ] || echo "scantk trace: $*" >&2; }
+trace "(scantk-phase: work directory $W, removed at the end)"
 
+trace "$(q bcftools view -r "$CHROM" --trim-alt-alleles --include '(TYPE="snp" | TYPE="indel") & N_ALT=1 & GT != "mis"' "$GENO") | $(q bcftools view --include 'ALT != "."' -Ob -o "$W/analyzable.bcf")"
 bcftools view -r "$CHROM" --trim-alt-alleles --include '(TYPE="snp" | TYPE="indel") & N_ALT=1 & GT != "mis"' \
     "$GENO" | bcftools view --include 'ALT != "."' -Ob -o "$W/analyzable.bcf"
 for mt in snp indel; do
+    trace "$(q bcftools view -Ou --trim-alt-alleles --include "TYPE=\"$mt\"" "$W/analyzable.bcf") | $(q bcftools annotate -Ou --remove '^FORMAT/GT,^FORMAT/AD,^FORMAT/DP,^FORMAT/GQ,INFO') | $(q bcftools view --include "ALT != \".\" & FORMAT/GT != \"mis\" & FORMAT/GT != \"ref\" & FORMAT/DP >= $MIN_DP" -Ob -o "$W/$mt.bcf")"
     bcftools view -Ou --trim-alt-alleles --include "TYPE=\"$mt\"" "$W/analyzable.bcf" \
         | bcftools annotate -Ou --remove '^FORMAT/GT,^FORMAT/AD,^FORMAT/DP,^FORMAT/GQ,INFO' \
         | bcftools view --include "ALT != \".\" & FORMAT/GT != \"mis\" & FORMAT/GT != \"ref\" & FORMAT/DP >= $MIN_DP" \
@@ -58,6 +64,8 @@ for mt in snp indel; do
               if (index_ > lo && x[hi] != q) { h = index_ - lo; q = (1 - h) * q + h * x[hi] }
               printf "%.7g\n", q }')
     echo "$mt QUAL cutoff $cut" >> "$W/filters.log"
+    trace "($mt QUAL cutoff: R quantile(type 7) of the QUALs in $W/$mt.bcf at $QUANT = $cut)"
+    trace "$(q bcftools filter -Ov -o "$W/$mt.qual.vcf" --include "FORMAT/GQ >= $MIN_GQ & QUAL >= $cut" "$W/$mt.bcf")"
     bcftools filter -Ov -o "$W/$mt.qual.vcf" --include "FORMAT/GQ >= $MIN_GQ & QUAL >= $cut" "$W/$mt.bcf"
 done
 parts=("$W/snp.qual.vcf" "$W/indel.qual.vcf")
@@ -70,12 +78,15 @@ if [ -n "$EXTRA" ] && [ -s "$EXTRA" ]; then
     parts+=("$W/extra.vcf")
     echo "extra sites: $(grep -vc '^#' "$W/extra.vcf" || true)" >> "$W/filters.log"
 fi
+trace "$(q bcftools concat "${parts[@]}") | bcftools sort | $(q bcftools norm --multiallelics +both --do-not-normalize -Oz -o "$W/for_phasing.vcf.gz")"
 (bcftools concat "${parts[@]}" | bcftools sort \
     | bcftools norm --multiallelics +both --do-not-normalize -Oz -o "$W/for_phasing.vcf.gz") > "$W/prepare.log" 2>&1
 tabix -p vcf "$W/for_phasing.vcf.gz"
+trace "$(q eagle --vcfTarget "$W/for_phasing.vcf.gz" --vcfRef "$panel" --geneticMapFile "$GMAP" --vcfOutFormat v --outPrefix "$W/phased") > $(q "$W/eagle.log") 2>&1"
 eagle --vcfTarget "$W/for_phasing.vcf.gz" --vcfRef "$panel" --geneticMapFile "$GMAP" \
     --vcfOutFormat v --outPrefix "$W/phased" > "$W/eagle.log" 2>&1 \
     || { tail -20 "$W/eagle.log" >&2; die "eagle failed on $CHROM"; }
+trace "$(q bcftools query -f '%CHROM\t%POS\t%REF\t%ALT[\t%GT]\n' "$W/phased.vcf") | bgzip -c > $(q "$OUT")   (after a header line)"
 (printf '#chr\tpos\trefnt\taltnt\tphasedgt\n'
  bcftools query -f '%CHROM\t%POS\t%REF\t%ALT[\t%GT]\n' "$W/phased.vcf") | bgzip -c > "$OUT.part"
 mv "$OUT.part" "$OUT"

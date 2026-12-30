@@ -27,8 +27,19 @@ use crate::region::par_map;
 pub struct Cfg { pub java_options: String, pub pad: u32, pub dbsnp: String, pub mode: String,
                  /// DIR/NAME.events.tsv per sample (indel events, for combine's assembly screen)
                  pub events_dir: Option<String>,
+                 /// cross-sample panel cells (--panel-sample): never admitted to assembly as carriers
+                 pub panel: Vec<String>,
                  /// samples never screened (h2: the bulks)
-                 pub always: Vec<String> }
+                 pub always: Vec<String>,
+                 /// alleles no GVCF names (the sharing test's indel gains: pos, REF, ALT), forced into the
+                 /// indel stage in two rounds (see run)
+                 pub extra: Vec<(u32, String, String)>,
+                 /// a forced allele survives round 1 with at least this many MAPQ 60 alt reads in some cell
+                 pub min_alt: u32 }
+
+/// Round 1 runs combine over each forced allele +- this many bases (merged, within the region): wide
+/// enough to hold the indel interval the allele makes (its +-50 and the union indels chained to it).
+const ROUND1_PAD: u32 = 300;
 
 pub const MODES: [&str; 10] = ["all", "maxc", "default", "h2", "e1", "e2", "e3", "s0", "s1", "s2"];
 
@@ -50,6 +61,7 @@ fn mode_args(cfg: &Cfg) -> R<Vec<String>> {
     };
     let mut out: Vec<String> = a.drain(..).map(String::from).collect();
     if ["h2", "e1", "e2", "e3", "s0", "s1", "s2"].contains(&cfg.mode.as_str()) { for s in &cfg.always { out.extend(["--always-sample".into(), s.clone()]); } }
+    for s in &cfg.panel { out.extend(["--panel-sample".into(), s.clone()]); }
     // EXPERIMENT (ireads-experiments.md section 29): SCANTK_COLLATE_BULK_SUB=1 has combine report the bulk's
     // counts at indel-interval loci it emits no record for (locus metrics bulk_*_after; read by the bulk SNV rule)
     if std::env::var("SCANTK_COLLATE_BULK_SUB").map(|v| v == "1").unwrap_or(false) { out.push("--bulk-subthreshold-counts".into()); }
@@ -69,7 +81,19 @@ pub type Counts = HashMap<Key, Vec<Option<[u32; 8]>>>;
 pub struct Out { pub counts: Counts, pub records: usize, pub seconds: f64, pub command: String, pub log: String, pub metrics: String,
                  /// From combine's locus metrics: (bulk, allele) -> the bulk's MAPQ 60 [ref, alt, dp] after
                  /// rescoring, where combine scored the bulk at the allele (emitted or not).
-                 pub bulk_after: HashMap<(String, Key), [u32; 3]> }
+                 pub bulk_after: HashMap<(String, Key), [u32; 3]>,
+                 /// combine's indel intervals (1-based, inclusive): inside them its calls are the only alleles
+                 pub intervals: Vec<(u32, u32)>,
+                 /// round 1: forced alleles, survivors, combine command, seconds
+                 pub round1: Option<(usize, usize, String, f64)> }
+
+impl Out {
+    /// Is pos inside one of combine's indel intervals?
+    pub fn inside(&self, pos: u32) -> bool {
+        let i = self.intervals.partition_point(|x| x.1 < pos);
+        i < self.intervals.len() && self.intervals[i].0 <= pos
+    }
+}
 
 /// The settings that let every sample take part (see ScantkCombine's options): the max preset
 /// (--max-haplotypes 128, --skip-identical-haplotypes false, no screen, no read gate, --min-finder-pl
@@ -121,15 +145,50 @@ fn gt_code(gt: &str, i: usize) -> u32 {
     match (n, r) { (0, 2) => 1, (1, 1) => 2, (2, 0) => 3, _ => NA }
 }
 
+/// Joint reassembly over chrom:start-end. Inside its indel intervals its calls supersede every other
+/// source. The sharing test's indel gains (cfg.extra) are forced in two rounds: round 1, over the
+/// forced alleles' neighbourhoods only, keeps those with at least cfg.min_alt MAPQ 60 alt reads in
+/// some cell; round 2, the whole region, forces only those survivors, and is the output.
 pub fn run(cfg: &Cfg, reference: &str, chrom: &str, start: u32, end: u32, clen: u32, inputs: &[Input], dir: &str, threads: usize) -> R<Out> {
     let t0 = std::time::Instant::now();
     let (pb, pe) = (start.saturating_sub(cfg.pad).max(1), end.saturating_add(cfg.pad).min(clen));
     let slices: Vec<String> = par_map(inputs.len(), threads, |i| slice(&inputs[i], chrom, pb, pe, dir)).into_iter().collect::<R<_>>()?;
+    let mut forced: Vec<(u32, String, String)> = cfg.extra.clone();
+    forced.sort();
+    let mut round1 = None;
+    if !forced.is_empty() {
+        let t1 = std::time::Instant::now();
+        let mut w: Vec<(u32, u32)> = Vec::new();
+        for (p, r, _) in &forced {
+            let (b, e) = (p.saturating_sub(ROUND1_PAD).max(start), (p + r.len() as u32 + ROUND1_PAD).min(end));
+            match w.last_mut() { Some(l) if b <= l.1 + 1 => l.1 = l.1.max(e), _ => w.push((b, e)) }
+        }
+        let d1 = format!("{}/round1", dir);
+        std::fs::create_dir_all(&d1).map_err(|e| format!("{}: {}", d1, e))?;
+        let o1 = combine(cfg, &forced, chrom, &w, clen, reference, inputs, &slices, &d1)?;
+        let cells: Vec<usize> = (0..inputs.len()).filter(|&i| !cfg.always.iter().any(|a| a == inputs[i].name)).collect();
+        let n = forced.len();
+        forced.retain(|(p, r, a)| o1.counts.get(&gvcf::normalize(*p, r, a))
+            .map_or(false, |v| cells.iter().any(|&i| v[i].map_or(false, |x| x[3] != NA && x[3] >= cfg.min_alt.max(1)))));
+        round1 = Some((n, forced.len(), o1.command, t1.elapsed().as_secs_f64()));
+    }
+    let mut o = combine(cfg, &forced, chrom, &[(start, end)], clen, reference, inputs, &slices, dir)?;
+    o.round1 = round1;
+    o.seconds = t0.elapsed().as_secs_f64();
+    Ok(o)
+}
+
+/// One combine run over the windows (within one region), forcing `extra`.
+fn combine(cfg: &Cfg, extra: &[(u32, String, String)], chrom: &str, windows: &[(u32, u32)], clen: u32, reference: &str,
+           inputs: &[Input], slices: &[String], dir: &str) -> R<Out> {
+    let t0 = std::time::Instant::now();
+    let (start, end) = (windows.first().map_or(0, |x| x.0), windows.last().map_or(0, |x| x.1));
+    let ivf = format!("{}/indel_intervals.tsv", dir);
     let vcf = format!("{}/combine.vcf", dir);
     let log = format!("{}/combine.log", dir);
     let metrics = format!("{}/locus_metrics.tsv", dir);
     let mut args: Vec<String> = vec!["combine".into(), "--java-options".into(), cfg.java_options.clone()];
-    for (inp, s) in inputs.iter().zip(&slices) {
+    for (inp, s) in inputs.iter().zip(slices) {
         args.extend(["--gvcf".into(), s.clone(), "--cell-reads".into(), inp.reads.to_string()]);
         if let Some(d) = &cfg.events_dir {
             let e = format!("{}/{}.events.tsv", d, inp.name);
@@ -137,13 +196,23 @@ pub fn run(cfg: &Cfg, reference: &str, chrom: &str, start: u32, end: u32, clen: 
             args.extend(["--indel-events".into(), e]);
         }
     }
+    if !extra.is_empty() {
+        let f = format!("{}/extra_alleles.vcf", dir);
+        let mut t = format!("##fileformat=VCFv4.2\n##contig=<ID={},length={}>\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n", chrom, clen);
+        let mut v: Vec<&(u32, String, String)> = extra.iter().collect();
+        v.sort();
+        for (p, r, a) in v { t.push_str(&format!("{}\t{}\t.\t{}\t{}\t.\t.\t.\n", chrom, p, r, a)); }
+        std::fs::write(&f, t).map_err(|e| format!("{}: {}", f, e))?;
+        args.extend(["--extra-alleles".into(), f]);
+    }
     args.extend(["--mmq", "60", "--low-mmq", "1"].iter().map(|x| x.to_string()));
     args.extend(mode_args(cfg)?);
-    args.extend(["--locus-metrics".into(), metrics.clone()]);
+    args.extend(["--locus-metrics".into(), metrics.clone(), "--indel-intervals-output".into(), ivf.clone()]);
     // debugging: SCANTK_COMBINE_EXTRA, whitespace-separated, appended to combine's arguments
     if let Ok(x) = std::env::var("SCANTK_COMBINE_EXTRA") { args.extend(x.split_whitespace().map(String::from)); }
-    args.extend(["--hc-args".into(), HC_ARGS.into(), "--dbsnp".into(), cfg.dbsnp.clone(), "-L".into(), format!("{}:{}-{}", chrom, start, end),
-                 "-R".into(), reference.into(), "-O".into(), vcf.clone()]);
+    args.extend(["--hc-args".into(), HC_ARGS.into(), "--dbsnp".into(), cfg.dbsnp.clone()]);
+    for (b, e) in windows { args.extend(["-L".into(), format!("{}:{}-{}", chrom, b, e)]); }
+    args.extend(["-R".into(), reference.into(), "-O".into(), vcf.clone()]);
     let exe = scantk()?;
     let command = std::iter::once(exe.clone()).chain(args.iter().map(|a| if a.contains(' ') { format!("'{}'", a) } else { a.clone() }))
         .collect::<Vec<_>>().join(" ");
@@ -215,7 +284,13 @@ pub fn run(cfg: &Cfg, reference: &str, chrom: &str, start: u32, end: u32, clen: 
             bulk_after.insert((g("bulk").to_string(), gvcf::normalize(pos, g("ref"), g("alt"))), [r, a, d]);
         }
     }
-    Ok(Out { counts, records, seconds: t0.elapsed().as_secs_f64(), command, log, metrics, bulk_after })
+    let mut intervals = Vec::new();
+    for l in std::fs::read_to_string(&ivf).map_err(|e| format!("{}: {}", ivf, e))?.lines() {
+        let f: Vec<&str> = l.split('\t').collect();
+        if f.len() == 3 && f[0] == chrom { intervals.push((num(f[1]), num(f[2]))); }
+    }
+    intervals.sort();
+    Ok(Out { counts, records, seconds: t0.elapsed().as_secs_f64(), command, log, metrics, bulk_after, intervals, round1: None })
 }
 
 #[cfg(test)]

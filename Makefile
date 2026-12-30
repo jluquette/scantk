@@ -84,8 +84,9 @@ build/scantk-collate: build/libscantkcollate.a $(wildcard rust/collate/src/*.rs)
 build/scantk-tools: $(TOOLS_SRC) $(C_HDR) $(LIBSCANTK) $(RMATH_LIB)
 	@test -f "$(HTSLIB_PREFIX)/include/htslib/sam.h" || { echo "htslib not found: set HTSLIB_PREFIX or put htsfile on PATH" >&2; exit 2; }
 	mkdir -p build
-	$(CC) $(C_ARCH) $(C_CFLAGS) -Ic/libscantk/include -I"$(RMATH_PREFIX)/include" -o $@ $(TOOLS_SRC) \
+	$(CC) $(C_ARCH) $(C_CFLAGS) -Ic/libscantk/include -I"$(RMATH_PREFIX)/include" -o $@.new $(TOOLS_SRC) \
 		$(LIBSCANTK) $(RMATH_LIB) $(BLAS_LIBS) -L"$(HTSLIB_PREFIX)/lib" -Wl,-rpath,"$(HTSLIB_PREFIX)/lib" -lhts -lz -lm -pthread
+	mv $@.new $@   # a new file, renamed: running scantk-tools processes keep the old one
 
 $(LIBSCANTK): $(LIBSCANTK_SRC)
 	@test -f c/libscantk/Makefile || { echo "c/libscantk is empty: run git submodule update --init" >&2; exit 2; }
@@ -107,7 +108,8 @@ build/scantk-hc.jar: $(SRC) $(RESOURCES) java/hc/MANIFEST.MF
 	rm -rf build/classes && mkdir -p build/classes
 	$(JAVAC) --release 17 -Xlint:-options -cp "$(GATK_JAR)" -d build/classes $(SRC)
 	cp -R java/hc/resources/. build/classes/
-	$(JAR) --create --file $@ --manifest java/hc/MANIFEST.MF -C build/classes .
+	# a new file, then rename: a JVM running from the old jar (any node) keeps its copy
+	rm -f $@.new && $(JAR) --create --file $@.new --manifest java/hc/MANIFEST.MF -C build/classes . && mv -f $@.new $@
 
 # Unit tests: plain Java programs (java/hc/test), run by TestMain.
 build/test-classes/.built: build/scantk-hc.jar $(TEST_SRC)
@@ -126,6 +128,7 @@ test: build/test-classes/.built $(NATIVE_LIB) build/scantk-tools $(PLUGIN)
 	build/scantk-tools libscantk-check
 	bin/scantk _test
 	tests/crev/run.sh
+	tests/preset/run.sh
 
 # End-to-end check on the bundled NA12878 slice (about a minute), then the hc tests (seconds).
 e2e: build/scantk-hc.jar $(NATIVE_LIB) build/scantk-tools

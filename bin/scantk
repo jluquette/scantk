@@ -3,8 +3,7 @@
 #
 #   scantk hc [--java-options "..."] [--bulk BULK.crev ...] <HaplotypeCaller-style arguments>
 #   scantk combine --gvcf G [--cell-reads crev:...] ...  joint phase of two-phase calling
-#   scantk bulk -R REF -I BULK.bam --crev BULK.crev -L CHROM ...  bulk GVCF + phasing (see --help)
-#   scantk rough -R REF --cell C.crev --bulk B.crev -L CHROM --gvcf G  interim scoring of a cell (see --help)
+#   scantk bulk -R REF -I BULK.bam --crev BULK.crev -L CHROM ...  bulk GVCF, genotypes, forced sites (see --help)
 #   scantk pack -T REF -g CELL.g.vcf.gz [-g ...] -o CELL.crev CELL.bam  a cell's CREV: reads, GVCFs, pileup evidence
 #   scantk collate region -r REGION -o OUT.collate [-b BULK.crev] CELL.crev ...  step 2: one region across cells; view: print/check
 #   scantk collate gather -o CHROM.json REGION.collate ...  step 2: germline, phasing, dbSNP per chromosome
@@ -18,6 +17,10 @@
 #   scantk hc-sites ...             pass 1 of rough calling: the cell's site table from the GVCFs
 #   scantk hc-score ...             pass 2: AB fit and estimates, p-values, CIGAR scores, filters
 #   scantk gatk TOOL ARGS...        any GATK tool, reading crev: inputs too
+#   scantk preset add|list|show|rm|activate|deactivate|init ...  resource presets (scantk preset help)
+#   any command --no-preset         ignore the active preset
+#   any command --trace             print every command scantk runs for it ("scantk trace: ..." on stderr);
+#                                   --no-trace: not even if the active preset says trace=yes
 #   scantk version
 #   scantk help
 #
@@ -43,6 +46,9 @@ ROOT=$(dirname "$(dirname "$(resolve "${BASH_SOURCE[0]}")")")
 HC_JAR=${SCANTK_HC_JAR:-$ROOT/build/scantk-hc.jar}
 
 die() { echo "scantk: $*" >&2; exit 2; }
+# --trace (SCANTK_TRACE, inherited by every command scantk runs): print commands before running them
+q() { local a o=; for a in "$@"; do [ "$a" = "$ROOT/bin/scantk" ] && a=scantk; if [[ $a =~ ^[A-Za-z0-9_./=:,+@%^-]+$ ]]; then o+=" $a"; else o+=" '${a//\'/\'\\\'\'}'"; fi; done; printf '%s' "${o# }"; }
+trace() { [ -z "${SCANTK_TRACE:-}" ] || echo "scantk trace: $*" >&2; }
 
 find_gatk_jar() {
     if [ -n "${SCANTK_GATK_JAR:-}" ]; then
@@ -88,6 +94,7 @@ run_java() {  # run_java <main class> <tool> args...
     for f in "$ROOT/build/libscantkhc.dylib" "$ROOT/build/libscantkhc.so"; do
         [ -f "$f" ] && native="-Dscantk.native.lib=$f" && break
     done
+    trace "java [JVM options${user_opts:+:$user_opts}; class path: $(q "$HC_JAR") + $(q "$gj")] $main $(q "$@")"
     # Same system properties as GATK's launcher for a local jar.
     # shellcheck disable=SC2086
     exec "${JAVA:-java}" \
@@ -100,20 +107,59 @@ run_java() {  # run_java <main class> <tool> args...
         -cp "$HC_JAR${SCANTK_EXTRA_CP:+:$SCANTK_EXTRA_CP}:$gj" "$main" "$@"
 }
 
+iv_bounds() {  # iv_bounds CHROM[:START[-END]]: "START END" (END 0: to the chromosome's end)
+    local x=${1//,/} r
+    case $x in *:*) r=${x##*:} ;; *) echo "1 0"; return ;; esac
+    case $r in *-*) echo "${r%-*} ${r#*-}" ;; *) echo "$r $r" ;; esac
+}
 # scantk hc [--bulk BULK.crev ...] ARGS: --bulk (repeatable) forces the bulk's non-reference
 # sites into this sample's calling: the union of every bulk's bulk/CHROM.forced.vcf.gz (written by
 # scantk bulk) for the chromosomes named by -L goes to HaplotypeCaller's --alleles, so each site is
 # active and its alleles are assembled and scored even where this sample's own reads would not
 # trigger it. Needs -L, bcftools and tabix.
+#
+# Defaults (SCAN2's settings; each is added only when the command line does not set that option,
+# by its long or short name; --arguments_file contents are not checked):
+#   --dont-use-soft-clipped-bases          (turn off: --dont-use-soft-clipped-bases false)
+#   --minimum-mapping-quality 1
+#   --min-base-quality-score 10            (-mbq)
+#   --emit-ref-confidence BP_RESOLUTION    (-ERC)
+#   --call-mmq 60                          only when none of --minimum-mapping-quality, --call-mmq and
+#                                          --mmq-output is given, and only with ERC BP_RESOLUTION or NONE
+# (So a GATK-style run that sets --minimum-mapping-quality itself gets no --call-mmq.)
+# The defaults added are printed on stderr.
 hc_main() {
     local bulks=() args=() ivals=() a
+    local has_sc= has_mmq= has_mbq= has_erc= has_call= has_mo= erc=BP_RESOLUTION
     while [ $# -gt 0 ]; do
         case $1 in
             --bulk) [ $# -ge 2 ] || die "--bulk needs a value"; bulks+=("$2"); shift 2 ;;
-            *) case $1 in -L|--intervals) [ $# -ge 2 ] && ivals+=("$2") ;; esac
+            *) case $1 in
+                   -L|--intervals) [ $# -ge 2 ] && ivals+=("$2") ;;
+                   --dont-use-soft-clipped-bases|--dont-use-soft-clipped-bases=*) has_sc=1 ;;
+                   --minimum-mapping-quality|--minimum-mapping-quality=*) has_mmq=1 ;;
+                   --min-base-quality-score|--min-base-quality-score=*|-mbq|-mbq=*) has_mbq=1 ;;
+                   --emit-ref-confidence|-ERC) has_erc=1; [ $# -ge 2 ] && erc=$2 ;;
+                   --emit-ref-confidence=*|-ERC=*) has_erc=1; erc=${1#*=} ;;
+                   --call-mmq|--call-mmq=*) has_call=1 ;;
+                   --mmq-output|--mmq-output=*) has_mo=1 ;;
+               esac
                args+=("$1"); shift ;;
         esac
     done
+    local defs=()
+    for a in ${args[@]+"${args[@]}"}; do case $a in -h|--help|--version) has_sc=1 has_mmq=1 has_mbq=1 has_erc=1 has_call=1 ;; esac; done
+    [ -n "$has_sc" ] || defs+=(--dont-use-soft-clipped-bases)
+    [ -n "$has_mmq" ] || defs+=(--minimum-mapping-quality 1)
+    [ -n "$has_mbq" ] || defs+=(--min-base-quality-score 10)
+    [ -n "$has_erc" ] || defs+=(--emit-ref-confidence BP_RESOLUTION)
+    if [ -z "$has_call" ] && [ -z "$has_mo" ] && [ -z "$has_mmq" ]; then
+        case $erc in BP_RESOLUTION|NONE) defs+=(--call-mmq 60) ;; esac
+    fi
+    if [ ${#defs[@]} -gt 0 ]; then
+        echo "scantk hc: defaults added: ${defs[*]}" >&2
+        args+=("${defs[@]}")
+    fi
     if [ ${#bulks[@]} -eq 0 ]; then
         run_java io.github.jluquette.scantk.hc.ScantkMain ScantkHC ${args[@]+"${args[@]}"}
     fi
@@ -128,16 +174,38 @@ hc_main() {
     done
     # The members are extracted (the CREV is a zip): bcftools builds may not load the crev: plugin.
     local W; W=$(mktemp -d "${TMPDIR:-/tmp}/scantk-hc.XXXXXX")
+    trace "(--bulk: the bulks' forced sites go to HaplotypeCaller's --alleles; work directory $W, removed at the end)"
     local parts=() b i=0
     for b in "${bulks[@]}"; do
         [ -f "$b" ] || { rm -rf "$W"; die "bulk CREV $b not found"; }
         for c in "${chroms[@]}"; do
             i=$((i + 1))
-            unzip -p "$b" "bulk/$c.forced.vcf.gz" > "$W/$i.vcf.gz" 2> /dev/null && [ -s "$W/$i.vcf.gz" ] \
-                || { rm -rf "$W"; die "$b has no bulk/$c.forced.vcf.gz (the bulk's sites, written by scantk bulk)"; }
+            trace "$(q unzip -p "$b" "bulk/$c.forced.vcf.gz") > $(q "$W/$i.vcf.gz")"
+            if ! { unzip -p "$b" "bulk/$c.forced.vcf.gz" > "$W/$i.vcf.gz" 2> /dev/null && [ -s "$W/$i.vcf.gz" ]; }; then
+                local old; old=$(unzip -Z1 "$b" 2> /dev/null | grep "^bulk/${c}_[0-9].*\.forced\.vcf\.gz$" | head -1 || true)
+                rm -rf "$W"
+                [ -z "$old" ] || die "$b has $old: an older scantk bulk named a part of chromosome $c that way. Run scantk bulk again (current scantk names members by chromosome)."
+                die "$b has no bulk/$c.forced.vcf.gz: run scantk bulk -L $c on it first"
+            fi
+            # the part of the chromosome the bulk covers (bulk/CHROM.interval.txt; absent: the whole chromosome)
+            local biv; biv=$(unzip -p "$b" "bulk/$c.interval.txt" 2> /dev/null | head -1 || true)
+            if [ -n "$biv" ]; then
+                local bs be L2 cs ce
+                read -r bs be < <(iv_bounds "$biv")
+                for L2 in "${ivals[@]}"; do
+                    [ "$(printf '%s\n' "$L2" | sed -E 's/:[0-9,]+(-[0-9,]+)?$//')" = "$c" ] || continue
+                    read -r cs ce < <(iv_bounds "$L2")
+                    if [ "$cs" -lt "$bs" ] || { [ "$be" -ne 0 ] && { [ "$ce" -eq 0 ] || [ "$ce" -gt "$be" ]; }; }; then
+                        rm -rf "$W"
+                        die "the bulk $b covers only $biv (scantk bulk -L $biv), and -L $L2 reaches outside it. Give -L inside $biv, or run scantk bulk on all of chromosome $c."
+                    fi
+                done
+            fi
+            trace "$(q tabix -p vcf "$W/$i.vcf.gz")"
             tabix -p vcf "$W/$i.vcf.gz"; parts+=("$W/$i.vcf.gz")
         done
     done
+    trace "$(q bcftools concat -a -D -Oz -o "$W/forced.vcf.gz" "${parts[@]}"); $(q tabix -p vcf "$W/forced.vcf.gz")"
     bcftools concat -a -D -Oz -o "$W/forced.vcf.gz" "${parts[@]}" 2> "$W/concat.log" \
         || { cat "$W/concat.log" >&2; rm -rf "$W"; die "could not merge the bulks' forced sites"; }
     tabix -p vcf "$W/forced.vcf.gz"
@@ -145,11 +213,64 @@ hc_main() {
     (run_java io.github.jluquette.scantk.hc.ScantkMain ScantkHC ${args[@]+"${args[@]}"} --alleles "$W/forced.vcf.gz") || st=$?
     rm -rf "$W"; exit $st
 }
+# Presets (scantk preset; docs/notes/presets.md). --no-preset anywhere: ignore the active preset.
+NO_PRESET=
+if [ $# -gt 0 ]; then
+    __a=(); for __x in "$@"; do
+        case $__x in
+            --no-preset) NO_PRESET=1 ;;
+            --trace) export SCANTK_TRACE=1 ;;
+            --no-trace) export SCANTK_TRACE= SCANTK_NO_TRACE=1 ;;
+            *) __a+=("$__x") ;;
+        esac
+    done
+    set -- ${__a[@]+"${__a[@]}"}
+fi
+# The active preset, read once (its files checked) for every command but scantk preset/help/version.
+PRESET_KV=
+case ${1:-} in
+    preset|help|-h|--help|version|--version|--print-gatk-jar) ;;
+    *) if [ -n "${SCANTK_PRESET:-}" ] && [ -z "$NO_PRESET" ]; then
+           PRESET_KV=$("$ROOT/libexec/scantk-preset" _resolve) || exit $?
+           # setting trace=yes: as --trace (inherited by every command this one runs), unless --no-trace
+           if [ -z "${SCANTK_NO_TRACE:-}" ] && case $'\n'"$PRESET_KV"$'\n' in *$'\ntrace\tyes\n'*) true ;; *) false ;; esac; then export SCANTK_TRACE=1; fi
+       fi ;;
+esac
+# preset_opts SPEC... -- ARGS...: PRESET_OPTS = the active preset's options that ARGS do not set already.
+# SPEC is key=name[,alias...]; the first name is the one added. Prints what it added on stderr.
+PRESET_OPTS=()
+preset_opts() {
+    PRESET_OPTS=()
+    local specs=()
+    while [ "$1" != -- ]; do specs+=("$1"); shift; done; shift
+    [ -n "${SCANTK_PRESET:-}" ] && [ -z "$NO_PRESET" ] || return 0
+    local kv=$PRESET_KV
+    local spec key names val given a n ns
+    for spec in "${specs[@]}"; do
+        key=${spec%%=*}; names=${spec#*=}
+        val=$(printf '%s\n' "$kv" | awk -F'\t' -v k="$key" '$1 == k { print $2 }')
+        [ -n "$val" ] || continue
+        given=; IFS=, read -ra ns <<< "$names"
+        for a in "$@"; do for n in "${ns[@]}"; do case $a in "$n"|"$n"=*) given=1 ;; esac; done; done
+        [ -n "$given" ] || PRESET_OPTS+=("${ns[0]}" "$val")
+    done
+    if [ ${#PRESET_OPTS[@]} -gt 0 ]; then echo "scantk: preset $SCANTK_PRESET: ${PRESET_OPTS[*]}" >&2
+    else echo "scantk: preset $SCANTK_PRESET: nothing added (the command line sets it all)" >&2; fi
+}
+preset_echo() {  # tests only (SCANTK_PRESET_ECHO=1): print the final arguments instead of running
+    [ -z "${SCANTK_PRESET_ECHO:-}" ] || { [ -z "${SCANTK_TRACE:-}" ] || echo "scantk: [trace on]" >&2; printf '%s\n' "$@"; exit 0; }
+}
 cmd=${1:-help}; [ $# -gt 0 ] && shift
 case $cmd in
     collate)  # step 2 of the three-step model: region jobs across cells (Rust)
         [ -x "$ROOT/build/scantk-collate" ] || die "$ROOT/build/scantk-collate not built: run 'make' in $ROOT with cargo on PATH"
-        exec "$ROOT/build/scantk-collate" "$@" ;;
+        sub=${1:-}; [ $# -gt 0 ] && shift
+        case $sub in
+            region) preset_opts "ref=-T,--reference" "dbsnp=--dbsnp" -- "$@" ;;
+            gather) preset_opts "dbsnp=--dbsnp" "eagle_ref=--eagle-ref" "genetic_map=--genetic-map" -- "$@" ;;
+        esac
+        preset_echo collate ${sub:+"$sub"} ${PRESET_OPTS[@]+"${PRESET_OPTS[@]}"} "$@"
+        exec "$ROOT/build/scantk-collate" ${sub:+"$sub"} ${PRESET_OPTS[@]+"${PRESET_OPTS[@]}"} "$@" ;;
     refine)  # step 3 of the three-step model: one cell and chromosome, without reads (Rust, then hc-score)
         [ -x "$ROOT/build/scantk-collate" ] || die "$ROOT/build/scantk-collate not built: run 'make' in $ROOT with cargo on PATH"
         exec "$ROOT/build/scantk-collate" refine "$@" ;;
@@ -157,18 +278,24 @@ case $cmd in
         exec "${SCANTK_RSCRIPT:-Rscript}" "$ROOT/libexec/scantk-refine-genome.R" "$@" ;;
     combine)
         run_java io.github.jluquette.scantk.hc.ScantkMain ScantkCombine "$@" ;;
-    bulk)  # the bulk's part of rough calling: GVCF, rough genotyping, phasing, into its CREV
-        exec "$ROOT/libexec/scantk-bulk" "$@" ;;
-    rough)  # rough calling for one cell and chromosome, after hc: tables, scores, into its CREV
-        exec "$ROOT/libexec/scantk-rough" "$@" ;;
+    bulk)  # the bulk's part of the three-step pipeline: GVCF, rough genotypes, forced sites, into its CREV
+        preset_opts "ref=-R" "dbsnp=--dbsnp" -- "$@"
+        preset_echo bulk ${PRESET_OPTS[@]+"${PRESET_OPTS[@]}"} "$@"
+        exec "$ROOT/libexec/scantk-bulk" ${PRESET_OPTS[@]+"${PRESET_OPTS[@]}"} "$@" ;;
     hc)
-        hc_main "$@" ;;
+        preset_opts "ref=-R,--reference" "dbsnp=--dbsnp,-D" -- "$@"
+        preset_echo hc ${PRESET_OPTS[@]+"${PRESET_OPTS[@]}"} "$@"
+        hc_main ${PRESET_OPTS[@]+"${PRESET_OPTS[@]}"} "$@" ;;
+    preset)  # resource presets (libexec/scantk-preset)
+        exec "$ROOT/libexec/scantk-preset" "$@" ;;
     crev)
         sub=${1:-}; [ $# -gt 0 ] && shift
         case $sub in
             make)
                 [ -x "$ROOT/build/scantk-tools" ] || die "$ROOT/build/scantk-tools not built: run 'make' in $ROOT"
-                exec "$ROOT/build/scantk-tools" crev-make "$@" ;;
+                preset_opts "ref=-T,--reference" -- "$@"
+                preset_echo crev make ${PRESET_OPTS[@]+"${PRESET_OPTS[@]}"} "$@"
+                exec "$ROOT/build/scantk-tools" crev-make ${PRESET_OPTS[@]+"${PRESET_OPTS[@]}"} "$@" ;;
             info)
                 [ -x "$ROOT/build/scantk-tools" ] || die "$ROOT/build/scantk-tools not built: run 'make' in $ROOT"
                 exec "$ROOT/build/scantk-tools" crev-info "$@" ;;
@@ -185,7 +312,9 @@ case $cmd in
         esac ;;
     count-cigars|hc-sites|hc-score|pack)
         [ -x "$ROOT/build/scantk-tools" ] || die "$ROOT/build/scantk-tools not built: run 'make' in $ROOT"
-        exec "$ROOT/build/scantk-tools" "$cmd" "$@" ;;
+        case $cmd in count-cigars|pack) preset_opts "ref=-T,--reference" -- "$@" ;; esac
+        preset_echo "$cmd" ${PRESET_OPTS[@]+"${PRESET_OPTS[@]}"} "$@"
+        exec "$ROOT/build/scantk-tools" "$cmd" ${PRESET_OPTS[@]+"${PRESET_OPTS[@]}"} "$@" ;;
     gatk)  # any GATK tool, with scantk's jar on the class path so it reads crev: inputs
         [ $# -ge 1 ] || die "usage: scantk gatk TOOL [--java-options \"...\"] ARGS..."
         tool=$1; shift
@@ -198,7 +327,7 @@ case $cmd in
     _test)  # unit tests (make test); not a user command
         SCANTK_EXTRA_CP=$ROOT/build/test-classes run_java io.github.jluquette.scantk.hc.TestMain test "$@" ;;
     help|-h|--help)
-        sed -n '2,19p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' ;;
+        sed -n '2,22p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' ;;
     *)
         die "unknown command '$cmd' (try: scantk help)" ;;
 esac
