@@ -2489,3 +2489,23 @@ scantk bulk now only says it was removed. The hc-on-K-CREV mode of scantk bulk i
 BAM stays covered by tests/e2e). Pipeline: three_step_bulk_pack runs pack --is-bulk; cells' hc depends only on the
 bulk CREV. Tests: hc_sites (members, genotypes == direct GenotypeGVCFs, parts == whole, interval, refusals).
 docs/walkthrough.md: the by-hand run, now in the repo (two 5 Mb regions, parallel hc/pack/collate/refine).
+
+## 2026-12-30: pack joins GVCF parts into one member per chromosome (Joe)
+
+Each -g file used to stay a separate hc/ member (hc/NAME.g.vcf.gz). With 10 Mb hc pieces that is ~300 members per
+whole-genome CREV, each opened several times per region and sample by collate (name check, coverage, two passes,
+reassembly slice), and member names came from file names. Now pack writes one hc/CHROM.g.vcf.gz (+ .tbi) per
+chromosome: the first part's header, then each part's records of CHROM in position order, unchanged (scan_job's
+one-sample/no-gap/no-overlap checks still apply; a second sample is refused by #CHROM line). No bcftools: a part
+holding only CHROM is copied as raw BGZF blocks (only the block where its header ends is recompressed; the EOF block
+is skipped); a part holding several chromosomes is read through its index. The joined file is indexed with
+tbx_index_build3 (same .tbi as tabix: test). A joiner thread does this per chromosome while pack reads the reads;
+with --is-bulk each chromosome's GenotypeGVCFs starts as soon as its joined GVCF is ready (-@ at once), so
+libexec/scantk-bulk-genotype no longer concatenates. Manifest: "gvcfs": {CHROM: ["hc/CHROM.g.vcf.gz"]} and
+"gvcf_sources": {CHROM: [part basenames]}. --remove-gvcfs now checks member == joined file byte for byte and the
+joined file == the parts record for record (no extra records) before deleting the parts. The same file given twice
+is refused. collate finds hc/ members generically, so it needs no change. The joined file is still written as
+OUT.tmp.hc.CHROM.g.vcf.gz next to the output before going into the archive (step (3)).
+Pipeline: the bcftools concat rules (three_step_bulk_hc_join, three_step_hc) are gone; pack takes the chunk GVCFs
+directly (three_step_keep_gvcfs now keeps the chunks). Tests: hc_sites (one member; joined parts == whole GVCF's
+records; .tbi == tabix's; two-chromosome file split; duplicate and two-sample refusals), pack_remove_gvcfs.

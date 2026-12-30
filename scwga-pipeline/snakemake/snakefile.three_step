@@ -68,8 +68,8 @@ def ts_region_names(chrom):
 
 # scantk hc runs as one job per chunk (config three_step_hc_chunk_mb, default 10: the canonical pieces
 # CHROM:1-10000000, CHROM:10000001-20000000, ... of every run, so chunk-edge effects are the same across
-# runs; scan2/tools/chunks/hs37d5.10mb.txt lists them). 0 = one job per whole chromosome. The chunks'
-# GVCFs are concatenated per chromosome.
+# runs; scan2/tools/chunks/hs37d5.10mb.txt lists them). 0 = one job per whole chromosome. pack takes
+# the chunks' GVCFs as they are and joins them into one GVCF per chromosome inside the CREV.
 TS_HC_CHUNK_BP = int(config.get('three_step_hc_chunk_mb', 10)) * 1000000
 
 
@@ -90,6 +90,11 @@ def ts_gvcf_out(path):
     return path if config.get('three_step_keep_gvcfs', False) else temp(path)
 
 
+def ts_hc_gvcfs(prefix, ext=""):
+    """every hc chunk GVCF (or its index, ext=".tbi") of every chromosome under prefix"""
+    return [ "{}/{}.chunk{}.g.vcf.gz{}".format(prefix, c, k, ext) for c in TS_CHRS for k in ts_hc_chunk_names(c) ]
+
+
 def ts_eagle_ref(chrom):
     return config['eagle_refpanel'][str(chrom)]
 
@@ -105,16 +110,16 @@ TS_PAIRS = "--count-pairs-once" if config.get('three_step_count_pairs_once', Fal
 TS_COLLATE_ENV = "SCANTK_COLLATE_PAIR_ONCE=1 " if config.get('three_step_count_pairs_once', False) else ""
 
 
-# The bulk's CREV: scantk pack --is-bulk (W) on its CRAM with its per-chromosome GVCFs (no -b: it is the
-# bulk). pack also genotypes each chromosome's GVCF (GenotypeGVCFs, up to {threads} at once, while it
+# The bulk's CREV: scantk pack --is-bulk (W) on its CRAM with its hc chunks' GVCFs (no -b: it is the
+# bulk), joined per chromosome in the CREV. pack also genotypes each chromosome's GVCF (GenotypeGVCFs, up to {threads} at once, while it
 # reads the CRAM) and stores bulk/CHROM.genotyped.vcf.gz, bulk/CHROM.forced.vcf.gz (the sites each
 # cell's scantk hc --bulk forces) and bulk/CHROM.interval.txt.
 rule three_step_bulk_pack:
     input:
         bam=config['bulk_bam'],
         ref=config['ref'],
-        gvcfs=expand(TS + "/bulk/hc/{chr}.g.vcf.gz", chr=TS_CHRS),
-        tbis=expand(TS + "/bulk/hc/{chr}.g.vcf.gz.tbi", chr=TS_CHRS)
+        gvcfs=lambda wildcards: ts_hc_gvcfs(TS + "/bulk/hc"),
+        tbis=lambda wildcards: ts_hc_gvcfs(TS + "/bulk/hc", ".tbi")
     output:
         crev=TS_BULK_CREV
     log:
@@ -135,8 +140,8 @@ rule three_step_bulk_pack:
         """
 
 
-# The bulk's scantk hc in chunks on its CRAM (the cells' arguments, no --bulk); joined per chromosome,
-# it goes into the bulk's CREV (pack --is-bulk).
+# The bulk's scantk hc in chunks on its CRAM (the cells' arguments, no --bulk); pack --is-bulk joins the
+# chunks per chromosome into the bulk's CREV.
 rule three_step_bulk_hc_chunk:
     input:
         bam=config['bulk_bam'],
@@ -161,22 +166,6 @@ rule three_step_bulk_hc_chunk:
         """
 
 
-rule three_step_bulk_hc_join:
-    input:
-        gvcfs=lambda wildcards: expand(TS + "/bulk/hc/{chr}.chunk{chunk}.g.vcf.gz", chr=wildcards.chr,
-            chunk=ts_hc_chunk_names(wildcards.chr)),
-        tbis=lambda wildcards: expand(TS + "/bulk/hc/{chr}.chunk{chunk}.g.vcf.gz.tbi", chr=wildcards.chr,
-            chunk=ts_hc_chunk_names(wildcards.chr))
-    output:
-        gvcf=temp(TS + "/bulk/hc/{chr}.g.vcf.gz"),
-        tbi=temp(TS + "/bulk/hc/{chr}.g.vcf.gz.tbi")
-    threads: 1
-    resources:
-        mem_mb=2000
-    shell:
-        "bcftools concat -Oz -o {output.gvcf} {input.gvcfs} && tabix -f -p vcf {output.gvcf}"
-
-
 rule three_step_hc_chunk:
     input:
         bam=lambda wildcards: config['sc_bams'][wildcards.sample],
@@ -184,8 +173,10 @@ rule three_step_hc_chunk:
         dbsnp=config['dbsnp'],
         bulk=TS_BULK_CREV
     output:
-        gvcf=temp(TS + "/hc/{sample}/{chr}.chunk{chunk}.g.vcf.gz"),
-        tbi=temp(TS + "/hc/{sample}/{chr}.chunk{chunk}.g.vcf.gz.tbi")
+        # pack joins them into the cell's CREV, the only place later rules read them from; Snakemake
+        # deletes them once the cell's pack job is done (config three_step_keep_gvcfs keeps them)
+        gvcf=ts_gvcf_out(TS + "/hc/{sample}/{chr}.chunk{chunk}.g.vcf.gz"),
+        tbi=ts_gvcf_out(TS + "/hc/{sample}/{chr}.chunk{chunk}.g.vcf.gz.tbi")
     params:
         L=lambda wildcards: ts_hc_chunks(wildcards.chr)[int(wildcards.chunk)]
     log:
@@ -202,37 +193,14 @@ rule three_step_hc_chunk:
         """
 
 
-rule three_step_hc:
-    input:
-        gvcfs=lambda wildcards: expand(TS + "/hc/{sample}/{chr}.chunk{chunk}.g.vcf.gz", sample=wildcards.sample,
-            chr=wildcards.chr, chunk=ts_hc_chunk_names(wildcards.chr)),
-        tbis=lambda wildcards: expand(TS + "/hc/{sample}/{chr}.chunk{chunk}.g.vcf.gz.tbi", sample=wildcards.sample,
-            chr=wildcards.chr, chunk=ts_hc_chunk_names(wildcards.chr))
-    output:
-        # pack copies them into the cell's CREV, the only place later rules read them from; Snakemake
-        # deletes them once every pack job that needs them is done (config three_step_keep_gvcfs keeps them)
-        gvcf=ts_gvcf_out(TS + "/hc/{sample}/{chr}.g.vcf.gz"),
-        tbi=ts_gvcf_out(TS + "/hc/{sample}/{chr}.g.vcf.gz.tbi")
-    log:
-        TS + "/hc/{sample}/{chr}.log"
-    threads: 1
-    resources:
-        mem_mb=2000
-    shell:
-        """
-        if [ $(echo {input.gvcfs} | wc -w) -eq 1 ]; then cp {input.gvcfs} {output.gvcf} && cp {input.tbis} {output.tbi}
-        else bcftools concat -Oz -o {output.gvcf} {input.gvcfs} && tabix -f -p vcf {output.gvcf}; fi >& {log}
-        """
-
-
 rule three_step_pack:
     input:
         bam=lambda wildcards: config['sc_bams'][wildcards.sample],
         ref=config['ref'],
         bulk=TS_BULK_CREV,
-        gvcfs=lambda wildcards: expand(TS + "/hc/{sample}/{chr}.g.vcf.gz", sample=wildcards.sample, chr=TS_CHRS),
-        # pack reads (and copies) the indexes too: as inputs, they stay until pack is done with them
-        tbis=lambda wildcards: expand(TS + "/hc/{sample}/{chr}.g.vcf.gz.tbi", sample=wildcards.sample, chr=TS_CHRS)
+        gvcfs=lambda wildcards: ts_hc_gvcfs(TS + "/hc/" + wildcards.sample),
+        # pack reads the indexes too: as inputs, they stay until pack is done with them
+        tbis=lambda wildcards: ts_hc_gvcfs(TS + "/hc/" + wildcards.sample, ".tbi")
     output:
         crev=TS + "/crev/{sample}.crev"
     log:

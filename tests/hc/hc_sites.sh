@@ -80,12 +80,13 @@ grep -q "WARNING: mini:1-20000 is part of a chromosome" sub.err || fail "no warn
 bpack() { "$ROOT/bin/scantk" pack --is-bulk --java-options "-Xmx1g" -T ref.fa "$@"; }
 bpack -s K -g bulk.g.vcf.gz -o bulk.crev bulk.bam > bulk.log 2>&1 || { tail -20 bulk.log >&2; fail "pack --is-bulk"; }
 bm=$(unzip -l bulk.crev | awk '$4 ~ /^(hc|bulk)\// {print $4}' | sort | tr '\n' ' ')
-[ "$bm" = "bulk/mini.forced.vcf.gz bulk/mini.forced.vcf.gz.tbi bulk/mini.genotyped.vcf.gz bulk/mini.genotyped.vcf.gz.tbi bulk/mini.interval.txt hc/bulk.g.vcf.gz hc/bulk.g.vcf.gz.tbi " ] \
+[ "$bm" = "bulk/mini.forced.vcf.gz bulk/mini.forced.vcf.gz.tbi bulk/mini.genotyped.vcf.gz bulk/mini.genotyped.vcf.gz.tbi bulk/mini.interval.txt hc/mini.g.vcf.gz hc/mini.g.vcf.gz.tbi " ] \
     || fail "pack --is-bulk's members: $bm"
-cmp -s <(unzip -p bulk.crev hc/bulk.g.vcf.gz) bulk.g.vcf.gz || fail "pack --is-bulk changed the GVCF"
+gtext() { unzip -p "$1" hc/mini.g.vcf.gz | gzip -dc; }   # a CREV's joined GVCF, as text
+cmp -s <(gtext bulk.crev) <(gzip -dc bulk.g.vcf.gz) || fail "pack --is-bulk changed the GVCF"
 ls bulk.crev.tmp* > /dev/null 2>&1 && fail "pack --is-bulk left work files: $(ls bulk.crev.tmp*)"
 "$ROOT/bin/scantk" crev info bulk.crev > bulk.info.txt || fail "crev info on the bulk's CREV"
-for m in hc/bulk.g.vcf.gz bulk/mini.genotyped.vcf.gz bulk/mini.forced.vcf.gz bulk/mini.interval.txt; do
+for m in hc/mini.g.vcf.gz bulk/mini.genotyped.vcf.gz bulk/mini.forced.vcf.gz bulk/mini.interval.txt; do
     grep -q "^  $m " bulk.info.txt || { cat bulk.info.txt; fail "crev info does not list $m"; }; done
 unzip -p bulk.crev bulk/mini.genotyped.vcf.gz > bulk.geno.vcf.gz && tabix -p vcf bulk.geno.vcf.gz
 unzip -p bulk.crev bulk/mini.forced.vcf.gz > forced.vcf.gz && tabix -p vcf forced.vcf.gz
@@ -107,6 +108,10 @@ for m in forced genotyped; do
     cmp -s <(unzip -p bulkw.crev bulk/mini.$m.vcf.gz | gzip -dc | grep -v '^#') <(unzip -p bulk.crev bulk/mini.$m.vcf.gz | gzip -dc | grep -v '^#') \
         || fail "pack --is-bulk on two GVCF parts: bulk/mini.$m.vcf.gz differs from the whole GVCF's"
 done
+# the two parts are joined into one member, the whole GVCF's text; the manifest names the parts
+cmp -s <(gtext bulkw.crev) <(gzip -dc bulk.g.vcf.gz) || fail "pack --is-bulk: the joined parts differ from the whole GVCF"
+unzip -p bulkw.crev manifest.json | tr -d ' \n' | grep -q '"gvcfs":{"mini":\["hc/mini.g.vcf.gz"\]},"gvcf_sources":{"mini":\["bulkp1.g.vcf.gz","bulkp2.g.vcf.gz"\]}' \
+    || { unzip -p bulkw.crev manifest.json; fail "pack: gvcfs/gvcf_sources not in the manifest"; }
 # part of the chromosome: members still named by chromosome, the interval recorded; scantk hc --bulk
 # refuses a -L outside it
 bpack -g bulkpart.g.vcf.gz -o bulkpart.crev bulk.bam > bulkpart.log 2>&1 || { tail -20 bulkpart.log >&2; fail "pack --is-bulk on mini:1-30000"; }
@@ -143,7 +148,7 @@ pack() { "$ROOT/bin/scantk" pack -T ref.fa "$@"; }
 # K: the reads are compared with crev make's below, and collate reads the run's samples from K CREVs here
 pack -@ 2 -s K -g cell.g.vcf.gz -o pack.crev cell.bam > pack.log 2>&1 || { cat pack.log; fail "scantk pack"; }
 pack -s K -g cellpart.g.vcf.gz -g cellpart2.g.vcf.gz -o pack2.crev cell.bam > pack2.log 2>&1 || { cat pack2.log; fail "scantk pack on two parts"; }
-for m in manifest.json reads.cram reads.cram.crai evidence.tsv.gz evidence.tsv.gz.tbi hc/cell.g.vcf.gz hc/cell.g.vcf.gz.tbi; do
+for m in manifest.json reads.cram reads.cram.crai evidence.tsv.gz evidence.tsv.gz.tbi hc/mini.g.vcf.gz hc/mini.g.vcf.gz.tbi; do
     unzip -l pack.crev | awk '{print $4}' | grep -qx "$m" || fail "pack.crev has no $m"
 done
 cmp -s <(samtools view -T ref.fa <(unzip -p pack.crev reads.cram)) <(samtools view -T ref.fa <(unzip -p cell.crev reads.cram)) \
@@ -152,6 +157,25 @@ ne=$(($(unzip -p pack.crev evidence.tsv.gz | gzip -dc | wc -l) - 1))
 [ "$ne" -gt 0 ] || fail "pack's evidence table is empty"
 cmp -s <(unzip -p pack.crev evidence.tsv.gz | gzip -dc) <(unzip -p pack2.crev evidence.tsv.gz | gzip -dc) \
     || fail "pack on two GVCF parts differs from pack on the whole GVCF"
+# the hc pieces are joined into one member with the whole GVCF's records (headers differ only in hc's
+# command line) and the index tabix would build
+cmp -s <(gtext pack2.crev | grep -v '^#') <(gzip -dc cell.g.vcf.gz | grep -v '^#') || fail "pack: the joined hc pieces' records differ from the whole GVCF's"
+unzip -p pack2.crev hc/mini.g.vcf.gz > j2.g.vcf.gz && tabix -p vcf j2.g.vcf.gz
+cmp -s <(unzip -p pack2.crev hc/mini.g.vcf.gz.tbi | gzip -dc) <(gzip -dc j2.g.vcf.gz.tbi) || fail "pack: the joined GVCF's index differs from tabix's"
+if pack -g cell.g.vcf.gz -g cell.g.vcf.gz -o packdup.crev cell.bam > packdup.log 2>&1; then fail "pack accepted the same GVCF twice"; fi
+grep -q "is given twice" packdup.log || { cat packdup.log; fail "pack's duplicate refusal does not say why"; }
+if pack -g cellpart.g.vcf.gz -g bulkp2.g.vcf.gz --partial -o packmix.crev cell.bam > packmix.log 2>&1; then fail "pack joined GVCFs of two samples"; fi
+grep -q "have different samples" packmix.log || { cat packmix.log; fail "pack's two-sample refusal does not say why"; }
+# a GVCF holding two chromosomes (mini and a copy, mini2) is split into one member per chromosome, each with
+# that chromosome's records and the file's header (read through the index, not copied as blocks)
+(cat ref.fa; echo ">mini2"; tail -n +2 ref.fa) > ref2.fa && samtools faidx ref2.fa && samtools dict ref2.fa > ref2.dict 2> /dev/null
+samtools view -H cell.bam | awk -v l=$LEN '{print} /^@SQ.*SN:mini\t/ {print "@SQ\tSN:mini2\tLN:" l}' > two.h.sam
+samtools reheader two.h.sam cell.bam > cell2.bam && samtools index cell2.bam
+(gzip -dc cell.g.vcf.gz | grep '^##'; echo "##contig=<ID=mini2,length=$LEN>"; gzip -dc cell.g.vcf.gz | grep '^#CHROM'
+ gzip -dc cell.g.vcf.gz | grep -v '^#'; gzip -dc cell.g.vcf.gz | grep -v '^#' | sed 's/^mini\t/mini2\t/') | bgzip > two.g.vcf.gz && tabix -p vcf two.g.vcf.gz
+"$ROOT/bin/scantk" pack -T ref2.fa -g two.g.vcf.gz -o two.crev cell2.bam > two.log 2>&1 || { cat two.log; fail "pack on a two-chromosome GVCF"; }
+for c in mini mini2; do
+    cmp -s <(unzip -p two.crev hc/$c.g.vcf.gz | gzip -dc) <(tabix -h two.g.vcf.gz $c) || fail "pack: hc/$c.g.vcf.gz is not two.g.vcf.gz's $c"; done
 # every evidence row is a pileup row of hc-sites --reads, with the same counts, unless the GVCF names it
 # (hc-sites does not match padded GVCF alleles) or it is at or next to an hSNP (hc-sites piles up elsewhere)
 gzip -dc pile.tsv.gz | awk -F'\t' 'NR > 1 && $10 == 2 {print $2"\t"$4"\t"$5"\t"$8"\t"$9}' | sort > hs_pile.txt
@@ -188,7 +212,7 @@ grep -q "has no bulk/mini.genotyped.vcf.gz" packbad.log || { cat packbad.log; fa
 # the default scheme, W: everything but the reads comes from the BAM, so it equals the K CREV's
 pack -g cell.g.vcf.gz -o packw.crev cell.bam > packw.log 2>&1 || { cat packw.log; fail "scantk pack (W)"; }
 unzip -p packw.crev manifest.json | tr -d ' \n' | grep -q '"scheme":"W"' || fail "pack: the default scheme is not W"
-for m in evidence.tsv.gz stats/noise.tsv.gz hc/cell.g.vcf.gz; do
+for m in evidence.tsv.gz stats/noise.tsv.gz hc/mini.g.vcf.gz hc/mini.g.vcf.gz.tbi; do
     cmp -s <(unzip -p packw.crev $m) <(unzip -p pack.crev $m) || fail "pack W: $m differs from pack K"; done
 echo "pack: PASS ($ne evidence rows; reads as crev make; two parts == whole; truncated GVCF refused; --partial ok;"
 echo "      background tables: $(cut -d'(' -f2 bgcheck.log | tr -d ')'); totals consistent; bulk without genotyped sites refused)"

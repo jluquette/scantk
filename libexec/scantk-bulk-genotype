@@ -2,17 +2,16 @@
 # scantk-bulk-genotype: internal to scantk pack --is-bulk (not a user command). Genotypes the bulk's
 # GVCFs, one chromosome per job, while pack reads the bulk's CRAM:
 #
-#   scantk-bulk-genotype -R REF.fa -o PREFIX [-j JOBS] [--java-options "..."] CHROM=GVCF[,GVCF...] ...
+#   scantk-bulk-genotype -R REF.fa -o PREFIX [-j JOBS] [--java-options "..."] CHROM=GVCF ...
 #
-# For each CHROM (its GVCF parts in position order):
-#   1. GenotypeGVCFs on the chromosome's GVCF (several parts are concatenated first, to
-#      PREFIX.CHROM.g.vcf.gz): PREFIX.CHROM.genotyped.vcf.gz(.tbi). collate gather reads it
+# For each CHROM (GVCF: the chromosome's GVCF, as pack joined it from the parts):
+#   1. GenotypeGVCFs on it: PREFIX.CHROM.genotyped.vcf.gz(.tbi). collate gather reads it
 #      (germline classes, phasing), and so does scantk pack -b (the cells' background tables).
 #   2. Its non-reference sites, without genotypes: PREFIX.CHROM.forced.vcf.gz(.tbi). scantk hc
 #      --bulk forces them into each cell's calling.
 # pack adds these files to the bulk's CREV as bulk/CHROM.genotyped.vcf.gz and bulk/CHROM.forced.vcf.gz
 # and removes them. (Until 2026-12-30 this was scantk bulk, a separate command after pack.)
-# Up to JOBS chromosomes at once (default 1). Logs: PREFIX.CHROM.genotype.log (kept only on failure).
+# pack starts one per chromosome as its joined GVCF is ready. Up to JOBS chromosomes at once (default 1). Logs: PREFIX.CHROM.genotype.log (kept only on failure).
 set -euo pipefail
 
 die() { echo "scantk pack --is-bulk: $*" >&2; exit 2; }
@@ -36,19 +35,10 @@ done
 for t in bcftools tabix; do command -v $t > /dev/null || die "$t not found on PATH (needed to genotype the bulk)"; done
 
 one() {   # one CHROM=GVCF[,GVCF...]
-    local chrom=${1%%=*} list=${1#*=} g log
+    local chrom=${1%%=*} g=${1#*=} log
     local p=$PREFIX.$chrom
     log=$p.genotype.log
     : > "$log"
-    IFS=, read -ra parts <<< "$list"
-    if [ ${#parts[@]} -eq 1 ]; then
-        g=${parts[0]}
-    else
-        g=$p.g.vcf.gz
-        trace "$(q bcftools concat -Oz -o "$g" "${parts[@]}"); $(q tabix -f -p vcf "$g")"
-        { bcftools concat -Oz -o "$g" "${parts[@]}" && tabix -f -p vcf "$g"; } >> "$log" 2>&1 \
-            || { tail -20 "$log" >&2; die "could not join the GVCF parts of $chrom"; }
-    fi
     local cmd=("$SCANTK" gatk GenotypeGVCFs ${JOPTS:+--java-options "$JOPTS"} -R "$REF" -V "$g" -L "$chrom"
                -O "$p.genotyped.vcf.gz")
     trace "$(q "${cmd[@]}") >> $(q "$log") 2>&1"
@@ -58,7 +48,6 @@ one() {   # one CHROM=GVCF[,GVCF...]
     { bcftools view --include 'GT="alt"' "$p.genotyped.vcf.gz" | bcftools view --drop-genotypes -Oz -o "$p.forced.vcf.gz" \
         && tabix -f -p vcf "$p.forced.vcf.gz"; } >> "$log" 2>&1 \
         || { tail -20 "$log" >&2; die "could not write the forced sites of $chrom"; }
-    [ ${#parts[@]} -eq 1 ] || rm -f "$g" "$g.tbi"
     echo "scantk pack --is-bulk: $chrom: $(bcftools view -H "$p.forced.vcf.gz" | wc -l) non-reference sites" >&2
     rm -f "$log"
 }

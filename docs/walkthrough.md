@@ -8,7 +8,7 @@ Samples (all CRAMs):
 - **Cross-sample panel:** donor 1465, with 1465_heart (its bulk) and 1465_neuron12.
 
 The steps:
-1. **Per sample:** `scantk hc` on each piece of the CRAM, then `scantk pack` gathers the pieces into the
+1. **Per sample:** `scantk hc` on each piece of the CRAM, then `scantk pack` joins the pieces into the
    sample's CREV.
    - A CREV is one file holding the reads (W qualities by default), the GVCFs and the evidence tables. It is
      the sample's long-term copy, for later runs' panels.
@@ -37,8 +37,9 @@ Below, `&` runs a command in the background and `wait` waits for all of them. Ev
 
 ## 1. Bulks: hc in pieces, then pack --is-bulk
 
-`pack --is-bulk` gathers the GVCF pieces into the bulk's CREV. While it reads the CRAM, it also runs
-GenotypeGVCFs on the bulk's GVCF and stores three members:
+`pack --is-bulk` joins the GVCF pieces into one GVCF per chromosome in the bulk's CREV
+(`hc/22.g.vcf.gz`). While it reads the CRAM, it also runs GenotypeGVCFs on that GVCF and stores three
+members:
 - `bulk/22.genotyped.vcf.gz`, used by collate gather;
 - `bulk/22.forced.vcf.gz`, the sites each cell's `hc --bulk` forces;
 - `bulk/22.interval.txt`.
@@ -54,7 +55,7 @@ for b in 4643_liver 1465_heart; do
     scantk pack --is-bulk -@ 2 -g hc/$b.22.part1.g.vcf.gz -g hc/$b.22.part2.g.vcf.gz \
         -o bulk/$b.crev $C/$b.chr22.cram > bulk/$b.pack.log 2>&1 &
 done; wait
-scantk crev info bulk/4643_liver.crev    # scheme W; hc/ the two pieces; bulk/ genotyped, forced, interval
+scantk crev info bulk/4643_liver.crev    # scheme W; hc/22.g.vcf.gz (the two pieces joined); bulk/ genotyped, forced, interval
 ```
 
 ## 2. Step 1, per cell: hc in pieces (with the donor's bulk), then pack

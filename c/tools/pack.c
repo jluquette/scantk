@@ -4,7 +4,7 @@
  * cells; then refine per cell). pack writes:
  *
  *   reads.cram(.crai), manifest.json   the cell's reads, exactly as scantk crev make keeps them
- *   hc/NAME(.tbi)                      each GVCF given, as it is (NAME: its file name)
+ *   hc/CHROM.g.vcf.gz(.tbi)            the GVCF of each chromosome: the parts given (-g) joined, records as given
  *   evidence.tsv.gz(.tbi)              the pileup evidence table (below)
  *   stats/noise.tsv.gz                 background: <NON_REF> reads at reference-block positions
  *   stats/germline.tsv.gz              background: the cell at the bulk's variant sites (--bulk)
@@ -55,6 +55,7 @@
 
 #include <htslib/bgzf.h>
 #include <htslib/faidx.h>
+#include <htslib/hfile.h>
 #include <htslib/hts.h>
 #include <htslib/kstring.h>
 #include <htslib/sam.h>
@@ -106,9 +107,12 @@ typedef struct {
     char **bulks; int nbulk;
     bgacc_t bg;
     char *noise_path, *germ_path;
-    /* --is-bulk: the genotyping (libexec/scantk-bulk-genotype), running while the reads are read */
+    /* the joined GVCF per chromosome, and --is-bulk's genotyping (libexec/scantk-bulk-genotype), both in the
+     * joiner thread while the reads are read */
     int is_bulk; const char *jopts;
-    pid_t geno_pid; char *geno_prefix;
+    char *join_prefix, *geno_prefix;
+    pid_t *geno_pids; int geno_max;
+    pthread_t join_th; pthread_mutex_t jmu; int join_started, jstop, join_err;
 } pack_t;
 
 static void usage(FILE *f)
@@ -123,8 +127,10 @@ static void usage(FILE *f)
         "sample's long-term copy (e.g. for later runs' panels); its own run reads the CRAM (W reads\n"
         "are lossy, so scantk collate refuses them for the run's own samples).\n"
         "  -T, --reference FILE     reference FASTA (with .fai)\n"
-        "  -g, --gvcf FILE          the cell's GVCF from scantk hc (BP_RESOLUTION, tabix-indexed);\n"
-        "                           repeat for several files; each chromosome must be covered whole\n"
+        "  -g, --gvcf FILE          the sample's GVCF from scantk hc (BP_RESOLUTION, tabix-indexed);\n"
+        "                           repeat for several files (e.g. hc's pieces). The CREV holds one\n"
+        "                           GVCF per chromosome, hc/CHROM.g.vcf.gz: the parts joined in\n"
+        "                           position order (records unchanged; one sample; no gap or overlap)\n"
         "  -o, --output FILE        the CREV file to write; written whole, then renamed into place\n"
         "  -@, --threads INT        threads: GVCF readers, and htslib's for the reads [0: one reader]\n"
         "  -s, --scheme NAME        base qualities in the CREV: K (unchanged), W0 or W (see crev make) [W]\n"
@@ -137,9 +143,9 @@ static void usage(FILE *f)
         "      --count-pairs-once   evidence counts: overlapping mates of a read pair count once at a\n"
         "                           position (same allele: once; different: the higher base quality;\n"
         "                           a tie: neither) [off: every read counts, as classic SCAN2]\n"
-        "      --remove-gvcfs       after the CREV is in place, check that its copy of each GVCF and\n"
-        "                           index matches the file byte for byte, then delete the originals\n"
-        "                           (nothing is deleted if pack fails or any copy differs)\n"
+        "      --remove-gvcfs       after the CREV is in place, check that its GVCFs hold exactly the\n"
+        "                           records of the -g files, then delete those files and their indexes\n"
+        "                           (nothing is deleted if pack fails or any check fails)\n"
         "      --is-bulk            this sample is the donor's bulk: also genotype its GVCFs\n"
         "                           (GenotypeGVCFs, -@ chromosomes at once, while the reads are read)\n"
         "                           and store bulk/CHROM.genotyped.vcf.gz, bulk/CHROM.forced.vcf.gz\n"
@@ -182,30 +188,61 @@ static int member_matches(int cfd, const char *crev, const char *name, const cha
     return ret;
 }
 
-/* --remove-gvcfs: every GVCF and index is checked against the CREV first; only then are any deleted */
+static void join_path(const pack_t *P, int k, kstring_t *s);
+
+/* 0 if `path`'s records of `chrom` (through its index) are next in `jr` (the joined GVCF's records) */
+static int records_match(const char *path, const char *chrom, htsFile *jf, tbx_t *jt, hts_itr_t *ji, kstring_t *a, kstring_t *b)
+{
+    htsFile *fp = hts_open(path, "r");
+    tbx_t *tbx = fp ? tbx_index_load(path) : NULL;
+    hts_itr_t *itr = tbx ? tbx_itr_querys(tbx, chrom) : NULL;
+    int ret = itr ? 0 : -1, r;
+    while (ret == 0 && (r = tbx_itr_next(fp, tbx, itr, a)) >= 0)
+        if (tbx_itr_next(jf, jt, ji, b) < 0 || a->l != b->l || memcmp(a->s, b->s, a->l) != 0) ret = -1;
+    if (itr) hts_itr_destroy(itr);
+    if (tbx) tbx_destroy(tbx);
+    if (fp) hts_close(fp);
+    return ret;
+}
+
+/* --remove-gvcfs: each chromosome's member is checked byte for byte against the joined GVCF, and the joined
+ * GVCF record for record against the parts; only when every check passes are the parts deleted */
 static int remove_gvcfs(const pack_t *P, const char *crev)
 {
     int cfd = open(crev, O_RDONLY), ret = 0;
     if (cfd < 0) { tool_err(TOOL, "cannot open %s: %s", crev, strerror(errno)); return -1; }
-    kstring_t name = {0}, tbi = {0};
-    for (int pass = 0; pass < 2 && ret == 0; pass++)
-        for (int i = 0; i < P->ngvcf && ret == 0; i++) {
-            name.l = 0; tbi.l = 0;
-            ksprintf(&name, "hc/%s", base_name(P->gvcf_paths[i]));
-            ksprintf(&tbi, "%s.tbi", P->gvcf_paths[i]);
-            if (pass == 0) {
-                if (member_matches(cfd, crev, name.s, P->gvcf_paths[i]) < 0) ret = -1;
-                kputs(".tbi", &name);
-                if (ret == 0 && member_matches(cfd, crev, name.s, tbi.s) < 0) ret = -1;
-            } else if (unlink(P->gvcf_paths[i]) < 0 || unlink(tbi.s) < 0) {
-                tool_err(TOOL, "cannot delete %s or its index: %s", P->gvcf_paths[i], strerror(errno)); ret = -1;
+    kstring_t name = {0}, jp = {0}, a = {0}, b = {0};
+    for (int k = 0; k < P->nj && ret == 0; k++) {
+        const job_t *j = &P->J[k];
+        name.l = 0; jp.l = 0;
+        ksprintf(&name, "hc/%s.g.vcf.gz", j->chrom);
+        join_path(P, k, &jp);
+        if (member_matches(cfd, crev, name.s, jp.s) < 0) { ret = -1; break; }
+        kputs(".tbi", &name); kputs(".tbi", &jp);
+        if (member_matches(cfd, crev, name.s, jp.s) < 0) { ret = -1; break; }
+        jp.l -= 4; jp.s[jp.l] = 0;
+        htsFile *jf = hts_open(jp.s, "r");
+        tbx_t *jt = jf ? tbx_index_load(jp.s) : NULL;
+        hts_itr_t *ji = jt ? tbx_itr_querys(jt, j->chrom) : NULL;
+        if (!ji) { tool_err(TOOL, "cannot read %s", jp.s); ret = -1; }
+        for (int q = 0; q < j->nparts && ret == 0; q++)
+            if (records_match(j->parts[q].path, j->chrom, jf, jt, ji, &a, &b) < 0) {
+                tool_err(TOOL, "%s: the records of %s in %s differ from the joined GVCF", crev, j->chrom, j->parts[q].path); ret = -1;
             }
-        }
+        if (ret == 0 && tbx_itr_next(jf, jt, ji, &b) >= 0) { tool_err(TOOL, "%s: the joined GVCF of %s has more records than its parts", crev, j->chrom); ret = -1; }
+        if (ji) hts_itr_destroy(ji);
+        if (jt) tbx_destroy(jt);
+        if (jf) hts_close(jf);
+    }
+    for (int i = 0; i < P->ngvcf && ret == 0; i++) {
+        name.l = 0; ksprintf(&name, "%s.tbi", P->gvcf_paths[i]);
+        if (unlink(P->gvcf_paths[i]) < 0 || unlink(name.s) < 0) { tool_err(TOOL, "cannot delete %s or its index: %s", P->gvcf_paths[i], strerror(errno)); ret = -1; }
+    }
     if (ret == 0)
-        fprintf(stderr, "scantk pack: %s: its copies of the %d GVCFs match; deleted the originals\n", crev, P->ngvcf);
+        fprintf(stderr, "scantk pack: %s: its GVCFs hold every record of the %d GVCF files; deleted the originals\n", crev, P->ngvcf);
     else
         fprintf(stderr, "scantk pack: %s is complete, but the GVCFs were not deleted\n", crev);
-    free(name.s); free(tbi.s); close(cfd);
+    free(name.s); free(jp.s); free(a.s); free(b.s); close(cfd);
     return ret;
 }
 
@@ -448,29 +485,145 @@ static int on_read(void *ctx, const sam_hdr_t *hdr, const bam1_t *b)
     return 0;
 }
 
-/* --is-bulk: start libexec/scantk-bulk-genotype on the GVCFs (CHROM=PART[,PART...]), in its own process group */
-static int geno_start(pack_t *P, const char *ref, const char *out, int jobs)
+/* ---- one GVCF member per chromosome ----
+ * The GVCF parts of a chromosome (e.g. scantk hc's 10 Mb pieces) are joined into hc/CHROM.g.vcf.gz: the first
+ * part's header, then every part's records of CHROM in position order (scan_job checks that they are one
+ * unbroken stretch). A part holding only CHROM is copied as compressed BGZF blocks (only the block where its
+ * header ends is recompressed); a part with other chromosomes too is read through its index. The joined file
+ * (OUT.tmp.hc.CHROM.g.vcf.gz) is then tabix-indexed. With --is-bulk, each chromosome's genotyping
+ * (libexec/scantk-bulk-genotype, own process group) starts as soon as its joined GVCF is ready, -@ at once. */
+
+static void join_path(const pack_t *P, int k, kstring_t *s) { ksprintf(s, "%s.%s.g.vcf.gz", P->join_prefix, P->J[k].chrom); }
+
+/* the #CHROM line of a GVCF (its sample column), for the same-sample check */
+static int chrom_line(const char *path, kstring_t *s)
+{
+    BGZF *f = bgzf_open(path, "r");
+    if (!f) return -1;
+    int r;
+    s->l = 0;
+    while ((r = bgzf_getline(f, '\n', s)) >= 0 && s->l && s->s[0] == '#' && strncmp(s->s, "#CHROM", 6) != 0) ;
+    bgzf_close(f);
+    return r >= 0 && strncmp(s->s, "#CHROM", 6) == 0 ? 0 : -1;
+}
+
+/* append part `path`'s records of `chrom` (and its header, if `header`) to `out` */
+static int join_part(BGZF *out, const char *path, const char *chrom, int header)
+{
+    int ret = -1, ns = 0;
+    tbx_t *tbx = tbx_index_load(path);
+    const char **names = tbx ? tbx_seqnames(tbx, &ns) : NULL;
+    if (!tbx || !names) { tool_err(TOOL, "cannot read the index of %s", path); goto done0; }
+    kstring_t line = {0};
+    if (ns == 1 && strcmp(names[0], chrom) == 0) {
+        /* only this chromosome: the header lines (written or skipped), the rest of the block they end in
+         * (recompressed), then the following compressed blocks as they are, without the EOF block */
+        BGZF *in = bgzf_open(path, "r");
+        if (!in) { tool_err(TOOL, "cannot open %s", path); goto done1; }
+        if (in->is_compressed == 0) { tool_err(TOOL, "%s is not BGZF-compressed", path); bgzf_close(in); goto done1; }
+        int r;
+        while ((r = bgzf_getline(in, '\n', &line)) >= 0 && line.l && line.s[0] == '#') {
+            if (header && (bgzf_write(out, line.s, line.l) < 0 || bgzf_write(out, "\n", 1) < 0)) { bgzf_close(in); goto werr; }
+        }
+        if (r >= 0) {   /* the first record, then what is left of its block */
+            if (bgzf_write(out, line.s, line.l) < 0 || bgzf_write(out, "\n", 1) < 0) { bgzf_close(in); goto werr; }
+            if (in->block_offset < in->block_length &&
+                bgzf_write(out, (char *)in->uncompressed_block + in->block_offset, (size_t)(in->block_length - in->block_offset)) < 0) { bgzf_close(in); goto werr; }
+            if (bgzf_flush(out) < 0) { bgzf_close(in); goto werr; }
+            /* the next block starts where the reader stopped reading the file */
+            off_t next = htell(in->fp), size = -1;
+            int fd = open(path, O_RDONLY);
+            if (fd >= 0) { size = lseek(fd, 0, SEEK_END); }
+            static const uint8_t eof[28] = {0x1f,0x8b,8,4,0,0,0,0,0,0xff,6,0,0x42,0x43,2,0,0x1b,0,3,0,0,0,0,0,0,0,0,0};
+            uint8_t tail[28];
+            if (fd < 0 || size < next) { tool_err(TOOL, "cannot read %s", path); if (fd >= 0) close(fd); bgzf_close(in); goto done1; }
+            if (size - next >= 28 && pread(fd, tail, 28, size - 28) == 28 && memcmp(tail, eof, 28) == 0) size -= 28;
+            enum { BUF = 1 << 20 };
+            char *buf = malloc(BUF);
+            for (off_t at = next; buf && at < size; ) {
+                size_t n = size - at < BUF ? (size_t)(size - at) : BUF;
+                if (pread(fd, buf, n, at) != (ssize_t)n) { tool_err(TOOL, "cannot read %s", path); free(buf); close(fd); bgzf_close(in); goto done1; }
+                if (bgzf_raw_write(out, buf, n) != (ssize_t)n) { free(buf); close(fd); bgzf_close(in); goto werr; }
+                at += n;
+            }
+            if (!buf) { tool_err(TOOL, "out of memory"); close(fd); bgzf_close(in); goto done1; }
+            free(buf); close(fd);
+        } else if (r < -1) { tool_err(TOOL, "cannot read %s", path); bgzf_close(in); goto done1; }
+        bgzf_close(in);
+    } else {
+        /* several chromosomes in the file: header from the start, records through the index */
+        htsFile *fp = hts_open(path, "r");
+        if (!fp) { tool_err(TOOL, "cannot open %s", path); goto done1; }
+        if (header) {
+            const char *h = NULL;
+            kstring_t hs = {0};
+            BGZF *b = bgzf_open(path, "r");
+            while (b && bgzf_getline(b, '\n', &hs) >= 0 && hs.l && hs.s[0] == '#')
+                if (bgzf_write(out, hs.s, hs.l) < 0 || bgzf_write(out, "\n", 1) < 0) { h = "w"; break; }
+            if (b) bgzf_close(b);
+            free(hs.s);
+            if (!b || h) { hts_close(fp); if (!b) tool_err(TOOL, "cannot open %s", path); else goto werr; goto done1; }
+        }
+        hts_itr_t *itr = tbx_itr_querys(tbx, chrom);
+        int r = 0;
+        while (itr && (r = tbx_itr_next(fp, tbx, itr, &line)) >= 0)
+            if (bgzf_write(out, line.s, line.l) < 0 || bgzf_write(out, "\n", 1) < 0) { hts_itr_destroy(itr); hts_close(fp); goto werr; }
+        if (itr) hts_itr_destroy(itr);
+        hts_close(fp);
+        if (r < -1) { tool_err(TOOL, "cannot read %s", path); goto done1; }
+    }
+    ret = 0;
+    goto done1;
+ werr:
+    tool_err(TOOL, "cannot write the joined GVCF of %s", chrom);
+ done1:
+    free(line.s);
+ done0:
+    free(names);
+    if (tbx) tbx_destroy(tbx);
+    return ret;
+}
+
+/* join chromosome k's parts into its joined file and index it */
+static int join_chrom(pack_t *P, int k)
+{
+    job_t *j = &P->J[k];
+    kstring_t path = {0}, first = {0}, other = {0};
+    int ret = -1;
+    join_path(P, k, &path);
+    if (chrom_line(j->parts[0].path, &first) < 0) { tool_err(TOOL, "%s has no #CHROM line", j->parts[0].path); goto done; }
+    for (int q = 1; q < j->nparts; q++)
+        if (chrom_line(j->parts[q].path, &other) < 0 || strcmp(first.s, other.s) != 0) {
+            tool_err(TOOL, "%s and %s have different samples (or no #CHROM line)", j->parts[0].path, j->parts[q].path); goto done;
+        }
+    BGZF *out = bgzf_open(path.s, "w");
+    if (!out) { tool_err(TOOL, "cannot create %s", path.s); goto done; }
+    for (int q = 0; q < j->nparts; q++)
+        if (join_part(out, j->parts[q].path, j->chrom, q == 0) < 0) { bgzf_close(out); goto done; }
+    if (bgzf_close(out) < 0) { tool_err(TOOL, "cannot finish %s", path.s); goto done; }
+    if (tbx_index_build3(path.s, NULL, 0, 1, &tbx_conf_vcf) < 0) { tool_err(TOOL, "cannot index %s", path.s); goto done; }
+    ret = 0;
+ done:
+    free(path.s); free(first.s); free(other.s);
+    return ret;
+}
+
+/* --is-bulk: start the genotyping of chromosome k (its joined GVCF), in its own process group */
+static pid_t geno_spawn(pack_t *P, int k)
 {
     char exe[4096];
     ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
     if (n <= 0) { tool_err(TOOL, "cannot find scantk-tools' own path (for --is-bulk)"); return -1; }
     exe[n] = 0;
     char *sl = strrchr(exe, '/'); if (sl) *sl = 0;          /* ROOT/build */
-    kstring_t helper = {0}, pre = {0}, js = {0};
+    kstring_t helper = {0}, spec = {0}, g = {0};
     ksprintf(&helper, "%s/../libexec/scantk-bulk-genotype", exe);
-    ksprintf(&pre, "%s.tmp.bulk", out);
-    ksprintf(&js, "%d", jobs > 0 ? jobs : 1);
-    char **av = calloc((size_t)(P->nj + 12), sizeof *av);
-    kstring_t *specs = calloc((size_t)P->nj, sizeof *specs);
-    int a = 0;
-    av[a++] = helper.s; av[a++] = "-R"; av[a++] = (char *)ref; av[a++] = "-o"; av[a++] = pre.s; av[a++] = "-j"; av[a++] = js.s;
+    join_path(P, k, &g);
+    ksprintf(&spec, "%s=%s", P->J[k].chrom, g.s);
+    char *av[10]; int a = 0;
+    av[a++] = helper.s; av[a++] = "-R"; av[a++] = (char *)P->ref_path; av[a++] = "-o"; av[a++] = P->geno_prefix;
     if (P->jopts) { av[a++] = "--java-options"; av[a++] = (char *)P->jopts; }
-    for (int k = 0; k < P->nj; k++) {
-        ksprintf(&specs[k], "%s=", P->J[k].chrom);
-        for (int q = 0; q < P->J[k].nparts; q++) ksprintf(&specs[k], "%s%s", q ? "," : "", P->J[k].parts[q].path);
-        av[a++] = specs[k].s;
-    }
-    av[a] = NULL;
+    av[a++] = spec.s; av[a] = NULL;
     fflush(NULL);
     pid_t pid = fork();
     if (pid == 0) {
@@ -479,23 +632,59 @@ static int geno_start(pack_t *P, const char *ref, const char *out, int jobs)
         fprintf(stderr, "scantk pack: cannot run %s: %s\n", av[0], strerror(errno));
         _exit(127);
     }
-    for (int k = 0; k < P->nj; k++) free(specs[k].s);
-    free(specs); free(av); free(helper.s); free(js.s);
-    if (pid < 0) { tool_err(TOOL, "cannot start the bulk's genotyping: %s", strerror(errno)); free(pre.s); return -1; }
-    setpgid(pid, pid);
-    P->geno_pid = pid; P->geno_prefix = pre.s;
-    return 0;
+    if (pid > 0) setpgid(pid, pid);
+    else tool_err(TOOL, "cannot start the bulk's genotyping: %s", strerror(errno));
+    free(helper.s); free(spec.s); free(g.s);
+    return pid;
 }
 
-/* wait for the genotyping; 0 if it succeeded */
-static int geno_wait(pack_t *P)
+static int geno_reap(pid_t pid)
 {
     int st = 0;
-    if (P->geno_pid <= 0) return 0;
-    while (waitpid(P->geno_pid, &st, 0) < 0 && errno == EINTR) ;
-    P->geno_pid = 0;
-    if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) { tool_err(TOOL, "genotyping the bulk failed (messages above)"); return -1; }
-    return 0;
+    while (waitpid(pid, &st, 0) < 0) if (errno != EINTR) return -1;
+    return WIFEXITED(st) && WEXITSTATUS(st) == 0 ? 0 : -1;
+}
+
+/* the joiner thread: join each chromosome in turn; with --is-bulk start its genotyping (at most P->geno_max at once) */
+static void *joiner(void *arg)
+{
+    pack_t *P = arg;
+    int err = 0, oldest = 0;
+    for (int k = 0; k < P->nj && !err; k++) {
+        if (join_chrom(P, k) < 0) { err = 1; break; }
+        if (!P->is_bulk) continue;
+        while (k - oldest >= P->geno_max) {   /* at capacity: wait for the oldest */
+            pid_t p = P->geno_pids[oldest]; P->geno_pids[oldest++] = 0;
+            if (geno_reap(p) < 0) { tool_err(TOOL, "genotyping %s failed (messages above)", P->J[oldest - 1].chrom); err = 1; break; }
+        }
+        if (err) break;
+        pthread_mutex_lock(&P->jmu);
+        if (!P->jstop) P->geno_pids[k] = geno_spawn(P, k);
+        pid_t p = P->geno_pids[k];
+        pthread_mutex_unlock(&P->jmu);
+        if (p <= 0) { err = 1; break; }
+    }
+    for (int k = oldest; k < P->nj; k++) {
+        pid_t p = P->geno_pids[k];
+        if (p <= 0) continue;
+        if (err) kill(-p, SIGTERM);
+        if (geno_reap(p) < 0 && !err) { tool_err(TOOL, "genotyping %s failed (messages above)", P->J[k].chrom); err = 1; }
+        P->geno_pids[k] = 0;
+    }
+    P->join_err = err;
+    return NULL;
+}
+
+/* stop the genotyping (pack failed) and wait for the joiner */
+static void joiner_stop(pack_t *P)
+{
+    if (!P->join_started) return;
+    pthread_mutex_lock(&P->jmu);
+    P->jstop = 1;
+    for (int k = 0; k < P->nj; k++) if (P->geno_pids && P->geno_pids[k] > 0) kill(-P->geno_pids[k], SIGTERM);
+    pthread_mutex_unlock(&P->jmu);
+    pthread_join(P->join_th, NULL);
+    P->join_started = 0;
 }
 
 /* --is-bulk: the part of chromosome k its GVCF covers, as scantk hc -L names it */
@@ -509,8 +698,9 @@ static int on_done(void *ctx, const sam_hdr_t *hdr, kstring_t *m)
 {
     pack_t *P = ctx;
     (void)hdr;
-    if (P->is_bulk && geno_wait(P) < 0) return -1;
     if (finish_before(P, P->nj) < 0) return -1;
+    pthread_join(P->join_th, NULL); P->join_started = 0;
+    if (P->join_err) return -1;
     if (bgzf_close(P->ev) < 0) { P->ev = NULL; tool_err(TOOL, "cannot finish %s", P->ev_path); return -1; }
     P->ev = NULL;
     tbx_conf_t conf = tbx_conf_vcf;
@@ -525,7 +715,12 @@ static int on_done(void *ctx, const sam_hdr_t *hdr, kstring_t *m)
     ksprintf(m, "}, \"gvcfs\": {");
     for (int k = 0; k < P->nj; k++) {
         ksprintf(m, "%s\"%s\": [", k ? ", " : "", P->J[k].chrom);
-        for (int q = 0; q < P->J[k].nparts; q++) ksprintf(m, "%s\"hc/%s\"", q ? ", " : "", base_name(P->J[k].parts[q].path));
+        ksprintf(m, "\"hc/%s.g.vcf.gz\"]", P->J[k].chrom);
+    }
+    ksprintf(m, "}, \"gvcf_sources\": {");
+    for (int k = 0; k < P->nj; k++) {
+        ksprintf(m, "%s\"%s\": [", k ? ", " : "", P->J[k].chrom);
+        for (int q = 0; q < P->J[k].nparts; q++) ksprintf(m, "%s\"%s\"", q ? ", " : "", base_name(P->J[k].parts[q].path));
         kputc(']', m);
     }
     ksprintf(m, "}, \"evidence\": {\"member\": \"evidence.tsv.gz\", \"positions\": %lld, \"rows\": %lld, \"snv\": %lld, "
@@ -558,12 +753,12 @@ static int add_members(void *ctx, crev_zip *z)
     if (crev_zip_add_file(z, "evidence.tsv.gz", P->ev_path) < 0 || crev_zip_add_file(z, "evidence.tsv.gz.tbi", a.s) < 0) ret = -1;
     if (ret == 0 && crev_zip_add_file(z, "stats/noise.tsv.gz", P->noise_path) < 0) ret = -1;
     if (ret == 0 && P->nbulk && crev_zip_add_file(z, "stats/germline.tsv.gz", P->germ_path) < 0) ret = -1;
-    for (int i = 0; i < P->ngvcf && ret == 0; i++) {
+    for (int k = 0; k < P->nj && ret == 0; k++) {
         a.l = 0; b.l = 0;
-        ksprintf(&a, "hc/%s", base_name(P->gvcf_paths[i]));
-        ksprintf(&b, "%s.tbi", P->gvcf_paths[i]);
-        if (crev_zip_add_file(z, a.s, P->gvcf_paths[i]) < 0) ret = -1;
-        kputs(".tbi", &a);
+        ksprintf(&a, "hc/%s.g.vcf.gz", P->J[k].chrom);
+        join_path(P, k, &b);
+        if (crev_zip_add_file(z, a.s, b.s) < 0) ret = -1;
+        kputs(".tbi", &a); kputs(".tbi", &b);
         if (ret == 0 && crev_zip_add_file(z, a.s, b.s) < 0) ret = -1;
     }
     for (int k = 0; P->is_bulk && k < P->nj && ret == 0; k++) {
@@ -635,13 +830,10 @@ int pack_main(int argc, char **argv)
     sam_hdr_t *hdr = NULL;
     kstring_t evp = {0};
 
-    /* names must not collide in hc/ */
+    /* the same file twice would join its records twice */
     for (int i = 0; i < P.ngvcf; i++)
         for (int k = 0; k < i; k++)
-            if (strcmp(base_name(P.gvcf_paths[i]), base_name(P.gvcf_paths[k])) == 0) {
-                tool_err(TOOL, "two GVCFs are named %s; give the parts different file names", base_name(P.gvcf_paths[i]));
-                goto done;
-            }
+            if (strcmp(P.gvcf_paths[i], P.gvcf_paths[k]) == 0) { tool_err(TOOL, "%s is given twice", P.gvcf_paths[i]); goto done; }
     /* the BAM's contigs */
     if (!(fin = sam_open(in, "r")) || hts_set_fai_filename(fin, ref) < 0 || !(hdr = sam_hdr_read(fin))) {
         tool_err(TOOL, "cannot read the header of %s", in); goto done;
@@ -701,7 +893,17 @@ int pack_main(int argc, char **argv)
     }
     if (!(P.fai = fai_load(ref))) { tool_err(TOOL, "cannot load the index of %s", ref); goto done; }
     P.ref_path = ref;
-    if (P.is_bulk && geno_start(&P, ref, out, nworkers) < 0) goto done;
+    {   /* the joiner: one GVCF member per chromosome; with --is-bulk, the genotyping */
+        kstring_t t = {0};
+        ksprintf(&t, "%s.tmp.hc", out); P.join_prefix = t.s;
+        t.s = NULL; t.l = t.m = 0;
+        ksprintf(&t, "%s.tmp.bulk", out); P.geno_prefix = t.s;
+        P.geno_pids = calloc((size_t)P.nj, sizeof *P.geno_pids);
+        P.geno_max = nworkers;
+        pthread_mutex_init(&P.jmu, NULL);
+        if (!P.geno_pids || pthread_create(&P.join_th, NULL, joiner, &P) != 0) { tool_err(TOOL, "cannot start the GVCF joiner"); goto done; }
+        P.join_started = 1;
+    }
     if (bg_acc_init(&P.bg) < 0) { tool_err(TOOL, "out of memory"); goto done; }
     {
         kstring_t t = {0};
@@ -744,16 +946,15 @@ int pack_main(int argc, char **argv)
         unlink(P.ev_path);
         kstring_t t = {0}; ksprintf(&t, "%s.tbi", P.ev_path); unlink(t.s); free(t.s);
     }
-    if (P.geno_pid > 0) {   /* pack failed while the genotyping ran: stop it */
-        kill(-P.geno_pid, SIGTERM);
-        int st; while (waitpid(P.geno_pid, &st, 0) < 0 && errno == EINTR) ;
+    joiner_stop(&P);   /* pack failed while the joiner ran: stop its genotyping */
+    for (int k = 0; k < P.nj && (P.join_prefix || P.geno_prefix); k++) {
+        static const char *kinds[] = {"genotyped.vcf.gz", "genotyped.vcf.gz.tbi", "forced.vcf.gz", "forced.vcf.gz.tbi"};
+        kstring_t t = {0};
+        if (P.join_prefix) { join_path(&P, k, &t); unlink(t.s); kputs(".tbi", &t); unlink(t.s); }
+        for (int q = 0; P.geno_prefix && q < 4; q++) { t.l = 0; ksprintf(&t, "%s.%s.%s", P.geno_prefix, P.J[k].chrom, kinds[q]); unlink(t.s); }
+        free(t.s);
     }
-    if (P.geno_prefix) {
-        static const char *kinds[] = {"genotyped.vcf.gz", "genotyped.vcf.gz.tbi", "forced.vcf.gz", "forced.vcf.gz.tbi", "g.vcf.gz", "g.vcf.gz.tbi"};
-        for (int k = 0; k < P.nj; k++)
-            for (int q = 0; q < 6; q++) { kstring_t t = {0}; ksprintf(&t, "%s.%s.%s", P.geno_prefix, P.J[k].chrom, kinds[q]); unlink(t.s); free(t.s); }
-        free(P.geno_prefix);
-    }
+    free(P.join_prefix); free(P.geno_prefix); free(P.geno_pids);
     for (int k = 0; k < P.nj; k++) {
         job_t *j = &P.J[k];
         for (size_t ti = 0; ti < j->T.n; ti++) {
