@@ -128,8 +128,8 @@ public final class SmithWatermanJavaAligner implements SmithWatermanAligner {
      * @param overhangStrategy    the strategy to use for dealing with overhangs
      * @param parameters the set of weights to use to configure the alignment
      */
-    // SCANTK: native alignment (see NativeSW and java/hc/native/sw.c)
-    private int[] nativeOut = new int[256];
+    // SCANTK: native alignment (see NativeSW and java/hc/native/sw.c). The aligner is a singleton shared by
+    // every engine, so the output buffer is per call (threads).
     private static final CigarOperator[] NATIVE_OPS = {CigarOperator.M, CigarOperator.I, CigarOperator.D, CigarOperator.S};
 
     private SmithWatermanAlignment nativeAlign(final byte[] reference, final byte[] alternate, final SWParameters p,
@@ -142,10 +142,7 @@ public final class SmithWatermanJavaAligner implements SmithWatermanAligner {
             case IGNORE: strategy = 3; break;
             default: throw new IllegalArgumentException("unknown overhang strategy " + overhangStrategy);
         }
-        final int need = 2 * (reference.length + alternate.length + 4) + 1;
-        if (nativeOut.length < need) {
-            nativeOut = new int[need];
-        }
+        final int[] nativeOut = new int[2 * (reference.length + alternate.length + 4) + 1];
         final int k = io.github.jluquette.scantk.hc.NativeSW.align(reference, alternate, p.getMatchValue(),
                 p.getMismatchPenalty(), p.getGapOpenPenalty(), p.getGapExtendPenalty(), strategy, nativeOut);
         if (k < 0) {
