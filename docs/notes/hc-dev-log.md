@@ -2596,7 +2596,7 @@ Joe: region-parallel hc is too inconvenient for users; hc should use N threads i
 chromosomes as threads, 4 GATK-strict-style threads within a chromosome, 5 I/O threads. Decisions (Joe):
 - 2+5 first, built as the first half of 4; then 4. Not interested in 1 or 3.
 - Do not mimic edge effects: threaded output must not reproduce piece-edge artifacts. Reference output is
-  a single-threaded whole-chromosome run with GATK's non-random (read-name hash) downsampling; every
-  thread count and piece size must be byte-identical to it. Pieces overlap and are stitched at active-region
+  a single-threaded unsplit run over the same interval with GATK's non-random (read-name hash)
+  downsampling; every thread count and piece size must be byte-identical to it (tests use small intervals). Pieces overlap and are stitched at active-region
   starts where both engines agree (checked at run time).
 GATK 4.7.0.0, htsjdk 5.0.0, Picard 3.5.0 and htslib 1.25 sources downloaded to scan2/src/*-source (Joe).

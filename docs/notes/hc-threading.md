@@ -151,9 +151,16 @@ is cut at the lowest local minimum of activity). Consequences:
 
 ## 5. What "correct" means from now on
 
-Reference output: a **single-threaded, whole-chromosome hc run with non-random downsampling**. Every
-threaded run (option 2 now, option 4 later) must be byte-identical to it for every thread count and
-every piece size: GVCF, I-reads, MAPQ 1 outputs, tables, CREV members.
+Reference output: a **single-threaded, unsplit hc run over the same interval, with non-random
+downsampling**. Every threaded run over that interval (option 2 now, option 4 later) must be
+byte-identical to it for every thread count and every piece size: GVCF, I-reads, MAPQ 1 outputs,
+tables, CREV members. Both runs share the interval's ends, so only internal cuts are tested.
+
+Development and tests use small intervals (the standard 10 Mb test region, 1-2 Mb for quick checks,
+small slices for unit tests), with pieces small enough to force several cuts (for example 100-500 kb
+pieces in a 2 Mb interval). Whole chromosomes and genomes are only for timing and memory (step 6).
+For users the same rule means: a threaded whole-chromosome or whole-genome run equals a
+single-threaded run of the same chromosomes.
 
 Changes against today's outputs (accepted, Joe 2026-12-31):
 - Against today's 10 Mb chunked runs: no breaks at the old piece edges (regions, reference blocks,
@@ -237,7 +244,7 @@ serves 10 Mb pieces or reproduces their edges.
 
 ## 7. Steps and checks
 
-1. **Reference outputs.** Add the non-random downsampling mode; record single-threaded whole-chromosome
+1. **Reference outputs.** Add the non-random downsampling mode; record single-threaded unsplit
    outputs on the standard sets: Gonzalez-Pena chr22 (PTA C2, MDA C1, bulk), `hg38_downsample` (forced
    downsampling), a Lodato cell. Compare against today's outputs to size the downsampling change.
 2. **Audit and per-engine context** (6.1). N engines in one process, then concurrently, identical.
