@@ -252,6 +252,7 @@ public final class ScantkHC extends AssemblyRegionWalker {
         final int mmq;
         final GATKPath path;
         HaplotypeCallerEngine engine;
+        org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkEngineContext ctx;
         VariantContextWriter writer;
         CountingReadFilter readFilter;
         RandomState random;
@@ -462,6 +463,7 @@ public final class ScantkHC extends AssemblyRegionWalker {
                     new CachingIndexedFastaSequenceFile(referenceArguments.getReferenceSpecifier()),
                     annotatorEngine);
             NativePairHMM.install(b.engine);
+            b.ctx = org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkEngineContext.attach(b.engine);
             b.writer = b.engine.makeVCFWriter(b.path, dict, createOutputVariantIndex, createOutputVariantMD5,
                     outputSitesOnlyVCFs);
             final Set<htsjdk.variant.vcf.VCFHeaderLine> toolLines = new java.util.LinkedHashSet<>(getDefaultToolVCFHeaderLines());
@@ -739,6 +741,7 @@ public final class ScantkHC extends AssemblyRegionWalker {
             final FeatureContext featureContext = new FeatureContext(features, region.getPaddedSpan());
             final long seedBefore = b.regionLog != null ? RandomState.seedFingerprint() : 0;
             NativePairHMM.resetHaplotypes();
+            b.ctx.beginRegion();
             if (assemblyScreen != null) {
                 if (screen == null) {
                     loadScreen();
@@ -801,7 +804,7 @@ public final class ScantkHC extends AssemblyRegionWalker {
             if (debugRegion != null && region.isActive() && !activityOnly) {
                 debugRegion(b, region, featureContext, referenceContext, calls);
             }
-            final int nhap = Math.max(0, NativePairHMM.haplotypeCount - 1);
+            final int nhap = Math.max(0, b.ctx.haplotypeCount() - 1);
             for (final VariantContext vc : calls) {
                 // variant records only: reference blocks stay as GATK writes them
                 final boolean variant = vc.getAlternateAlleles().stream().anyMatch(x -> !x.isNonRefAllele());
@@ -811,7 +814,7 @@ public final class ScantkHC extends AssemblyRegionWalker {
                 b.regionLog.println(region.getContig() + "\t" + region.getStart() + "\t" + region.getEnd()
                         + "\t" + region.isActive() + "\t" + b.pulled[0] + "\t" + region.getReads().size()
                         + "\t" + seedBefore + "\t" + RandomState.seedFingerprint()
-                        + "\t" + NativePairHMM.haplotypeCount + "\t" + Long.toHexString(NativePairHMM.haplotypeFingerprint));
+                        + "\t" + b.ctx.haplotypeCount() + "\t" + Long.toHexString(b.ctx.haplotypeFingerprint()));
             }
             b.position = region.getStart();
             if (b == branches.get(0)) {
