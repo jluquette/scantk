@@ -41,6 +41,17 @@ public final class RustReads implements ReadsDataSource {
     private static native int nRefConf(long h, int[] hi, int[] lo, int spanStart, int spanEnd, int padStart, int padEnd,
                                        byte[] ref, int[] out);
     private static native void nClose(long h);
+    private static native int nAsmInit(int[] ints, double[] log10);
+    private static native byte[] nAsm(byte[] ref, byte[] bases, byte[] quals, int[] lens, int[] samples, boolean trace);
+
+    /** Stage 2: the Rust assembler's settings (rust/hc/src/asm/mod.rs, rs_asm_init); 0 or <0. */
+    public static int asmInit(final int[] ints, final double[] log10) { return nAsmInit(ints, log10); }
+
+    /** Stage 2: one region's assembly by the Rust assembler (encoded as rs_asm describes). */
+    public static byte[] asm(final byte[] ref, final byte[] bases, final byte[] quals, final int[] lens, final int[] samples,
+                             final boolean trace) {
+        return nAsm(ref, bases, quals, lens, samples, trace);
+    }
 
     private final SAMFileHeader header;
     private long handle;

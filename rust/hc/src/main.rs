@@ -14,6 +14,7 @@ mod refconf;
 mod regions;
 mod source;
 mod store;
+mod asm;
 
 extern "C" {
     fn sk_reads_open(path: *const c_char, refp: *const c_char, threads: c_int) -> *mut c_void;

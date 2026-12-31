@@ -273,6 +273,9 @@ extern void rs_set_rc_consts(rs_source *s, const double *d, int nd, const int *b
 extern int rs_refconf(rs_source *s, const int32_t *hi, int nh, const int32_t *lo, int nl, int64_t span_s, int64_t span_e,
                       int64_t pad_s, int64_t pad_e, const uint8_t *ref, int nref, int32_t *out);
 extern void rs_close(rs_source *s);
+extern int rs_asm_init(const int32_t *ints, int n, const double *log10, int nlog);
+extern int64_t rs_asm(const uint8_t *ref, int nref, const uint8_t *bases, const uint8_t *quals, const int32_t *lens,
+                      const int32_t *samples, int n, int trace, const uint8_t **out);
 
 #define SK_BATCH_BYTES (4u << 20)
 
@@ -503,6 +506,50 @@ static void JNICALL rr_close(JNIEnv *env, jclass c, jlong h) {
     rs_close((rs_source *) (intptr_t) h);
 }
 
+/* Stage 2: the assembler's settings (once per process); 0 or <0. */
+static jint JNICALL rr_asm_init(JNIEnv *env, jclass c, jintArray ints, jdoubleArray log10) {
+    (void) c;
+    jsize ni = (*env)->GetArrayLength(env, ints), nl = (*env)->GetArrayLength(env, log10);
+    jint *iv = (*env)->GetIntArrayElements(env, ints, NULL);
+    jdouble *lv = (*env)->GetDoubleArrayElements(env, log10, NULL);
+    int r = rs_asm_init((const int32_t *) iv, ni, lv, nl);
+    (*env)->ReleaseIntArrayElements(env, ints, iv, JNI_ABORT);
+    (*env)->ReleaseDoubleArrayElements(env, log10, lv, JNI_ABORT);
+    return r;
+}
+
+/* Stage 2: one region's local assembly (rust/hc/src/asm); the encoded haplotypes, or an IllegalStateException. */
+static jbyteArray JNICALL rr_asm(JNIEnv *env, jclass c, jbyteArray ref, jbyteArray bases, jbyteArray quals, jintArray lens,
+                                 jintArray samples, jboolean trace) {
+    (void) c;
+    jsize nref = (*env)->GetArrayLength(env, ref), n = (*env)->GetArrayLength(env, lens);
+    jbyte *rv = (*env)->GetByteArrayElements(env, ref, NULL);
+    jbyte *bv = (*env)->GetByteArrayElements(env, bases, NULL);
+    jbyte *qv = (*env)->GetByteArrayElements(env, quals, NULL);
+    jint *lv = (*env)->GetIntArrayElements(env, lens, NULL);
+    jint *sv = (*env)->GetIntArrayElements(env, samples, NULL);
+    const uint8_t *p = NULL;
+    int64_t len = rs_asm((const uint8_t *) rv, nref, (const uint8_t *) bv, (const uint8_t *) qv, (const int32_t *) lv,
+                         (const int32_t *) sv, n, trace ? 1 : 0, &p);
+    (*env)->ReleaseByteArrayElements(env, ref, rv, JNI_ABORT);
+    (*env)->ReleaseByteArrayElements(env, bases, bv, JNI_ABORT);
+    (*env)->ReleaseByteArrayElements(env, quals, qv, JNI_ABORT);
+    (*env)->ReleaseIntArrayElements(env, lens, lv, JNI_ABORT);
+    (*env)->ReleaseIntArrayElements(env, samples, sv, JNI_ABORT);
+    if (len < 0) {
+        char m[1024];
+        size_t k = (size_t) -len < sizeof m - 1 ? (size_t) -len : sizeof m - 1;
+        memcpy(m, p, k);
+        m[k] = 0;
+        throw_ise(env, m);
+        return NULL;
+    }
+    if (!p) { throw_ise(env, "rs_asm: rs_asm_init was not called"); return NULL; }
+    jbyteArray a = (*env)->NewByteArray(env, (jsize) len);
+    if (a && len) (*env)->SetByteArrayRegion(env, a, 0, (jsize) len, (const jbyte *) p);
+    return a;
+}
+
 /* Registers RustReads' natives (the class must be on the class path). */
 int sk_jvm_register_reads(void) {
     JNIEnv *env = sk_jvm_env();
@@ -526,6 +573,8 @@ int sk_jvm_register_reads(void) {
         {"nSetRcConsts", "(J[D[I[B)V", (void *) rr_set_rc_consts},
         {"nRefConf", "(J[I[IIIII[B[I)I", (void *) rr_refconf},
         {"nClose", "(J)V", (void *) rr_close},
+        {"nAsmInit", "([I[D)I", (void *) rr_asm_init},
+        {"nAsm", "([B[B[B[I[IZ)[B", (void *) rr_asm},
     };
     if ((*env)->RegisterNatives(env, c, m, sizeof m / sizeof m[0]) != 0 || check(env)) return -3;
     return 0;
