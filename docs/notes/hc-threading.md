@@ -1,6 +1,6 @@
 # Threading `scantk hc`: options, decision and work plan
 
-Started 2026-12-31. Status: **steps 1 and 2 done (results in 7 and 6.1); step 3 (units, stitching, ordered writer) next.** Decisions are Joe's; everything else is
+Started 2026-12-31. Status: **steps 1 and 2 done (results in 7 and 6.1); step 3 units and cuts done on one thread (6.2, 7); the ordered writer and the thread pool (steps 3-4) next.** Decisions are Joe's; everything else is
 Claude's proposal or finding. GATK facts below were read from the GATK 4.7.0.0 source
 (`scan2/src/gatk-4.7.0.0-source`, downloaded 2026-12-31) unless marked otherwise. Short entries go in
 `hc-dev-log.md`; this document is the full record for this step.
@@ -284,6 +284,27 @@ agree on everything after that point. Left of the cut comes from engine k, right
 - This is option 4's problem in small: option 4 must produce identical boundaries from chunked activity.
   The agreement check written here becomes option 4's test of its chunking.
 
+**As built (2026-12-31, `--unit-size`, test option for now).** Simpler than the plan above: the
+units need no overlap zone, no buffering and no exchange of boundaries, because each unit can find
+both of its cuts alone.
+- A cut is an active region whose previous region is inactive and ends at the base before it (an
+  inactive-to-active flip). With the boundary rules in 4, such starts depend only on activity values
+  (no history), so any two traversals whose activity values agree there have the same flip starts and
+  the same regions from them on.
+- A traversal's activity values are exact from 151 bases past where it starts (band-pass reach 50,
+  read padding 100), and past the reach of reads that start before its first padded base (their
+  downsampling bucket may be incomplete; tracked per unit as the largest end of such reads).
+- Unit k+1 (core start s) starts its traversal 1 kb before s. Its start cut is the first flip start
+  at or after s that is 151 bases into its interval and past that reach; it skips (does not call)
+  every region before. Unit k computes the same position from unit k+1's parameters (the reads
+  involved are in both streams), stops calling there, and records the region boundaries for 2 kb more.
+- The run checks every handover: unit k's end cut equals unit k+1's start cut, and the region
+  boundaries in the 2 kb after it are the same; otherwise it stops with an error.
+- No common start in a long inactive stretch (N gaps, zero coverage) costs nothing: unit k simply
+  runs on to the next flip start; unit k+1 skips to the same place.
+- Units of a contig run one after another for now; each is independent, so the thread pool can run
+  them in any order and the writer only concatenates their regions in unit order.
+
 ### 6.3 One ordered writer, records not files
 Engines return record batches (GVCF records before reference blocking, I-read records, MAPQ 1 output,
 tables) tagged with unit and position. The writer trims each unit to its stitched window and feeds a
@@ -353,6 +374,21 @@ MDA C1) and Lodato 4643 chr22 CRAMs (liver bulk, neuron1, neuron2); `_ds3` = fir
 - Cost unchanged: CPU s within run-to-run noise (PTA C2 727 / 720 / 738 nonrandom / random / old; Lodato
   neuron1 577 / 571 / 593); peak RSS 1.3-1.5 GB in every hc run.
 `hg38_downsample` was not run; the ds3 runs serve as the forced-downsampling set.
+
+**Step 3 result, units and cuts on one thread (2026-12-31).** `--unit-size N` and the test option
+`--unit-random-cuts SEED` (unit lengths 1 to 2N). Every run identical to the unsplit run in every
+GVCF record (SCANTK_HC_NHAP aside where the step 1 references predate the NHAP fix) and, where written,
+the I-read BAM; every handover check passed:
+- runs/hc_threads/units, 4643_neuron1 with bulk, 22:24-26 Mb, with I reads: 500 kb units (4), random
+  100 kb (19), 20 kb (99), 5 kb (391); across the 100 kb N gap at 22:20.51 Mb (20 kb, 100 kb units);
+  three intervals 100 bp and 100 kb apart (45 units).
+- Against the step 1 references, 22:20-30 Mb: PTA C2 random 200 kb (44 units), PTA C2 ds3 random
+  100 kb (100), MDA C1 1 Mb (10), Lodato neuron1 ds3 random 50 kb (211), neuron2 random 300 kb (37).
+- tests/hc/units.sh (in `make e2e`): the bundled PTA slice with `--max-reads-per-alignment-start 2`,
+  units of 3 kb, 1-3 kb, 1-1000 bp, and two intervals.
+- Cost on one thread (2 Mb, same node): 106 CPU s unsplit; 110 with 500 kb or 100 kb units, 114 with
+  20 kb, 131 with 5 kb (each unit re-traverses 1 kb plus 2 kb of boundaries, and skipped regions are
+  not called). Peak RSS unchanged (1.3 GB).
 
 Measurements recorded for option 4: memory per engine, the serial share (activity, decoding), how
 decoding cost grows with threads, overlap extension frequency.
