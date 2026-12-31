@@ -16,6 +16,7 @@ mod source;
 mod store;
 mod asm;
 mod lik;
+mod prof;
 
 extern "C" {
     fn sk_reads_open(path: *const c_char, refp: *const c_char, threads: c_int) -> *mut c_void;
@@ -50,6 +51,7 @@ fn java_mode(a: &[String]) -> ! {
     let op: Vec<*const c_char> = co.iter().map(|c| c.as_ptr()).collect();
     if unsafe { sk_jvm_start(op.as_ptr(), op.len() as c_int) } != 0 { die("cannot start the JVM (bad option?)"); }
     if unsafe { sk_jvm_register_reads() } != 0 { die("cannot register RustReads' natives (class path?)"); }
+    prof::start();
     let ca: Vec<CString> = a[i + 1..].iter().map(|x| CString::new(x.as_str()).unwrap()).collect();
     let ap: Vec<*const c_char> = ca.iter().map(|c| c.as_ptr()).collect();
     let m = CString::new(main.as_str()).unwrap();

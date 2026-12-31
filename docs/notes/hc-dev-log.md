@@ -2745,3 +2745,13 @@ region assembly (AssemblyRegionIterator's read cache) is a separate later step.
   BAM-encoded from the original records (all tags kept; BI/BD cut), region marked finalized. 3.36 M
   reads equal to GATK's on PTA/MDA/Lodato 10 Mb, GVCFs identical. GATK's unused hard-clipped pileup
   read list is not built. Clipping in Rust moves instead of cloning. CPU -3 to -4.5%.
+
+## 2026-12-31: profiler and small exact fixes (Joe away)
+
+- Added a dev-only native sampling profiler (SCANTK_RS_PROF + scripts/rs_prof.py), since O2 has no perf.
+- Rust binary now built with LTO and one codegen unit; record accessors inlined. Shadowed GATK's
+  AssemblyRegion for a removeAll that does not hash every read (same result). CPU -2 to -3%, GVCFs
+  identical.
+- Rust trim (-Dscantk.rustTrim): verified equal to GATK's, but no CPU gain while Java decodes reads; off,
+  kept for stage 4.
+- Corrected rust-hc.md piece B counts: MDA and Lodato had been swapped.

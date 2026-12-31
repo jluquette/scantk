@@ -346,8 +346,8 @@ active regions too:
 - Rust does not build GATK's second, "hard-clipped pileup" read list (trackHardclippedReads=true in
   assembleReads): only pileup detection reads it, and that is off. This halves the clipping work.
 - Check, 22:20-30 Mb: every finalized read (name, flags, position, CIGAR, mate, bases, qualities, all
-  tags) equal to GATK's: PTA C2 18,744 regions / 1,395,069 reads, MDA C2 14,776 / 912,112, 4643_neuron1
-  13,920 / 1,056,275. Every GVCF identical.
+  tags) equal to GATK's: PTA C2 18,744 regions / 1,395,069 reads, MDA C2 13,920 / 1,056,275, 4643_neuron1
+  14,776 / 912,112. Every GVCF identical.
 - Also: the Rust clipping functions now move reads instead of cloning them at each step (up to four
   copies of name, CIGAR, bases and qualities per read). Rust finalize for inactive regions 6.06 -> 3.96 s
   (PTA), the active-region handoff 2.87 -> 2.07 s. Output identical.
@@ -356,3 +356,34 @@ active regions too:
 - Tried and dropped: a longer feature-query lookahead for dbSNP (the rsID lookup showed as ~7% of Java
   samples, mostly tabix queries on cache misses). 10 kb and 50 kb vs GATK's 1 kb, output identical, CPU
   unchanged within noise (PTA 180.7 / 186.5 / 181.8 s, Lodato 119.6 / 119.5 / 119.5 s). Not kept.
+
+## After piece B: profiler, small exact fixes, trim in Rust (2026-12-31, Joe away)
+
+- Native sampling profiler (no perf on O2): SCANTK_RS_PROF=FILE samples the IP of the running thread
+  every ms of process CPU (SIGPROF, ITIMER_PROF; rust/hc/src/prof.rs, java mode only) plus a stack scan
+  for return addresses into our binary; scripts/rs_prof.py FILE [N] [--callers REGEX] gives per-file
+  and per-function counts (addr2line; LOAD segments map file offsets to addresses) and the first callers
+  of e.g. malloc. Overhead not measurable. PTA C2 10 Mb (~165 k samples): GKL PairHMM float 28% + double
+  3%, JIT-compiled Java 26%, libjvm (C2 compiler, GC) 8.5%, libc 8.5% (malloc/free ~6%, mostly graph
+  building: add_edge, create_vertex, has_cycles, drops), GKL SW fill 4.7%, ref_confidence 3.6%, activity
+  Pileup::at 2.8%, non-unique k-mers 2.1%.
+- Rust release profile: codegen-units = 1, lto = "fat" (Rust never contracts or reorders float math, so
+  results cannot change). Rust stages ~1.5 s less on PTA (build 10.15 -> 9.6 s, seq 3.28 -> 2.97 s);
+  #[inline] on bam.rs's record accessors, which LTO still left as calls.
+- Shadowed AssemblyRegion (GATK 4.7.0.0, engine package): removeAll returns at once for an empty
+  collection, removes identical objects directly and asks the collection's contains() only for reads
+  whose name matches a removed read (SAMRecord.equals compares names). Same result; GATK's
+  ArrayList.removeAll(LinkedHashSet) hashed every region read in full (SAMRecord.hashCode: bases,
+  qualities, CIGAR string, attributes), even for an empty set: ~5% of Java samples.
+- Together, PTA/MDA/Lodato 10 Mb CPU 180.6 / 152.4 / 120.7 -> 175.4 / 148.8 / 118.3 s; GVCFs identical.
+- AssemblyRegion.trim in Rust (-Dscantk.rustTrim=check|use, needs rustFinalize=use): Rust keeps the
+  reads it finalized (and copies of their records) under a token; the shadowed trim asks a per-region
+  hook, which falls back to GATK when the token is stale or the region's reads changed. Rust returns
+  the output order as indices into the finalized list and BAM only for reads it clipped, so Java reuses
+  its objects where GATK's hardClipToRegion returns the read itself. Check: PTA 39,987 trims / 2.67 M
+  reads, MDA 35,164 / 2.25 M, Lodato 36,338 / 1.90 M equal to GATK's (0 fallbacks); GVCFs identical.
+  CPU unchanged (Rust ~1.8 s vs ~2.3 s of Java trim, plus decoding the clipped reads): off by default,
+  kept for stage 4, where Java no longer takes the reads.
+- dbSNP: GATK's FeatureCache misses ~15% of rsID queries per Mb (354 of 2,290) with its 1 kb lookahead;
+  each miss re-inflates a BGZF block and decodes every dbSNP line from the chunk start (~1 ms). See the
+  lookahead note above; to re-measure with JFR rather than end-to-end CPU.

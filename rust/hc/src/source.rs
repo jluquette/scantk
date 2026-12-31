@@ -49,6 +49,10 @@ pub struct Source {
     lean_lo: Vec<u32>,
     lean_bytes: Vec<u8>,
     lean_span: (i64, i64),        // lean mode: the last active region's padded span
+    fin_token: i64,               // rs_lean_final's last result (for rs_lean_trim): its token, reads and
+    fin_reads: Vec<WRead>,        // the original records they came from (copied: the store moves on)
+    fin_orig: Vec<u8>,
+    fin_off: Vec<usize>,
     reach_at: [i64; 2],           // unit cut bookkeeping: padStart of the unit and of the next (0: none)
     times: [f64; 6],              // SCANTK_RS_TIMES: seconds in pull, regions (activity), reference model, read handoff; of the reference model: finalize, ref_confidence
     reach: [i64; 2],              // max end of raw reads starting before reach_at[0]; of those also reaching reach_at[1]
@@ -246,7 +250,7 @@ pub extern "C" fn rs_open(path: *const c_char, refp: *const c_char) -> *mut Sour
     let fai = unsafe { sk_fai_load(refp) };
     Box::into_raw(Box::new(Source { c, contig_len, branches: Vec::new(), pileups: Vec::new(), consts: None, rc: None,
         fai, rargs: None, makers: Vec::new(), ended: false, region_out: Vec::new(),
-        lean_hi: Vec::new(), lean_lo: Vec::new(), lean_bytes: Vec::new(), lean_span: (0, 0), reach_at: [0, 0], reach: [0, 0], times: [0.0; 6],
+        lean_hi: Vec::new(), lean_lo: Vec::new(), lean_bytes: Vec::new(), lean_span: (0, 0), fin_token: 0, fin_reads: Vec::new(), fin_orig: Vec::new(), fin_off: Vec::new(), reach_at: [0, 0], reach: [0, 0], times: [0.0; 6],
         store: Store::new(), store_off: Seq::new(), n: 0, lean: false, low_branch: None, compacted: 0, peak_held: 0, error: None }))
 }
 
@@ -602,13 +606,55 @@ pub extern "C" fn rs_lean_final(s: *mut Source, out: *mut *const u8, len: *mut u
             w
         }).collect();
         let fin = finalize(reads, s.lean_span.0, s.lean_span.1, kc, None)?;
+        s.fin_token += 1;
         s.lean_bytes.clear();
-        for w in &fin {
-            let o = s.store_off[s.lean_hi[w.src as usize] as usize] as usize;
-            let (r, _) = Rec::at(&s.store[o..]);
-            if crate::refconf::encode_bam(w, &r, &mut s.lean_bytes).is_none() { return Ok(-1); }
+        s.lean_bytes.extend_from_slice(&s.fin_token.to_le_bytes());
+        s.fin_orig.clear();
+        s.fin_off.clear();
+        for &i in &s.lean_hi {
+            let (r, _) = Rec::at(&s.store[s.store_off[i as usize] as usize..]);
+            s.fin_off.push(s.fin_orig.len());
+            s.fin_orig.extend_from_slice(r.b);
         }
-        Ok(fin.len() as c_int)
+        for w in &fin {
+            let (r, _) = Rec::at(&s.fin_orig[s.fin_off[w.src as usize]..]);
+            if crate::refconf::encode_bam(w, &r, &mut s.lean_bytes).is_none() { s.fin_reads.clear(); s.fin_token += 1; return Ok(-1); }
+        }
+        let n = fin.len();
+        s.fin_reads = fin;
+        Ok(n as c_int)
+    };
+    let n = match run(s) { Ok(n) => n, Err(e) => { s.error.get_or_insert(e); -2 } };
+    unsafe { *out = s.lean_bytes.as_ptr(); *len = s.lean_bytes.len(); }
+    s.times[3] += t0.elapsed().as_secs_f64();
+    n
+}
+
+/// Lean mode: AssemblyRegion.trim's reads for rs_lean_final's reads (token: its result's first 8 bytes),
+/// clipped to [pad_s, pad_e]: the count n, then n little-endian i32 (i: rs_lean_final's read i itself,
+/// -(j + 1): the j-th record that follows), then the clipped reads BAM-encoded. Returns n, -1 for another
+/// token (the caller trims), -2 on error.
+#[no_mangle]
+pub extern "C" fn rs_lean_trim(s: *mut Source, token: i64, pad_s: i64, pad_e: i64, out: *mut *const u8, len: *mut usize) -> c_int {
+    let s = unsafe { &mut *s };
+    let t0 = std::time::Instant::now();
+    if token != s.fin_token { return -1; }
+    let run = |s: &mut Source| -> Result<c_int, String> {
+        let tr = crate::refconf::trim_reads(&s.fin_reads, pad_s, pad_e)?;
+        s.lean_bytes.clear();
+        s.lean_bytes.extend_from_slice(&(tr.len() as i32).to_le_bytes());
+        let mut j = 0i32;
+        for (i, c) in &tr {
+            let v = if c.is_some() { j += 1; -j } else { *i as i32 };
+            s.lean_bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        for (_, c) in &tr {
+            if let Some(w) = c {
+                let (r, _) = Rec::at(&s.fin_orig[s.fin_off[w.src as usize]..]);
+                if crate::refconf::encode_bam(w, &r, &mut s.lean_bytes).is_none() { return Ok(-1); }
+            }
+        }
+        Ok(tr.len() as c_int)
     };
     let n = match run(s) { Ok(n) => n, Err(e) => { s.error.get_or_insert(e); -2 } };
     unsafe { *out = s.lean_bytes.as_ptr(); *len = s.lean_bytes.len(); }

@@ -707,6 +707,25 @@ pub fn ref_confidence(reads: &mut [WRead], span_s: i64, span_e: i64, pad_s: i64,
     Ok(())
 }
 
+/// AssemblyRegion.trim(span, paddedSpan)'s reads: each hard-clipped to [pad_s, pad_e], kept when not
+/// empty and overlapping it, sorted (ReadCoordinateComparator; the sort is stable, as Java's). Each
+/// result is (index in `reads`, the clipped read, or None where ReadClipper.hardClipToRegion returns the
+/// read itself: inside the span).
+pub fn trim_reads(reads: &[WRead], pad_s: i64, pad_e: i64) -> Result<Vec<(usize, Option<WRead>)>, String> {
+    let mut out: Vec<(usize, Option<WRead>)> = Vec::with_capacity(reads.len());
+    for (i, w) in reads.iter().enumerate() {
+        let (a, b) = (w.gstart(), w.gend());
+        if a <= pad_e && b >= pad_s && a >= pad_s && b <= pad_e {
+            if w.len() > 0 && !w.unmapped { out.push((i, None)); }
+            continue;
+        }
+        let r = hard_clip_to_region(w.clone(), pad_s, pad_e)?;
+        if r.len() > 0 && !r.unmapped && r.gstart() <= pad_e && pad_s <= r.gend() { out.push((i, Some(r))); }
+    }
+    out.sort_by(|x, y| compare(x.1.as_ref().unwrap_or(&reads[x.0]), y.1.as_ref().unwrap_or(&reads[y.0])));
+    Ok(out)
+}
+
 /// htslib hts_reg2bin(beg, end, 14, 5) (end exclusive).
 fn reg2bin(beg: i64, end: i64) -> u16 {
     let end = end - 1;

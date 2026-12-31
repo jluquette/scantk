@@ -269,6 +269,7 @@ extern int rs_next_region(rs_source *s, int k, const int32_t **out);
 extern int rs_lean_next(rs_source *s, int k, int low, const int32_t **out);
 extern void rs_lean_reads(rs_source *s, const uint8_t **out, size_t *len);
 extern int rs_lean_final(rs_source *s, const uint8_t **out, size_t *len);
+extern int rs_lean_trim(rs_source *s, int64_t token, int64_t pad_s, int64_t pad_e, const uint8_t **out, size_t *len);
 extern void rs_reach(rs_source *s, int set, int64_t a, int64_t b, int64_t *out);
 extern void rs_set_rc_consts(rs_source *s, const double *d, int nd, const int *b, const uint8_t *t);
 extern int rs_lik_init(const int32_t *ints, const uint8_t *cache, int ncache);
@@ -461,6 +462,24 @@ static jbyteArray JNICALL rr_lean_final(JNIEnv *env, jclass c, jlong h) {
     if (n < 0) {
         const char *e = rs_error(r);
         throw_ise(env, e ? e : "rs_lean_final failed");
+        return NULL;
+    }
+    jbyteArray a = (*env)->NewByteArray(env, (jsize) len);
+    if (a && len) (*env)->SetByteArrayRegion(env, a, 0, (jsize) len, (const jbyte *) p);
+    return a;
+}
+
+/* Lean mode: trimmed reads of rs_lean_final's reads (BAM-encoded); null: another token, trim in Java. */
+static jbyteArray JNICALL rr_lean_trim(JNIEnv *env, jclass c, jlong h, jlong token, jint ps, jint pe) {
+    (void) c;
+    rs_source *r = (rs_source *) (intptr_t) h;
+    const uint8_t *p;
+    size_t len;
+    int n = rs_lean_trim(r, token, ps, pe, &p, &len);
+    if (n == -1) return NULL;
+    if (n < 0) {
+        const char *e = rs_error(r);
+        throw_ise(env, e ? e : "rs_lean_trim failed");
         return NULL;
     }
     jbyteArray a = (*env)->NewByteArray(env, (jsize) len);
@@ -677,6 +696,7 @@ int sk_jvm_register_reads(void) {
         {"nLeanNext", "(JII)[I", (void *) rr_lean_next},
         {"nLeanReads", "(J)[B", (void *) rr_lean_reads},
         {"nLeanFinal", "(J)[B", (void *) rr_lean_final},
+        {"nLeanTrim", "(JJII)[B", (void *) rr_lean_trim},
         {"nReach", "(JZJJ)[J", (void *) rr_reach},
         {"nSetRcConsts", "(J[D[I[B)V", (void *) rr_set_rc_consts},
         {"nRefConf", "(J[I[IIIII[B[I)I", (void *) rr_refconf},

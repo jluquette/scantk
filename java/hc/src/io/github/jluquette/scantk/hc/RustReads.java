@@ -37,6 +37,7 @@ public final class RustReads implements ReadsDataSource {
     private static native int[] nLeanNext(long h, int k, int low);
     private static native byte[] nLeanReads(long h);
     private static native byte[] nLeanFinal(long h);
+    private static native byte[] nLeanTrim(long h, long token, int start, int end);
     private static native long[] nReach(long h, boolean set, long a, long b);
     private static native void nSetRcConsts(long h, double[] d, int[] b, byte[] t);
     private static native int nLikInit(int[] ints, byte[] cache);
@@ -280,8 +281,29 @@ public final class RustReads implements ReadsDataSource {
         return out;
     }
 
+    /** rs_lean_final's result: the finalized reads and the token rs_lean_trim needs. */
+    public static final class Final {
+        public final List<GATKRead> reads;
+        public final long token;
+        Final(final List<GATKRead> reads, final long token) {
+            this.reads = reads;
+            this.token = token;
+        }
+    }
+
+    private List<GATKRead> decode(final byte[] b, final int from) {
+        final List<GATKRead> out = new java.util.ArrayList<>();
+        final BAMRecordCodec codec = new BAMRecordCodec(header);
+        codec.setInputStream(new ByteArrayInputStream(b, from, b.length - from));
+        for (SAMRecord r; (r = codec.decode()) != null; ) {
+            r.setValidationStringency(ValidationStringency.SILENT);
+            out.add(new SAMRecordToGATKReadAdapter(r));
+        }
+        return out;
+    }
+
     /** Lean mode: the last active region's reads after GATK's finalizeRegion; null: finalize in Java. */
-    public synchronized List<GATKRead> leanFinal() {
+    public synchronized Final leanFinal() {
         if (handle == 0) {
             throw new IllegalStateException("scantk.rustReads: leanFinal after close");
         }
@@ -289,12 +311,33 @@ public final class RustReads implements ReadsDataSource {
         if (b == null) {
             return null;
         }
-        final List<GATKRead> out = new java.util.ArrayList<>();
-        final BAMRecordCodec codec = new BAMRecordCodec(header);
-        codec.setInputStream(new ByteArrayInputStream(b));
-        for (SAMRecord r; (r = codec.decode()) != null; ) {
-            r.setValidationStringency(ValidationStringency.SILENT);
-            out.add(new SAMRecordToGATKReadAdapter(r));
+        final long token = java.nio.ByteBuffer.wrap(b, 0, 8).order(java.nio.ByteOrder.LITTLE_ENDIAN).getLong();
+        return new Final(decode(b, 8), token);
+    }
+
+    /**
+     * Lean mode: AssemblyRegion.trim's reads for leanFinal's reads (token, fin), clipped to [start, end]: fin's
+     * own objects where hardClipToRegion leaves a read as it is (as GATK), new records where it clips;
+     * null: trim in Java.
+     */
+    public synchronized List<GATKRead> leanTrim(final long token, final List<GATKRead> fin, final int start, final int end) {
+        if (handle == 0) {
+            throw new IllegalStateException("scantk.rustReads: leanTrim after close");
+        }
+        final byte[] b = nLeanTrim(h(), token, start, end);
+        if (b == null) {
+            return null;
+        }
+        final java.nio.ByteBuffer bb = java.nio.ByteBuffer.wrap(b).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        final int n = bb.getInt();
+        final int[] ix = new int[n];
+        for (int i = 0; i < n; i++) {
+            ix[i] = bb.getInt();
+        }
+        final List<GATKRead> clipped = decode(b, 4 + 4 * n);
+        final List<GATKRead> out = new java.util.ArrayList<>(n);
+        for (final int i : ix) {
+            out.add(i >= 0 ? fin.get(i) : clipped.get(-i - 1));
         }
         return out;
     }

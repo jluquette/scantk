@@ -28,7 +28,7 @@ final class LeanRegions implements Iterator<AssemblyRegion> {
     int[] lastRecs;
     List<GATKRead> lastLow;
     /** The last active region's reads after finalizeRegion in Rust (ScantkRustFinalize; null: none). */
-    List<GATKRead> lastFinal;
+    RustReads.Final lastFinal;
 
     LeanRegions(final RustReads rr, final int k, final int low, final SAMFileHeader header, final String contig,
                 final ScantkHC.Unit unit) {

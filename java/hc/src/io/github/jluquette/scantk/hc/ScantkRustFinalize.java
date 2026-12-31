@@ -25,15 +25,26 @@ public final class ScantkRustFinalize {
     static final AtomicLong READS = new AtomicLong();
     static final AtomicLong FALLBACK = new AtomicLong();
     static final AtomicLong BAD = new AtomicLong();
+    static final AtomicLong TRIMS = new AtomicLong();
+    static final AtomicLong TRIM_READS = new AtomicLong();
+    static final AtomicLong TRIM_FALLBACK = new AtomicLong();
+    static final AtomicLong TRIM_BAD = new AtomicLong();
+    /** Trim (-Dscantk.rustTrim=check|use, with rustFinalize=use): 0 off, 1 check, 2 use. */
+    public static final int TRIM;
     /** 0 off, 1 check, 2 use. */
     public static final int MODE;
     static {
         final String m = System.getProperty("scantk.rustFinalize", "");
         MODE = m.equals("use") ? 2 : m.equals("check") ? 1 : 0;
+        final String t = System.getProperty("scantk.rustTrim", "");
+        TRIM = MODE != 2 ? 0 : t.equals("use") ? 2 : t.equals("check") ? 1 : 0;
         if (MODE != 0) {
             Runtime.getRuntime().addShutdownHook(new Thread(() -> System.err.println(
                     "SCANTK_RUST_FINALIZE mode=" + (MODE == 2 ? "use" : "check") + " regions=" + REGIONS.get()
-                    + " reads=" + READS.get() + " javaFallback=" + FALLBACK.get() + " mismatchRegions=" + BAD.get())));
+                    + " reads=" + READS.get() + " javaFallback=" + FALLBACK.get() + " mismatchRegions=" + BAD.get()
+                    + (TRIM == 0 ? "" : " trim=" + (TRIM == 2 ? "use" : "check") + " trims=" + TRIMS.get()
+                    + " trimReads=" + TRIM_READS.get() + " trimFallback=" + TRIM_FALLBACK.get()
+                    + " trimMismatch=" + TRIM_BAD.get()))));
         }
     }
 
@@ -41,8 +52,9 @@ public final class ScantkRustFinalize {
     }
 
     /** Before the engine call on an active lean region: fin is Rust's finalized reads (null: none). */
-    static void apply(final AssemblyRegion region, final List<GATKRead> fin, final HaplotypeCallerArgumentCollection a,
-                      final SAMFileHeader header) {
+    static void apply(final AssemblyRegion region, final RustReads.Final f, final RustReads rr,
+                      final HaplotypeCallerArgumentCollection a, final SAMFileHeader header) {
+        final List<GATKRead> fin = f == null ? null : f.reads;
         if (fin == null || (fin.isEmpty() && region.size() > 0)) {
             // (an empty finalized region would change callRegion's region.size() == 0 test)
             FALLBACK.incrementAndGet();
@@ -66,6 +78,46 @@ public final class ScantkRustFinalize {
         region.clearReads();
         region.addAll(fin);
         region.setFinalized(true);
+        if (TRIM != 0) {
+            final long token = f.token;
+            region.scantkTrimmer = (orig, padded, gatk) -> {
+                // Rust trims the reads it finalized: only while the region still holds exactly those
+                final List<GATKRead> now = orig.getReads();
+                boolean same = now.size() == fin.size();
+                for (int i = 0; same && i < now.size(); i++) {
+                    same = now.get(i) == fin.get(i);
+                }
+                final List<GATKRead> rust = same ? rr.leanTrim(token, fin, padded.getStart(), padded.getEnd()) : null;
+                if (rust == null) {
+                    TRIM_FALLBACK.incrementAndGet();
+                    return gatk.get();
+                }
+                TRIMS.incrementAndGet();
+                TRIM_READS.addAndGet(rust.size());
+                if (TRIM == 1) {
+                    final List<GATKRead> g = gatk.get();
+                    if (!same(g, rust, header) && TRIM_BAD.incrementAndGet() <= 10) {
+                        System.err.println("SCANTK_RUST_TRIM mismatch " + padded + " gatk=" + g.size() + " rust=" + rust.size());
+                    }
+                    return g;
+                }
+                return rust;
+            };
+        }
+    }
+
+    private static boolean same(final List<GATKRead> gatk, final List<GATKRead> rust, final SAMFileHeader header) {
+        if (gatk.size() != rust.size()) {
+            return false;
+        }
+        for (int i = 0; i < gatk.size(); i++) {
+            if (!key(gatk.get(i).convertToSAMRecord(header)).equals(key(rust.get(i).convertToSAMRecord(header)))) {
+                System.err.println("SCANTK_RUST_TRIM read " + i + "\n  gatk " + key(gatk.get(i).convertToSAMRecord(header))
+                        + "\n  rust " + key(rust.get(i).convertToSAMRecord(header)));
+                return false;
+            }
+        }
+        return true;
     }
 
     private static void compare(final AssemblyRegion region, final List<GATKRead> gatk, final List<GATKRead> rust,
