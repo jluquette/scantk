@@ -80,6 +80,21 @@ public final class NativePairHMM extends LoglessPairHMM {
     /** The scalar loop on one haplotype, for tests on any build. */
     static native double scalarSum(byte[] read, double[] pm, double[] px, double[] trans, byte[] hap, double d0);
 
+    /** Flush-to-zero state of the calling thread: 1, 0, or -1 where not supported (see pairhmm.c). */
+    static native int ftz();
+
+    /** Sets the calling thread's flush-to-zero state. */
+    static native void setFtz(boolean on);
+
+    /**
+     * The calling thread's flush-to-zero state if the native library is loaded
+     * and supports it, else -1. Threads that run GKL's PairHMM must share the
+     * state of the thread whose engine ran GKL's initNative.
+     */
+    public static int threadFtz() {
+        return load() ? ftz() : -1;
+    }
+
     /** System property: "gatk" keeps GATK's PairHMM even where this one could be used. */
     static final String CHOICE_PROPERTY = "scantk.pairhmm";
 

@@ -852,8 +852,18 @@ public final class ScantkHC extends AssemblyRegionWalker {
             contigEnd.add(all.size() - 1);
         }
         logger.info("scantk hc: " + threads + " threads, " + all.size() + " units over " + contigs.size() + " contig(s)");
+        // GKL's initNative set flush-to-zero on this thread only (MXCSR is per thread): give the
+        // workers the same state, else GKL's AVX PairHMM is several times slower on them.
+        final int ftz = NativePairHMM.threadFtz();
+        logger.info("scantk hc: flush-to-zero on the calling thread: " + (ftz < 0 ? "unknown" : ftz == 1 ? "on" : "off")
+                + (ftz >= 0 ? " (copied to workers)" : ""));
         final java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(threads, r -> {
-            final Thread t = new Thread(r, "scantk-hc-worker");
+            final Thread t = new Thread(() -> {
+                if (ftz >= 0) {
+                    NativePairHMM.setFtz(ftz == 1);
+                }
+                r.run();
+            }, "scantk-hc-worker");
             t.setDaemon(true);
             return t;
         });

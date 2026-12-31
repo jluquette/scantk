@@ -315,3 +315,39 @@ JNIEXPORT jdouble JNICALL Java_io_github_jluquette_scantk_hc_NativePairHMM_scala
     free(buf);
     return s;
 }
+
+/*
+ * Flush-to-zero (FTZ) state of the calling thread. GKL's AVX PairHMM turns FTZ
+ * on in initNative, which runs on the thread that built the engine; MXCSR is per
+ * thread, so other threads that call the kernel compute denormals at full cost
+ * (several times slower). ftz() returns 1/0 (or -1 where not supported);
+ * setFtz copies a state to the calling thread.
+ */
+#if defined(__x86_64__) || defined(__i386__)
+#include <xmmintrin.h>
+JNIEXPORT jint JNICALL Java_io_github_jluquette_scantk_hc_NativePairHMM_ftz(JNIEnv *env, jclass cls)
+{
+    (void) env;
+    (void) cls;
+    return (_mm_getcsr() & _MM_FLUSH_ZERO_MASK) == _MM_FLUSH_ZERO_ON ? 1 : 0;
+}
+JNIEXPORT void JNICALL Java_io_github_jluquette_scantk_hc_NativePairHMM_setFtz(JNIEnv *env, jclass cls, jboolean on)
+{
+    (void) env;
+    (void) cls;
+    _MM_SET_FLUSH_ZERO_MODE(on ? _MM_FLUSH_ZERO_ON : _MM_FLUSH_ZERO_OFF);
+}
+#else
+JNIEXPORT jint JNICALL Java_io_github_jluquette_scantk_hc_NativePairHMM_ftz(JNIEnv *env, jclass cls)
+{
+    (void) env;
+    (void) cls;
+    return -1;
+}
+JNIEXPORT void JNICALL Java_io_github_jluquette_scantk_hc_NativePairHMM_setFtz(JNIEnv *env, jclass cls, jboolean on)
+{
+    (void) env;
+    (void) cls;
+    (void) on;
+}
+#endif
