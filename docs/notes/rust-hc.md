@@ -409,3 +409,30 @@ active regions too:
   on its path, so treat this as within noise. Writing these lines as text from Rust was considered and
   left for stage 4: one record per position, ~1-3% of total CPU, and the encoder is shared with active
   regions.
+
+## Stage 3, piece C: read realignment in Rust; Rust modes on by default in lean mode (2026-12-31, Joe away)
+
+- AssemblyBasedCallerUtils (shadowed, GATK 4.7.0.0; only realignReadsToTheirBestHaplotype changed, and
+  Guava's @VisibleForTesting removed) hands the per-read work of AlignmentUtils.createReadAlignedToRef
+  to rust/hc/src/realign.rs (-Dscantk.rustRealign=check|use; ScantkRustRealign). Java keeps
+  bestAllelesBreakingTies, the read copy and the HC tag (Haplotype.hashCode, cached per haplotype); one
+  JNI call per region sends the haplotypes (bases, CIGAR, alignmentStartHapwrtRef), the reference
+  haplotype and the reads. Rust: the bases between the soft clips, read -> haplotype Smith-Waterman
+  (the same GKL kernel and exact-match shortcut, without the assembly timers), CigarBuilder on the SW
+  CIGAR, the haplotype's consolidated padded CIGAR (+1000M), readStartOnReferenceHaplotype,
+  trimCigarByBases, applyCigarToCigar, leftAlignIndels and the clip re-append, all sharing asm/sw.rs.
+  applyCigarToCigar runs element runs instead of single bases (GATK's per-base loop allocates a
+  CigarElement and scans EnumSets per base; CigarBuilder gives the same result for one element of
+  length k as for k of length 1, including the deletion-before-insertion move and the end trimming).
+- Each read comes back as realigned (start, CIGAR), original (SW offset -1) or "use GATK": clips next to
+  an indel or in unusual layouts (ClippingOp clips such indels too), and every path where GATK throws,
+  so GATK's own code produces the same result or exception.
+- Check, 10 Mb: PTA 605,606 / MDA 519,092 / Lodato 392,554 reads equal to GATK's (start, CIGAR, HC tag),
+  0 mismatches, 0 sent to GATK (--dont-use-soft-clipped-bases leaves no soft clips by then); GVCFs
+  identical. PTA: Rust 1.59 s and Java wrapper 2.16 s in all, against ~3.9 s for GATK's path; ~1% of
+  CPU, below the end-to-end noise (PTA 180.1, MDA 144.7, Lodato 115.8 s).
+- Stage 3 (likelihoods, finalizeRegion, trim, realignment) is done, so bin/scantk now passes
+  -Dscantk.rustAsm/rustRefConf/rustLik/rustFinalize/rustRealign=use whenever SCANTK_RUST_LEAN=1 (both
+  switches are still for tests only). --java-options come after these, so =check or =off there wins.
+  rustTrim stays off (no gain while Java decodes reads). Check with no Rust flags given: all five modes
+  on, GVCFs identical on PTA/MDA/Lodato 10 Mb, 0 fallbacks; CPU 182.1 / 145.6 / 115.8 s, RSS 0.66-0.75 GB.

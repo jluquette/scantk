@@ -130,7 +130,11 @@ run_java() {  # run_java <main class> <tool> args...
         [ -x "$ROOT/build/scantk-hc-rs" ] || die "SCANTK_RUST_READS=1: build/scantk-hc-rs not built (make build/scantk-hc-rs)"
         launch=("$ROOT/build/scantk-hc-rs" java -Dscantk.rustReads=true)
         # SCANTK_RUST_LEAN=1 (tests only): Rust also builds the regions and the inactive regions' records
-        [ "${SCANTK_RUST_LEAN:-}" = 1 ] && launch+=(-Dscantk.rustLean=true)
+        # and, by default (stage 3 done), the Rust assembly, active-region reference model, likelihoods,
+        # finalizeRegion and read realignment; --java-options come later, so e.g. -Dscantk.rustLik=check
+        # or =off there still wins.
+        [ "${SCANTK_RUST_LEAN:-}" = 1 ] && launch+=(-Dscantk.rustLean=true -Dscantk.rustAsm=use -Dscantk.rustRefConf=use
+            -Dscantk.rustLik=use -Dscantk.rustFinalize=use -Dscantk.rustRealign=use)
     fi
     exec "${launch[@]}" \
         $native \

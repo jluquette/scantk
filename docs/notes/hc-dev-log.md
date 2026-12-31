@@ -2764,3 +2764,12 @@ region assembly (AssemblyRegionIterator's read cache) is a separate later step.
 - RustReads loops no longer end on htsjdk's EOF exception; shadowed CalledHaplotypes builds its
   validation message only on failure; leanRecords caches its allele lists. GVCFs identical; CPU within
   noise (MDA alone varies ±7% run to run).
+
+## 2026-12-31: stage 3 piece C, read realignment in Rust; Rust modes default in lean mode (Joe away)
+
+- Read realignment to the best haplotype (createReadAlignedToRef) now in Rust (-Dscantk.rustRealign):
+  1.52 M reads equal to GATK's on PTA/MDA/Lodato 10 Mb, GVCFs identical, ~1% CPU.
+- Decision (minor, logged; per the plan "flip the Rust defaults together once stage 3 is done"): with
+  SCANTK_RUST_LEAN=1 the launcher now turns on rustAsm, rustRefConf, rustLik, rustFinalize and
+  rustRealign by default; --java-options can still set =check/=off. rustTrim stays off. Lean mode and
+  SCANTK_RUST_READS themselves remain test switches; the Java hc's default path is unchanged.

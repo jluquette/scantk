@@ -82,6 +82,9 @@ fn align_gkl(k: u8, r: &[u8], a: &[u8], p: &SwParams, oh: Overhang) -> Alignment
     Alignment { cigar: out, offset }
 }
 
+/// align without the assembly timers (read realignment uses the same aligner).
+pub fn align_raw(r: &[u8], a: &[u8], p: &SwParams, oh: Overhang) -> Alignment { align_(r, a, p, oh) }
+
 fn align_(r: &[u8], a: &[u8], p: &SwParams, oh: Overhang) -> Alignment {
     assert!(!r.is_empty() && !a.is_empty(), "Non-null, non-empty sequences are required for the Smith-Waterman calculation");
     if oh == Overhang::SoftClip || oh == Overhang::Ignore {
@@ -210,11 +213,11 @@ pub fn remove_trailing_deletions(c: &Cig) -> Cig {
 }
 
 /// CigarBuilder (removeDeletionsAtEnds = true), with the deletion bases it removed.
-struct Builder { el: Cig, last: Option<u8>, section: u8, lead: u32, trail: u32 }
+pub struct Builder { el: Cig, last: Option<u8>, section: u8, lead: u32, trail: u32 }
 
 impl Builder {
-    fn new() -> Builder { Builder { el: Vec::new(), last: None, section: 0, lead: 0, trail: 0 } }
-    fn add(&mut self, op: u8, len: u32) -> Result<(), String> {
+    pub fn new() -> Builder { Builder { el: Vec::new(), last: None, section: 0, lead: 0, trail: 0 } }
+    pub fn add(&mut self, op: u8, len: u32) -> Result<(), String> {
         if len == 0 { return Ok(()); }
         if op == b'D' {
             match self.last {
@@ -266,7 +269,7 @@ impl Builder {
         self.last == Some(b'I') && self.el.len() > 1 && self.el[self.el.len() - 2].0 == b'D'
     }
     /// makeAndRecordDeletionsRemovedResult: (cigar, leading, trailing)
-    fn make(mut self) -> Result<(Cig, u32, u32), String> {
+    pub fn make(mut self) -> Result<(Cig, u32, u32), String> {
         if self.section == 1 && self.el[0].0 == b'S' { return Err("cigar is completely soft-clipped".into()); }
         let mut in_make = 0;
         if self.last == Some(b'D') {
@@ -281,7 +284,7 @@ impl Builder {
 }
 
 /// AlignmentUtils.trimCigarByBases(cigar, start, end)
-fn trim_cigar_by_bases(c: &Cig, start: i64, end: i64) -> Result<(Cig, u32, u32), String> {
+pub fn trim_cigar_by_bases(c: &Cig, start: i64, end: i64) -> Result<(Cig, u32, u32), String> {
     let mut b = Builder::new();
     let mut es: i64;
     let mut ee: i64 = 0;
@@ -329,7 +332,7 @@ fn normalize_alleles(seqs: [&[u8]; 2], b: &mut [Range; 2], max_shift: i64) -> Re
 }
 
 /// AlignmentUtils.leftAlignIndels(cigar, ref, read, readStart): (cigar, leading, trailing deletions removed)
-fn left_align_indels(c: &Cig, refb: &[u8], read: &[u8], read_start: i64) -> Result<(Cig, u32, u32), String> {
+pub fn left_align_indels(c: &Cig, refb: &[u8], read: &[u8], read_start: i64) -> Result<(Cig, u32, u32), String> {
     if !c.iter().any(|e| is_indel(e.0)) { return Ok((c.clone(), 0, 0)); }
     let last_indel = c.iter().rposition(|e| is_indel(e.0)).unwrap();
     let necessary: i64 = read_start + c[..=last_indel].iter().map(|e| if consumes_ref(e.0) { e.1 as i64 } else { 0 }).sum::<i64>();

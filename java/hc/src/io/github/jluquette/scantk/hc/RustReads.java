@@ -49,6 +49,13 @@ public final class RustReads implements ReadsDataSource {
         return nLikInit(ints, cache);
     }
 
+    private static native int[] nRealign(int[] ints, byte[] bytes);
+
+    /** Stage 3, piece C: reads realigned to their best haplotypes (rust/hc/src/realign.rs). */
+    public static int[] realign(final int[] ints, final byte[] bytes) {
+        return nRealign(ints, bytes);
+    }
+
     /** Stage 3: one sample's read likelihoods (rust/hc/src/lik.rs likelihoods). */
     public static void lik(final int[] ints, final byte[] bases, final byte[] quals, final byte[] bi, final byte[] bd,
                            final int[] hlens, final byte[] haps, final double[] out, final byte[] qualsOut) {
