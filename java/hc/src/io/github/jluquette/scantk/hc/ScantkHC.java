@@ -634,6 +634,64 @@ public final class ScantkHC extends AssemblyRegionWalker {
     }
 
     /** A further traversal thread's worker: its own engines and sources. */
+    private final java.util.Set<RustReads> rustConstsSet = java.util.Collections.newSetFromMap(new java.util.concurrent.ConcurrentHashMap<>());
+
+    /** Piece C: GATK's own isActive constants and tables, handed to Rust (rust/hc/src/activity.rs Consts). */
+    private void rustConsts(final RustReads rr, final HaplotypeCallerEngine engine) {
+        try {
+            final Object gen = field(engine, HaplotypeCallerEngine.class, "defaultActiveRegionEvaluationGenotyperEngine");
+            final Object afc = field(gen, org.broadinstitute.hellbender.tools.walkers.genotyper.GenotypingEngine.class, "alleleFrequencyCalculator");
+            final Class<?> afcClass = org.broadinstitute.hellbender.tools.walkers.genotyper.afcalc.AlleleFrequencyCalculator.class;
+            final double refPc = (Double) field(afc, afcClass, "refPseudocount");
+            final double snpPc = (Double) field(afc, afcClass, "snpPseudocount");
+            final int ploidy = ((org.broadinstitute.hellbender.tools.walkers.genotyper.GenotypingEngine<?>) gen).getConfiguration().genotypeArgs.samplePloidy;
+            if (ploidy != 2) {
+                throw new UserException("scantk.rustReads: ploidy " + ploidy + " (only 2 is implemented in Rust)");
+            }
+            final Object rcm = field(engine, HaplotypeCallerEngine.class, "referenceConfidenceModel");
+            final byte delQual = (Byte) field(rcm, org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ReferenceConfidenceModel.class,
+                    "refModelDeletionQuality");
+            final Class<?> jt = Class.forName("org.broadinstitute.hellbender.utils.MathUtils$JacobianLogTable");
+            final double[] cache = (double[]) staticField(jt, "cache");
+            final double maxTol = (Double) staticField(jt, "MAX_TOLERANCE");
+            final double invStep = (Double) staticField(jt, "INV_STEP");
+            final double[] d = new double[256 + cache.length + 12];
+            for (int q = 0; q < 256; q++) {   // GATK's table stops at MAX_QUAL (254); 255 is never a base quality here
+                d[q] = q <= org.broadinstitute.hellbender.utils.QualityUtils.MAX_QUAL
+                        ? org.broadinstitute.hellbender.utils.QualityUtils.qualToProbLog10((byte) q) : Double.NaN;
+            }
+            System.arraycopy(cache, 0, d, 256, cache.length);
+            int i = 256 + cache.length;
+            d[i++] = maxTol;
+            d[i++] = invStep;
+            d[i++] = org.broadinstitute.hellbender.utils.MathUtils.LOG10_ONE_THIRD;
+            d[i++] = Math.log10(ploidy);
+            d[i++] = Math.log10(1);
+            for (int n = 0; n <= 2; n++) {
+                d[i++] = org.broadinstitute.hellbender.utils.MathUtils.logToLog10(
+                        org.apache.commons.math3.util.CombinatoricsUtils.binomialCoefficientLog(ploidy, n)
+                        + org.apache.commons.math3.special.Gamma.logGamma(n + snpPc)
+                        + org.apache.commons.math3.special.Gamma.logGamma(ploidy - n + refPc));
+            }
+            d[i++] = hcArgs.activeRegionAltMultiplier;
+            d[i++] = 6.0;   // HaplotypeCallerEngine.AVERAGE_HQ_SOFTCLIPS_HQ_BASES_THRESHOLD
+            rr.setConsts(java.util.Arrays.copyOf(d, i), cache.length,
+                    new int[] {hcArgs.minBaseQualityScore, delQual, 28 /* ReferenceConfidenceModel.HQ_BASE_QUALITY_SOFTCLIP_THRESHOLD */});
+        } catch (final ReflectiveOperationException ex) {
+            throw new IllegalStateException("scantk.rustReads: cannot read GATK's isActive constants", ex);
+        }
+    }
+
+    private static Object field(final Object o, final Class<?> c, final String name) throws ReflectiveOperationException {
+        final java.lang.reflect.Field f = c.getDeclaredField(name);
+        f.setAccessible(true);
+        return f.get(o);
+    }
+
+    private static Object staticField(final Class<?> c, final String name) throws ReflectiveOperationException {
+        return field(null, c, name);
+    }
+
     /** scantk.rustReads (tests): a worker's reads from htslib through the Rust launcher (see RustReads). */
     private RustReads rustReads() {
         return new RustReads(ScantkEngineAccess.readPathStrings(this), ScantkEngineAccess.referencePathString(this),
@@ -691,6 +749,8 @@ public final class ScantkHC extends AssemblyRegionWalker {
         if (RustReads.ON) {
             logger.info("scantk.rustReads: reads from htslib; " + RustReads.CHECKED.get()
                     + " branch reads checked against Rust's filters and downsampling, all equal");
+            logger.info("scantk.rustReads: activity at " + RustReads.ACT_N.get() + " positions: " + RustReads.ACT_EXACT.get()
+                    + " equal, " + RustReads.ACT_ULP.get() + " within 1e-12; " + RustReads.ACT_FORCED.get() + " forced (not compared)");
         }
         for (int k = 0; k < branches.size(); k++) {
             if (workers.size() == 1) {
@@ -1176,6 +1236,10 @@ public final class ScantkHC extends AssemblyRegionWalker {
                     maxs[nb - 1] = callMmq;
                 }
                 rr.configure(mins, maxs, Math.max(0, assemblyRegionArgs.maxReadsPerAlignmentStart));
+                if (!rustConstsSet.contains(rr)) {
+                    rustConsts(rr, branches.get(0).engine);
+                    rustConstsSet.add(rr);
+                }
             }
             final ReadTee tee = new ReadTee(raw, branches.size() + (lowMmq >= 0 ? 1 : 0));
             unit = u;
@@ -1263,7 +1327,9 @@ public final class ScantkHC extends AssemblyRegionWalker {
                 } else
                 b.regions = new AssemblyRegionIterator(
                         new BranchShard(shard.getIntervals(), shard.getPaddedIntervals(), reads),
-                        header, reference, features, b.activity != null ? b.activity : new SampleSplitEvaluator(b.engine), assemblyRegionArgs,
+                        header, reference, features, b.activity != null ? b.activity
+                                : rr != null ? new RustActivityCheck(new SampleSplitEvaluator(b.engine), rr, k, hcArgs.alleles, hcArgs.forceCallFiltered)
+                                : new SampleSplitEvaluator(b.engine), assemblyRegionArgs,
                         shouldTrackPileupsForAssemblyRegions());
                 if (swapRandom) {
                     b.random = RandomState.capture();

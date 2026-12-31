@@ -248,6 +248,8 @@ extern int rs_query_multi(rs_source *s, char **regs, unsigned n);
 extern int rs_batch(rs_source *s, size_t want, const uint8_t **out, size_t *len);
 extern int rs_kept(rs_source *s, int k, int from, const uint32_t **out);
 extern const char *rs_error(rs_source *s);
+extern void rs_set_consts(rs_source *s, const double *d, int nd, int nj, const int *b);
+extern int rs_activity(rs_source *s, int k, int64_t p, uint8_t ref, double *out);
 extern void rs_close(rs_source *s);
 
 #define SK_BATCH_BYTES (4u << 20)
@@ -324,6 +326,26 @@ static jintArray JNICALL rr_kept(JNIEnv *env, jclass c, jlong h, jint k, jint fr
     return a;
 }
 
+static void JNICALL rr_set_consts(JNIEnv *env, jclass c, jlong h, jdoubleArray d, jint nj, jintArray b) {
+    (void) c;
+    jsize nd = (*env)->GetArrayLength(env, d);
+    jdouble *dv = (*env)->GetDoubleArrayElements(env, d, NULL);
+    jint *bv = (*env)->GetIntArrayElements(env, b, NULL);
+    int bi[3] = {bv[0], bv[1], bv[2]};
+    rs_set_consts((rs_source *) (intptr_t) h, dv, nd, nj, bi);
+    (*env)->ReleaseDoubleArrayElements(env, d, dv, JNI_ABORT);
+    (*env)->ReleaseIntArrayElements(env, b, bv, JNI_ABORT);
+}
+
+/* Branch k's isActive state at 1-based pos: out[0..3] = prob, type, value; 0 or <0. */
+static jint JNICALL rr_activity(JNIEnv *env, jclass c, jlong h, jint k, jint pos, jbyte ref, jdoubleArray out) {
+    (void) c;
+    double o[3];
+    int rc = rs_activity((rs_source *) (intptr_t) h, k, pos, (uint8_t) ref, o);
+    if (rc == 0) (*env)->SetDoubleArrayRegion(env, out, 0, 3, o);
+    return rc;
+}
+
 static void JNICALL rr_close(JNIEnv *env, jclass c, jlong h) {
     (void) env; (void) c;
     rs_close((rs_source *) (intptr_t) h);
@@ -341,6 +363,8 @@ int sk_jvm_register_reads(void) {
         {"nQueryMulti", "(J[Ljava/lang/String;)I", (void *) rr_query_multi},
         {"nNext", "(J)[B", (void *) rr_next},
         {"nKept", "(JII)[I", (void *) rr_kept},
+        {"nSetConsts", "(J[DI[I)V", (void *) rr_set_consts},
+        {"nActivity", "(JIIB[D)I", (void *) rr_activity},
         {"nClose", "(J)V", (void *) rr_close},
     };
     if ((*env)->RegisterNatives(env, c, m, sizeof m / sizeof m[0]) != 0 || check(env)) return -3;

@@ -56,3 +56,14 @@ Results:
 - A (2026-12-31), 22:20-30 Mb, all identical: PTA C2 1 and 16 threads; 4643_neuron1 ds3, 8 threads,
   50 kb random cuts; MDA C1, 1 Mb units. 1 thread: 308 vs 304 user CPU s (Java reading), peak RSS
   1.53 vs 1.69 GB (Java still builds every read).
+- B (2026-12-31): 1,657,489 branch reads checked on 4643_neuron1 ds3 (8 threads, random cuts), all equal;
+  PTA C2 1 thread, MDA C1 1 Mb units: identical GVCFs. 16 threads side by side: 698 (Rust reads) vs
+  711 (Java reads) CPU s.
+- C (2026-12-31): activity.rs. Details that GATK's isActive hides: the likelihoods pass through a
+  Genotype's integer PLs before the posterior (GenotypeBuilder.PL(double[]), PL / -10 back);
+  LocusIteratorByState drops bases inside the adaptor (ReadUtils.isBaseInsideAdaptor, fragments
+  <= 100 bp); GATK's tables and priors come from the JVM. 4 runs, 22:20-30 Mb (PTA C2, MDA C1,
+  4643_neuron1 ds3 with random cuts, 4643_neuron2): about 41.7 M positions compared, all equal bit for
+  bit except 44 within 1e-12 (Java's Math.pow/log10 vs Rust's); GVCFs identical. Forced-allele
+  positions (--bulk) are not compared: GATK returns 1 there before reading; Rust does not know the
+  forced alleles yet.

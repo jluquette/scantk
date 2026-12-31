@@ -42,6 +42,10 @@ impl<'a> Rec<'a> {
     pub fn mapq(&self) -> u8 { self.b[13] }
     fn n_cigar(&self) -> usize { u16_at(self.b, 16) as usize }
     pub fn flag(&self) -> u16 { u16_at(self.b, 18) }
+    pub fn mtid(&self) -> i32 { i32_at(self.b, 24) }
+    /// mate's 1-based start (0 if none)
+    pub fn mstart(&self) -> i64 { i32_at(self.b, 28) as i64 + 1 }
+    pub fn isize(&self) -> i32 { i32_at(self.b, 32) }
     pub fn l_seq(&self) -> usize { i32_at(self.b, 20) as usize }
     /// The read name without its NUL.
     pub fn name(&self) -> &'a [u8] { &self.b[36..36 + self.l_qname() - 1] }
@@ -58,6 +62,12 @@ impl<'a> Rec<'a> {
     fn seq_off(&self) -> usize { self.cigar_off() + 4 * self.n_cigar() }
     fn qual_off(&self) -> usize { self.seq_off() + (self.l_seq() + 1) / 2 }
     pub fn qual(&self) -> &'a [u8] { &self.b[self.qual_off()..self.qual_off() + self.l_seq()] }
+    /// The base at read offset i, as htsjdk decodes it ("=ACMGRSVTWYHKDBN").
+    pub fn base(&self, i: usize) -> u8 {
+        let b = self.b[self.seq_off() + i / 2];
+        let code = if i % 2 == 0 { b >> 4 } else { b & 0xf };
+        b"=ACMGRSVTWYHKDBN"[code as usize]
+    }
     fn aux_off(&self) -> usize { self.qual_off() + self.l_seq() }
     /// A tag's type and value bytes (for Z/H: up to and without the NUL).
     pub fn aux(&self, tag: &[u8; 2]) -> Option<(u8, &'a [u8])> {

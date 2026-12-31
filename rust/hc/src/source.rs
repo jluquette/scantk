@@ -1,6 +1,7 @@
 //! The reads source behind RustReads (Java): htslib reads (through the C shim), handed to Java as
 //! BAM-encoded batches, with each branch's filters and downsampling run in Rust alongside, so Java
 //! can check them (piece B, docs/notes/rust-hc.md).
+use crate::activity::{Consts, Pileup};
 use crate::bam::{hc_standard_filters, java_hash, Rec};
 use crate::downsample::Positional;
 use std::os::raw::{c_char, c_int, c_void};
@@ -30,6 +31,10 @@ pub struct Source {
     c: *mut c_void,
     contig_len: Vec<i64>,
     branches: Vec<Branch>,
+    pileups: Vec<Pileup>,
+    consts: Option<Consts>,
+    store: Vec<u8>,         // records kept by some branch's filters in this query (BAM-encoded)
+    store_off: Vec<u32>,    // per query index: offset in store (u32::MAX: not stored)
     n: u32,                 // records handed out in this query
     pub error: Option<String>,
 }
@@ -37,6 +42,9 @@ pub struct Source {
 impl Source {
     fn reset(&mut self) {
         self.n = 0;
+        self.store.clear();
+        self.store_off.clear();
+        self.pileups = self.branches.iter().map(|_| Pileup::new()).collect();
         for b in &mut self.branches {
             b.kept.clear();
             if let Some(d) = &mut b.ds { *d = Positional::new_like(d); }
@@ -50,6 +58,7 @@ impl Source {
             o += len;
             let idx = self.n;
             self.n += 1;
+            self.store_off.push(u32::MAX);
             if self.branches.is_empty() { continue; }
             let mq = r.mapq();
             let mut pass: Option<bool> = None;
@@ -57,6 +66,10 @@ impl Source {
                 if mq < b.min || mq as u16 >= b.max { continue; }
                 let p = *pass.get_or_insert_with(|| hc_standard_filters(&r, &self.contig_len));
                 if !p { continue; }
+                if self.store_off[idx as usize] == u32::MAX {
+                    self.store_off[idx as usize] = self.store.len() as u32;
+                    self.store.extend_from_slice(r.b);
+                }
                 match &mut b.ds {
                     Some(d) => {
                         if let Err(e) = d.submit(idx, r.tid(), r.start(), java_hash(r.name())) {
@@ -86,7 +99,8 @@ pub extern "C" fn rs_open(path: *const c_char, refp: *const c_char) -> *mut Sour
     if c.is_null() { return std::ptr::null_mut(); }
     let n = unsafe { sk_reads_ncontigs(c) };
     let contig_len = (0..n).map(|t| unsafe { sk_reads_contig_len(c, t) }).collect();
-    Box::into_raw(Box::new(Source { c, contig_len, branches: Vec::new(), n: 0, error: None }))
+    Box::into_raw(Box::new(Source { c, contig_len, branches: Vec::new(), pileups: Vec::new(), consts: None,
+        store: Vec::new(), store_off: Vec::new(), n: 0, error: None }))
 }
 
 /// Branches k = 0..n: MAPQ in [min[k], max[k]); target 0: no downsampling.
@@ -100,6 +114,53 @@ pub extern "C" fn rs_configure(s: *mut Source, n: c_int, min: *const c_int, max:
         ds: if target > 0 { Some(Positional::new(target as usize)) } else { None },
         kept: Vec::new(),
     }).collect();
+    s.pileups = s.branches.iter().map(|_| Pileup::new()).collect();
+}
+
+/// GATK's constants for isActive (from the JVM; see activity::Consts). d: qualToProbLog10[256], then
+/// jacobian table (nj values), then max tolerance, inv step, LOG10_ONE_THIRD, log10(2), log10(1),
+/// prior[3], alt weight, HQ soft clip mean threshold; b: min base qual, deletion qual, HQ soft clip qual.
+#[no_mangle]
+pub extern "C" fn rs_set_consts(s: *mut Source, d: *const f64, nd: c_int, nj: c_int, b: *const c_int) {
+    let s = unsafe { &mut *s };
+    let d = unsafe { std::slice::from_raw_parts(d, nd as usize) };
+    let b = unsafe { std::slice::from_raw_parts(b, 3) };
+    let nj = nj as usize;
+    let mut i = 256 + nj;
+    let mut nx = || { let v = d[i]; i += 1; v };
+    let c = Consts {
+        qual_to_prob_log10: d[..256].to_vec(),
+        jacobian: d[256..256 + nj].to_vec(),
+        jacobian_max_tolerance: nx(),
+        jacobian_inv_step: nx(),
+        log10_one_third: nx(),
+        log10_ploidy: nx(),
+        log10_1: nx(),
+        prior: [nx(), nx(), nx()],
+        alt_weight: nx(),
+        hq_softclip_mean: nx(),
+        min_base_qual: b[0] as u8,
+        del_qual: b[1] as u8,
+        hq_softclip_qual: b[2] as u8,
+    };
+    s.consts = Some(c);
+}
+
+/// Branch k's isActive state at 1-based position p: out = [prob, type (1: HIGH_QUALITY_SOFT_CLIPS), value].
+/// Returns 0, or -1 without constants.
+#[no_mangle]
+pub extern "C" fn rs_activity(s: *mut Source, k: c_int, p: i64, ref_base: u8, out: *mut f64) -> c_int {
+    let s = unsafe { &mut *s };
+    let Some(consts) = &s.consts else { return -1 };
+    let k = k as usize;
+    let kept: &[u32] = match &s.branches[k].ds { Some(d) => &d.out, None => &s.branches[k].kept };
+    let offs = &s.store_off;
+    let st = s.pileups[k].at(p, ref_base, kept, &s.store, &|i| offs[i as usize] as usize, consts);
+    let o = unsafe { std::slice::from_raw_parts_mut(out, 3) };
+    o[0] = st.prob;
+    o[1] = if st.hq_soft_clips { 1.0 } else { 0.0 };
+    o[2] = st.mean_clips;
+    0
 }
 
 #[no_mangle]

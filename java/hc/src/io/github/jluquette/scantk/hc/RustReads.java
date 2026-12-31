@@ -27,6 +27,8 @@ public final class RustReads implements ReadsDataSource {
     private static native long nOpen(String path, String ref);
     private static native void nConfigure(long h, int[] min, int[] max, int target);
     private static native int[] nKept(long h, int branch, int from);
+    private static native void nSetConsts(long h, double[] d, int nj, int[] b);
+    private static native int nActivity(long h, int branch, int pos, byte ref, double[] out);
     private static native int nQueryMulti(long h, String[] regions);
     private static native byte[] nNext(long h);
     private static native void nClose(long h);
@@ -76,7 +78,7 @@ public final class RustReads implements ReadsDataSource {
                     if (gen != generation) {
                         throw new IllegalStateException("scantk.rustReads: an iterator used after a newer query");
                     }
-                    final byte[] b = nNext(handle);
+                    final byte[] b = nextBatch();
                     if (b == null) {
                         end = true;
                         return;
@@ -122,7 +124,7 @@ public final class RustReads implements ReadsDataSource {
             private int expected(final int i) {
                 if (i - haveFrom >= have.length) {
                     haveFrom = i;
-                    have = nKept(handle, k, i);
+                    have = kept(k, i);
                 }
                 return i - haveFrom < have.length ? have[i - haveFrom] : -1;
             }
@@ -155,6 +157,43 @@ public final class RustReads implements ReadsDataSource {
         };
     }
 
+    private synchronized byte[] nextBatch() {
+        if (handle == 0) {
+            throw new IllegalStateException("scantk.rustReads: read after close");
+        }
+        return nNext(handle);
+    }
+
+    private synchronized int[] kept(final int k, final int from) {
+        if (handle == 0) {
+            throw new IllegalStateException("scantk.rustReads: check after close");
+        }
+        return nKept(handle, k, from);
+    }
+
+    /** isActive's constants, from GATK (see rust/hc/src/activity.rs Consts). */
+    public void setConsts(final double[] d, final int nj, final int[] b) {
+        nSetConsts(handle, d, nj, b);
+    }
+
+    private final double[] act = new double[3];
+
+    /** Piece C: Rust's isActive state for branch k at pos ([prob, type, value]; the array is reused). */
+    public synchronized double[] activity(final int k, final int pos, final byte ref) {
+        if (handle == 0) {
+            throw new IllegalStateException("scantk.rustReads: activity after close (thread " + Thread.currentThread().getName() + ")");
+        }
+        if (nActivity(handle, k, pos, ref, act) != 0) {
+            throw new IllegalStateException("scantk.rustReads: activity without constants");
+        }
+        return act;
+    }
+
+    /** Activity checks: positions compared, equal bit for bit, within 1e-12 (relative), forced (not compared). */
+    public static final java.util.concurrent.atomic.AtomicLong ACT_N = new java.util.concurrent.atomic.AtomicLong(),
+            ACT_EXACT = new java.util.concurrent.atomic.AtomicLong(), ACT_ULP = new java.util.concurrent.atomic.AtomicLong(),
+            ACT_FORCED = new java.util.concurrent.atomic.AtomicLong();
+
     /** Reads checked so far (all branches). */
     public static final java.util.concurrent.atomic.AtomicLong CHECKED = new java.util.concurrent.atomic.AtomicLong();
 
@@ -179,7 +218,7 @@ public final class RustReads implements ReadsDataSource {
     @Override public boolean supportsSerialIteration() { return false; }
 
     @Override
-    public void close() {
+    public synchronized void close() {
         if (handle != 0) {
             nClose(handle);
             handle = 0;
