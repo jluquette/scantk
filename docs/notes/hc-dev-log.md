@@ -2600,3 +2600,30 @@ chromosomes as threads, 4 GATK-strict-style threads within a chromosome, 5 I/O t
   downsampling; every thread count and piece size must be byte-identical to it (tests use small intervals). Pieces overlap and are stitched at active-region
   starts where both engines agree (checked at run time).
 GATK 4.7.0.0, htsjdk 5.0.0, Picard 3.5.0 and htslib 1.25 sources downloaded to scan2/src/*-source (Joe).
+
+## 2026-12-31: scantk pack keeps reads only near the GVCFs' coverage
+
+Joe noticed the walkthrough's 10 Mb CREVs hold all of chr22's reads (1465_neuron12: 7.75 M reads, only 32%
+in 22:20-30 Mb): pack read the whole input whatever the GVCFs covered, so a whole-genome CRAM with 10 Mb of
+GVCF would have given a ~4 GB reads member and whole-genome depth tracks. Nothing uses reads outside the
+coverage (collate refuses regions outside it; refine reads no reads). Fixed outright (no switch), padding
+10 kb (Joe):
+- pack finds each chromosome's coverage from the GVCF indexes before the reads (first record of the first
+  part; last record of the last part, by index queries back from the contig end), reads the input through
+  its index over coverage +/- 10 kb (READ_PAD, clamped to the chromosome; reads on other contigs are not
+  read), and checks the coverage again against the records it scans. Depth tracks count only inside the
+  same spans (exact there: every read covering a position is read) and are 0 outside. Manifest:
+  pack.read_padding, pack.read_span {CHROM: "START-END"}.
+- collate checks that each sample's reads (when from a CREV) and depth tracks cover the region +/- 2,000
+  (READ_REACH; combine reads at most assembly padding 100, rescoring padding 100 + allele, indel margin
+  76 + longest REF beyond the region); refuses the region otherwise. Old CREVs (no read_span) are not checked.
+- Whole-chromosome GVCFs: every read of those chromosomes, as before (hc_sites.sh: pack reads == crev make);
+  reads on contigs without GVCFs are no longer kept.
+- Test (make e2e): tests/hc/pack_read_span.sh: read_span, reads == the input's kept reads over the span,
+  depth == samtools depth inside and 0 outside.
+- Check on real data (runs/pack_span): 4643 liver (bulk), neuron1 and 1465_neuron12 (panel, reads from its
+  W CREV) packed by the old and new pack; collate region at 22:20.0-20.3, 25.0-25.3 and 29.7-30.0 Mb:
+  sites, every sample block, near misses and depth profiles identical (only timings, CREV paths/checksums
+  differ). Reads member: neuron12 50.4 -> 15.5 MB, neuron1 70.2 -> 20.0, liver 151.2 -> 40.1; depth tracks
+  20.7 -> 2.9 MB; pack CPU s: neuron1 67 -> 18, neuron12 71 -> 19, liver 174 -> 97. The GVCF member (73-78 MB
+  per 10 Mb, BP_RESOLUTION) is now the largest part of a CREV.

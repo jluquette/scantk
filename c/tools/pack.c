@@ -36,6 +36,13 @@
  * A stretch that is not the whole chromosome is accepted with a warning and recorded in the
  * manifest (pack.coverage); collate refuses regions outside it. --partial (tests) also allows gaps.
  *
+ * Reads: only those overlapping the GVCFs' coverage of each chromosome, padded by READ_PAD on each
+ * side (clamped to the chromosome), are read (through the input's index) and kept; reads on other
+ * contigs or far from the coverage are never used (collate's regions lie inside the coverage and
+ * read at most a few hundred bases beyond them, refine reads no reads). The depth tracks count only
+ * inside the same spans. The manifest records them (pack.read_span); collate checks that a region's
+ * reach lies inside them. Whole-chromosome GVCFs keep every read of those chromosomes.
+ *
  * Threads: each chromosome's GVCF is read by a worker thread (finding the positions to pile up)
  * ahead of the pass over the reads, which uses htslib's threads to decode and compress.
  */
@@ -70,6 +77,7 @@
 #include "tools.h"
 
 #define TOOL "pack"
+#define READ_PAD 10000   /* bases of reads kept on each side of the GVCFs' coverage */
 
 typedef struct { const char *path; long long first; } part_t;
 
@@ -80,6 +88,7 @@ typedef struct {
     part_t *parts; int nparts, mparts;
     /* from the worker */
     long long cov_first, cov_last;   /* the positions the GVCF records cover (first to last) */
+    long long idx_first, idx_last;   /* the same, from the GVCFs' indexes before the reads (checked against cov_*) */
     trigs_t T;
     char **pv;              /* per position: the GVCF's call at pos-1 ("REF\tALTS"), or NULL */
     pend_t *pd;             /* --count-pairs-once: per position, first mates pending (main thread) */
@@ -91,6 +100,7 @@ typedef struct {
 typedef struct {
     job_t *J; int nj;
     int *tid2job, ntid;
+    crev_span_t *spans;     /* per job: the reads read and kept, [idx_first - 1 - READ_PAD, idx_last + READ_PAD) */
     int pmin, partial, ahead, remove_gvcfs, pairs_once;
     /* workers */
     pthread_mutex_t mu; pthread_cond_t cv;
@@ -129,6 +139,8 @@ static void usage(FILE *f)
         "reference-block positions of its GVCF that the GVCF does not name. The CREV is the\n"
         "sample's long-term copy (e.g. for later runs' panels); its own run reads the CRAM (W reads\n"
         "are lossy, so scantk collate refuses them for the run's own samples).\n"
+        "Only the reads within 10 kb of the GVCFs' coverage are kept (read through the input's index):\n"
+        "GVCFs for part of a genome give a CREV for that part.\n"
         "  -T, --reference FILE     reference FASTA (with .fai)\n"
         "  -g, --gvcf FILE          the sample's GVCF from scantk hc (BP_RESOLUTION, tabix-indexed);\n"
         "                           repeat for several files (e.g. hc's pieces). The CREV holds one\n"
@@ -268,6 +280,32 @@ static long long contig_length(const char *path, const char *chrom)
     return len;
 }
 
+/* The position of the last record of `chrom` in the tabix-indexed GVCF `path`, found by querying
+ * windows back from the contig's end (empty windows cost only an index lookup); -1 if none. */
+static long long last_record_pos(const char *path, const char *chrom, long long len)
+{
+    htsFile *fp = hts_open(path, "r");
+    tbx_t *tbx = fp ? tbx_index_load(path) : NULL;
+    long long last = -1;
+    kstring_t line = {0}, reg = {0};
+    const long long step = 65536;
+    for (long long e = len; tbx && e > 0 && last < 0; e -= step) {
+        long long b = e - step + 1 > 1 ? e - step + 1 : 1;
+        reg.l = 0; ksprintf(&reg, "{%s}:%lld-%lld", chrom, b, e);
+        hts_itr_t *itr = tbx_itr_querys(tbx, reg.s);
+        while (itr && tbx_itr_next(fp, tbx, itr, &line) >= 0) {
+            char *t1 = strchr(line.s, '\t');
+            long long p = t1 ? strtoll(t1 + 1, NULL, 10) : -1;
+            if (p > last) last = p;
+        }
+        if (itr) hts_itr_destroy(itr);
+    }
+    free(line.s); free(reg.s);
+    if (tbx) tbx_destroy(tbx);
+    if (fp) hts_close(fp);
+    return last;
+}
+
 static int part_cmp(const void *a, const void *b)
 {
     const part_t *x = a, *y = b;
@@ -328,6 +366,11 @@ static int scan_job(pack_t *P, job_t *j)
         }
         if (r < 0) ret = -1;
         gvcf_close(&g);
+    }
+    if (ret == 0 && (j->cov_first != j->idx_first || j->cov_last != j->idx_last)) {
+        tool_err(TOOL, "%s: the GVCF records cover %lld-%lld, but their indexes said %lld-%lld (reads were read for the latter)",
+                 j->chrom, j->cov_first, j->cov_last, j->idx_first, j->idx_last);
+        ret = -1;
     }
     if (ret == 0 && (j->cov_first != 1 || j->cov_last != j->length))
         fprintf(stderr, "scantk pack: WARNING: the GVCFs cover only %s:%lld-%lld of %s (%lld positions). collate regions "
@@ -721,6 +764,9 @@ static int on_done(void *ctx, const sam_hdr_t *hdr, kstring_t *m)
              P->pairs_once ? "\"count_pairs_once\": true, " : "");
     for (int k = 0; k < P->nj; k++)
         ksprintf(m, "%s\"%s\": \"%lld-%lld\"", k ? ", " : "", P->J[k].chrom, P->J[k].cov_first, P->J[k].cov_last);
+    ksprintf(m, "}, \"read_padding\": %d, \"read_span\": {", READ_PAD);
+    for (int k = 0; k < P->nj; k++)
+        ksprintf(m, "%s\"%s\": \"%lld-%lld\"", k ? ", " : "", P->J[k].chrom, P->spans[k].beg + 1, P->spans[k].end);
     ksprintf(m, "}, \"gvcfs\": {");
     for (int k = 0; k < P->nj; k++) {
         ksprintf(m, "%s\"%s\": [", k ? ", " : "", P->J[k].chrom);
@@ -939,6 +985,20 @@ int pack_main(int argc, char **argv)
         free(P.J); P.J = J2;
         for (int k = 0; k < P.nj; k++) qsort(P.J[k].parts, (size_t)P.J[k].nparts, sizeof *P.J[k].parts, part_cmp);
     }
+    /* the reads to read: each chromosome's coverage (first record of its first part, last of its last), padded */
+    if (!(P.spans = calloc((size_t)P.nj, sizeof *P.spans))) { tool_err(TOOL, "out of memory"); goto done; }
+    for (int k = 0; k < P.nj; k++) {
+        job_t *j = &P.J[k];
+        long long blen = (long long)sam_hdr_tid2len(hdr, j->tid);
+        j->idx_first = j->parts[0].first;
+        j->idx_last = -1;
+        for (int q = j->nparts - 1; q >= 0 && j->idx_last < 0; q--)
+            j->idx_last = last_record_pos(j->parts[q].path, j->chrom, j->length > 0 ? j->length : blen);
+        if (j->idx_last < j->idx_first) { tool_err(TOOL, "cannot find the last GVCF record of %s through the index", j->chrom); goto done; }
+        P.spans[k].tid = j->tid;
+        P.spans[k].beg = j->idx_first - 1 - READ_PAD > 0 ? j->idx_first - 1 - READ_PAD : 0;
+        P.spans[k].end = j->idx_last + READ_PAD < blen ? j->idx_last + READ_PAD : blen;
+    }
     if (!(P.fai = fai_load(ref))) { tool_err(TOOL, "cannot load the index of %s", ref); goto done; }
     P.ref_path = ref;
     {   /* the joiner: one GVCF member per chromosome; with --is-bulk, the genotyping */
@@ -975,7 +1035,8 @@ int pack_main(int argc, char **argv)
         started++;
     }
     if (started == nworkers) {
-        crev_build_t o = {"pack", "scantk pack", in, ref, out, threads, scheme, 37, 0, on_read, on_done, add_members, &P};
+        crev_build_t o = {"pack", "scantk pack", in, ref, out, threads, scheme, 37, 0, on_read, on_done, add_members, &P,
+                          P.spans, P.nj};
         ret = crev_build(&o);
     }
     pthread_mutex_lock(&P.mu); P.stop = 1; pthread_cond_broadcast(&P.cv); pthread_mutex_unlock(&P.mu);
@@ -1019,7 +1080,7 @@ int pack_main(int argc, char **argv)
     free(P.noise_path); free(P.germ_path); free(P.bulks);
     bg_acc_free(&P.bg);
     if (th) { pthread_mutex_destroy(&P.mu); pthread_cond_destroy(&P.cv); }
-    free(th); free(P.J); free(P.tid2job); free(P.gvcf_paths); free(evp.s);
+    free(th); free(P.J); free(P.tid2job); free(P.spans); free(P.gvcf_paths); free(evp.s);
     if (P.fai) fai_destroy(P.fai);
     return ret;
 }

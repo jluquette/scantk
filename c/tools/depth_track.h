@@ -9,7 +9,11 @@
  *
  * Format: for positions 1..contig length, the depth as a uint16 little-endian (clamped at
  * 65535): position p is at uncompressed offset 2 * (p - 1). BGZF, with a .gzi index so that
- * readers seek with bgzf_useek. */
+ * readers seek with bgzf_useek.
+ *
+ * With spans (scantk pack: the reads were read only over spans), a contig's track counts only the bases
+ * inside its span and is 0 outside it: inside, every read that covers a position was read, so the
+ * depth is exact; outside, only some were. */
 #ifndef SCANTK_DEPTH_TRACK_H
 #define SCANTK_DEPTH_TRACK_H
 
@@ -20,6 +24,9 @@
 #include "../crev/zipwrite.h"
 
 #define DEPTH_TRACK_RULES "samtools depth -a --min-MQ 60 --excl-flags UNMAP,SECONDARY,QCFAIL,DUP,SUPPLEMENTARY"
+
+/* a stretch of a contig, 0-based, [beg, end) */
+typedef struct { int tid; long long beg, end; } crev_span_t;
 
 typedef struct {
     const char *tool, *out;     /* temporary files are OUT.tmp.depth.N.u16.gz */
@@ -33,9 +40,13 @@ typedef struct {
     kstring_t ob;               /* output buffer */
     int n; char **names, **paths;   /* contigs written */
     long long reads;
+    const crev_span_t *spans; int nspans;   /* NULL: whole contigs */
+    long long wlo, whi;         /* the counted window of the current contig */
 } dtrack_t;
 
 int dtrack_init(dtrack_t *t, const char *tool, const char *out);
+/* count only inside these spans (kept by the caller until dtrack_free) */
+void dtrack_set_spans(dtrack_t *t, const crev_span_t *spans, int nspans);
 /* every record, in coordinate order */
 int dtrack_read(dtrack_t *t, const sam_hdr_t *hdr, const bam1_t *b);
 /* after the last record */

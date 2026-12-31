@@ -272,6 +272,46 @@ fn assign_roles(o: &Opts) -> R<(Vec<(Spec, &'static str, Peek)>, Vec<String>)> {
     Ok((out, warn))
 }
 
+/// How far past a region collate reads a sample's reads and depth: combine's reads reach the assembly
+/// padding (100), rescoring padding (100) and indel-window margin (--indel-padding 50 + --window-padding 25
+/// + the longest REF + 1) beyond the region; 2,000 leaves room. scantk pack keeps 10,000 (READ_PAD).
+const READ_REACH: u32 = 2000;
+
+/// The stretch of `chrom` a CREV holds reads and depth for (scantk pack's manifest pack.read_span); None:
+/// every read of the input (CREVs from crev make, or from pack before read spans). (1, 0): none.
+fn read_span(crev: &str, chrom: &str) -> R<Option<(u32, u32)>> {
+    let man = crate::json::parse(&String::from_utf8_lossy(&zip_read(crev, "manifest.json")?)).map_err(|e| format!("{}: manifest.json: {}", crev, e))?;
+    let Some(spans) = man.get("pack").and_then(|p| p.get("read_span")) else { return Ok(None) };
+    let Some(v) = spans.get(chrom).and_then(|x| x.str()) else { return Ok(Some((1, 0))) };
+    let (a, b) = v.split_once('-').ok_or_else(|| format!("{}: manifest read_span {}: {:?}", crev, chrom, v))?;
+    Ok(Some((a.parse().map_err(|_| format!("{}: manifest read_span {}: {:?}", crev, chrom, v))?,
+             b.parse().map_err(|_| format!("{}: manifest read_span {}: {:?}", crev, chrom, v))?)))
+}
+
+/// The CREVs holding the sample's reads (when they come from a CREV) and its depth tracks keep them for the
+/// region and READ_REACH around it (clamped to the chromosome).
+fn reach_kept(s: &Sample, reg: &Region, clen: u32) -> R<()> {
+    let (lo, hi) = (reg.start.saturating_sub(READ_REACH).max(1), reg.end.saturating_add(READ_REACH).min(clen));
+    let reads_crev = match s.reads_override.as_deref() {
+        None => Some(s.path.as_str()),
+        Some(r) if r.starts_with("crev:") => Some(r[5..].split_once("!/").map(|x| x.0).unwrap_or(&r[5..])),
+        Some(_) => None,
+    };
+    let mut check: Vec<(&str, &str)> = Vec::new();
+    if let Some(c) = reads_crev { check.push((c, "reads")); }
+    if s.depth.is_some() && reads_crev != Some(s.path.as_str()) { check.push((&s.path, "depth tracks")); }
+    for (crev, what) in check {
+        if let Some((a, b)) = read_span(crev, &reg.chrom)? {
+            if lo < a || hi > b {
+                return Err(format!("{} ({}): its {} cover only {}:{}-{} (scantk pack keeps reads within 10 kb of the GVCFs' \
+                                    coverage), but the region {}:{}-{} needs {}:{}-{}. Give regions further inside what every \
+                                    sample covers.", s.name, crev, what, reg.chrom, a, b, reg.chrom, reg.start, reg.end, reg.chrom, lo, hi));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The sample's GVCFs have a record at the region's first and last positions (BP_RESOLUTION GVCFs have one
 /// at every position, so a GVCF made for part of the chromosome, by scantk hc -L, may not).
 fn covers(s: &Sample, reg: &Region) -> R<()> {
@@ -591,6 +631,8 @@ pub fn run(o: &Opts) -> R<()> {
     }
     // every sample's GVCF must cover the region (a GVCF made for part of a chromosome may not)
     for r in par_map(samples.len(), o.threads, |i| covers(&samples[i], &reg)) { r?; }
+    // and its reads and depth reach far enough around it (scantk pack keeps them near the coverage only)
+    for r in par_map(samples.len(), o.threads, |i| reach_kept(&samples[i], &reg, clen)) { r?; }
     let models: Vec<Option<Model>> = par_map(samples.len(), o.threads, |i| -> R<Option<Model>> {
         if samples[i].role == "cell" { Model::load(&samples[i].path).map(Some) } else { Ok(None) }
     }).into_iter().collect::<R<_>>()?;

@@ -227,7 +227,7 @@ int crev_make_main(int argc, char **argv)
     }
     if (!ref || !out || optind != argc - 1) { usage(stderr); return 2; }
     crev_build_t o = {"crev make", "scantk crev make", argv[optind], ref, out, threads, (int)sch, strong, ghosts,
-                      NULL, NULL, NULL, NULL};
+                      NULL, NULL, NULL, NULL, NULL, 0};
     return crev_build(&o);
 }
 
@@ -246,6 +246,8 @@ int crev_build(const crev_build_t *o)
     int ret = 1;
     samFile *fin = NULL, *fout = NULL;
     sam_hdr_t *hdr = NULL;
+    hts_idx_t *idx = NULL;
+    hts_itr_t *itr = NULL;
     bam1_t *b = bam_init1();
     bam1_t *g = bam_init1();
     long long n[N_COUNTS] = {0};
@@ -253,6 +255,7 @@ int crev_build(const crev_build_t *o)
     refcache rc = {NULL, -1, NULL, 0};
     dtrack_t dt;
     dtrack_init(&dt, T, out);
+    if (o->spans) dtrack_set_spans(&dt, o->spans, o->nspans);
     if (sch != SCHEME_K && !(rc.fai = fai_load(ref))) {
         tool_err(T, "cannot load the index of reference %s", ref); return 1;
     }
@@ -270,9 +273,23 @@ int crev_build(const crev_build_t *o)
         hts_set_opt(fout, HTS_OPT_THREAD_POOL, &pool);
     }
     if (sam_hdr_write(fout, hdr) < 0) { tool_err(T, "cannot write the header"); goto done; }
+    if (o->spans) {
+        if (!(idx = sam_index_load(fin, in))) { tool_err(T, "cannot load the index of %s (.crai, .bai or .csi): it is read by region", in); goto done; }
+        char **regs = calloc((size_t)(o->nspans > 0 ? o->nspans : 1), sizeof *regs);
+        int ok = regs != NULL;
+        for (int i = 0; ok && i < o->nspans; i++) {
+            kstring_t k = {0};
+            ksprintf(&k, "{%s}:%lld-%lld", sam_hdr_tid2name(hdr, o->spans[i].tid), o->spans[i].beg + 1, o->spans[i].end);
+            regs[i] = k.s; ok = k.s != NULL;
+        }
+        if (ok && o->nspans) itr = sam_itr_regarray(idx, hdr, regs, (unsigned)o->nspans);
+        for (int i = 0; regs && i < o->nspans; i++) free(regs[i]);
+        free(regs);
+        if (o->nspans && !itr) { tool_err(T, "cannot query %s by region", in); goto done; }
+    }
 
-    int r;
-    while ((r = sam_read1(fin, hdr, b)) >= 0) {
+    int r = -1;
+    while (o->spans ? (itr ? (r = sam_itr_next(fin, itr, b)) >= 0 : 0) : (r = sam_read1(fin, hdr, b)) >= 0) {
         n[N_INPUT]++;
         if (o->on_read && o->on_read(o->ctx, hdr, b) < 0) goto done;
         if (dtrack_read(&dt, hdr, b) < 0) goto done;
@@ -375,6 +392,8 @@ int crev_build(const crev_build_t *o)
 
  done:
     if (fout) sam_close(fout);
+    if (itr) hts_itr_destroy(itr);
+    if (idx) hts_idx_destroy(idx);
     if (fin) sam_close(fin);
     if (hdr) sam_hdr_destroy(hdr);
     bam_destroy1(b);

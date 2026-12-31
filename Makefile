@@ -136,6 +136,7 @@ e2e: build/scantk-hc.jar $(NATIVE_LIB) build/scantk-tools
 	tests/e2e/run.sh
 	tests/hc/per_contig_random.sh
 	tests/hc/hc_sites.sh
+	tests/hc/pack_read_span.sh
 
 clean:
 	rm -rf build

@@ -18,6 +18,8 @@ int dtrack_init(dtrack_t *t, const char *tool, const char *out)
     return 0;
 }
 
+void dtrack_set_spans(dtrack_t *t, const crev_span_t *spans, int nspans) { t->spans = spans; t->nspans = nspans; }
+
 static int put(dtrack_t *t, int32_t v)
 {
     uint16_t u = v < 0 ? 0 : v > 65535 ? 65535 : (uint16_t)v;
@@ -81,6 +83,12 @@ static int open_contig(dtrack_t *t, const sam_hdr_t *hdr, int tid)
     }
     t->tid = tid; t->len = (long long)sam_hdr_tid2len(hdr, tid);
     t->base = 0; t->hi = 0; t->run = 0;
+    t->wlo = 0; t->whi = t->len;
+    if (t->spans) {
+        t->wlo = t->whi = 0;   /* a contig without a span: reads are never read there, but count nothing */
+        for (int i = 0; i < t->nspans; i++)
+            if (t->spans[i].tid == tid) { t->wlo = t->spans[i].beg; t->whi = t->spans[i].end < t->len ? t->spans[i].end : t->len; }
+    }
     if (t->d) memset(t->d, 0, t->cap * sizeof *t->d);
     return 0;
 }
@@ -122,7 +130,8 @@ int dtrack_read(dtrack_t *t, const sam_hdr_t *hdr, const bam1_t *b)
         long long l = bam_cigar_oplen(c[i]);
         if (op == BAM_CMATCH || op == BAM_CEQUAL || op == BAM_CDIFF) {
             long long a = p, z = p + l;
-            if (z > t->len) z = t->len;
+            if (z > t->whi) z = t->whi;
+            if (a < t->wlo) a = t->wlo;
             if (a < z) { t->d[a - t->base]++; t->d[z - t->base]--; }
             p += l;
         } else if (op == BAM_CDEL || op == BAM_CREF_SKIP) p += l;

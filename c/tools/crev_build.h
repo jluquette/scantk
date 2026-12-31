@@ -6,6 +6,7 @@
 #include <htslib/sam.h>
 
 #include "../crev/zipwrite.h"
+#include "depth_track.h"
 
 typedef struct {
     const char *tool;        /* for messages */
@@ -19,6 +20,10 @@ typedef struct {
     /* add members to the file, after manifest.json */
     int (*add_members)(void *ctx, crev_zip *z);
     void *ctx;
+    /* NULL: every record of o->in, in file order. Else only the records overlapping these spans (one
+     * per contig, in the input's contig order), read through o->in's index; the depth tracks count
+     * only inside them (scantk pack: the GVCFs' coverage, padded) */
+    const crev_span_t *spans; int nspans;
 } crev_build_t;
 
 int crev_build(const crev_build_t *o);
