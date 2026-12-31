@@ -6,6 +6,7 @@
 //! passed its padded end, so every read starting inside it has been cached).
 use crate::activity::{Consts, Pileup};
 use crate::bam::{Rec, D, EQ, M, N, X};
+use crate::store::{Seq, Store};
 use std::collections::VecDeque;
 use std::ffi::CString;
 use std::os::raw::{c_char, c_void};
@@ -168,8 +169,13 @@ pub struct Window { next_read: usize, live: Vec<(u32, i64, i64)> }
 
 impl Window {
     pub fn new() -> Window { Window { next_read: 0, live: Vec::new() } }
+
+    /// Store compaction: the next kept position to enter, and the smallest read index still held.
+    pub fn needs(&self) -> (usize, usize) {
+        (self.next_read, self.live.iter().map(|x| x.0 as usize).min().unwrap_or(usize::MAX))
+    }
     /// The kept reads overlapping [ps, pe], in order.
-    pub fn reads(&mut self, ps: i64, pe: i64, kept: &[u32], store: &[u8], store_off: &dyn Fn(u32) -> usize) -> Vec<u32> {
+    pub fn reads(&mut self, ps: i64, pe: i64, kept: &Seq<u32>, store: &Store, store_off: &dyn Fn(u32) -> usize) -> Vec<u32> {
         while self.next_read < kept.len() {
             let i = kept[self.next_read];
             let (r, _) = Rec::at(&store[store_off(i)..]);
@@ -190,7 +196,7 @@ pub struct Maker {
     p: i64,
     prof: Profile,
     pending: VecDeque<Region>,
-    pileup: Pileup,
+    pub pileup: Pileup,
     pub ref_cache: RefCache,
     forced: Vec<(i64, i64)>,   // merged, sorted
     fi: usize,
@@ -219,7 +225,7 @@ impl Maker {
     /// The next region, End at the end of the shard, or NeedMore when the branch's reads so far do not
     /// settle the next position (pull more and call again). `kept`: the branch's kept reads so far;
     /// `ended`: the query has no more reads.
-    pub fn next(&mut self, a: &RegionArgs, kept: &[u32], ended: bool, store: &[u8], store_off: &dyn Fn(u32) -> usize,
+    pub fn next(&mut self, a: &RegionArgs, kept: &Seq<u32>, ended: bool, store: &Store, store_off: &dyn Fn(u32) -> usize,
                 k: &Consts, fai: *mut c_void) -> Result<Step, String> {
         let contig_len = self.prof.contig_len;
         let last_start = kept.last().map(|&i| Rec::at(&store[store_off(i)..]).0.start()).unwrap_or(0);

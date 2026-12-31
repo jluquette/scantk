@@ -1,17 +1,18 @@
 //! GATK's PositionalDownsampler in non-random mode (ReservoirDownsampler with the read-name hash):
 //! at each alignment start, at most `target` reads, in GATK's order.
+use crate::store::Seq;
 
 pub struct Positional {
     target: usize,
     cur: Option<(i32, i64)>,   // (tid, start) of the group being filled
     seen: usize,
     reservoir: Vec<u32>,       // indices of kept reads, in reservoir slot order
-    pub out: Vec<u32>,         // finalized, in GATK's emission order
+    pub out: Seq<u32>,         // finalized, in GATK's emission order
 }
 
 impl Positional {
     pub fn new(target: usize) -> Positional {
-        Positional { target, cur: None, seen: 0, reservoir: Vec::with_capacity(target), out: Vec::new() }
+        Positional { target, cur: None, seen: 0, reservoir: Vec::with_capacity(target), out: Seq::new() }
     }
 
     fn finalize(&mut self) {
@@ -46,4 +47,8 @@ impl Positional {
     pub fn end(&mut self) { self.finalize(); }
 
     pub fn target(&self) -> usize { self.target }
+
+    /// Store compaction: the smallest read index not yet finalized into `out`.
+    pub fn pending_min(&self) -> usize { self.reservoir.iter().map(|&i| i as usize).min().unwrap_or(usize::MAX) }
+    pub fn out_mut(&mut self) -> &mut crate::store::Seq<u32> { &mut self.out }
 }

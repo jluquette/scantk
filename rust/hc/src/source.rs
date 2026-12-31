@@ -6,6 +6,7 @@ use crate::bam::{hc_standard_filters, java_hash, Rec};
 use crate::downsample::Positional;
 use crate::refconf::{finalize, ref_confidence, RcConsts, RefRec, WRead};
 use crate::regions::{Maker, Region, RegionArgs, Step};
+use crate::store::{Seq, Store};
 use std::os::raw::{c_char, c_int, c_void};
 
 extern "C" {
@@ -25,11 +26,11 @@ struct Branch {
     min: u8,
     max: u16,
     ds: Option<Positional>,
-    kept: Vec<u32>,   // without downsampling
+    kept: Seq<u32>,   // without downsampling
 }
 
 impl Branch {
-    fn out(&self) -> &[u32] { match &self.ds { Some(d) => &d.out, None => &self.kept } }
+    fn out(&self) -> &Seq<u32> { match &self.ds { Some(d) => &d.out, None => &self.kept } }
 }
 
 pub struct Source {
@@ -48,11 +49,15 @@ pub struct Source {
     lean_lo: Vec<u32>,
     lean_bytes: Vec<u8>,
     reach_at: [i64; 2],           // unit cut bookkeeping: padStart of the unit and of the next (0: none)
-    times: [f64; 4],              // SCANTK_RS_TIMES: seconds in pull, regions (activity), reference model, read handoff
+    times: [f64; 6],              // SCANTK_RS_TIMES: seconds in pull, regions (activity), reference model, read handoff; of the reference model: finalize, ref_confidence
     reach: [i64; 2],              // max end of raw reads starting before reach_at[0]; of those also reaching reach_at[1]
-    store: Vec<u8>,         // records kept by some branch's filters in this query (BAM-encoded)
-    store_off: Vec<u32>,    // per query index: offset in store (u32::MAX: not stored)
+    store: Store,         // records kept by some branch's filters in this query (BAM-encoded)
+    store_off: Seq<usize>,  // per query index: absolute offset in store (usize::MAX: not stored)
     n: u32,                 // records handed out in this query
+    lean: bool,             // lean mode seen in this query (store compaction on)
+    low_branch: Option<usize>,   // lean mode: the lower-MAPQ branch (read through the makers' low windows)
+    compacted: usize,       // store bytes dropped (SCANTK_RS_TIMES)
+    peak_held: usize,       // most store bytes held at once
     pub error: Option<String>,
 }
 
@@ -65,6 +70,8 @@ impl Source {
         self.reach = [0, 0];
         self.store.clear();
         self.store_off.clear();
+        self.lean = false;
+        self.low_branch = None;
         self.pileups = self.branches.iter().map(|_| Pileup::new()).collect();
         for b in &mut self.branches {
             b.kept.clear();
@@ -79,7 +86,7 @@ impl Source {
             o += len;
             let idx = self.n;
             self.n += 1;
-            self.store_off.push(u32::MAX);
+            self.store_off.push(usize::MAX);
             if self.reach_at[0] > 0 || self.reach_at[1] > 0 {
                 // ScantkHC's Unit.reach / nextReach, over the raw reads (GATKRead getStart/getEnd: 0 when unmapped)
                 let mapped = r.flag() & 0x4 == 0 && r.tid() >= 0 && r.pos() >= 0;
@@ -97,8 +104,8 @@ impl Source {
                 if mq < b.min || mq as u16 >= b.max { continue; }
                 let p = *pass.get_or_insert_with(|| hc_standard_filters(&r, &self.contig_len));
                 if !p { continue; }
-                if self.store_off[idx as usize] == u32::MAX {
-                    self.store_off[idx as usize] = self.store.len() as u32;
+                if self.store_off[idx as usize] == usize::MAX {
+                    self.store_off[idx as usize] = self.store.len();
                     self.store.extend_from_slice(r.b);
                 }
                 match &mut b.ds {
@@ -152,7 +159,7 @@ impl Source {
         loop {
             let (Some(c), Some(a)) = (&self.consts, &self.rargs) else { return Err("no constants or region settings".into()) };
             let Some(Some(m)) = self.makers.get_mut(k) else { return Err("no shard".into()) };
-            let kept: &[u32] = match &self.branches[k].ds { Some(d) => &d.out, None => &self.branches[k].kept };
+            let kept: &Seq<u32> = match &self.branches[k].ds { Some(d) => &d.out, None => &self.branches[k].kept };
             let offs = &self.store_off;
             let off = |i: u32| offs[i as usize] as usize;
             match m.next(a, kept, self.ended, &self.store, &off, c, self.fai)? {
@@ -172,6 +179,59 @@ impl Source {
     }
 }
 
+impl Source {
+    /// Lean mode: drop the store's records, offsets and kept-list entries no consumer can still need (the
+    /// region makers' pileups and windows; Java holds its own copies of the reads it was given). Exact:
+    /// it only frees memory.
+    fn compact(&mut self) {
+        if !self.lean { return; }
+        let low = self.low_branch;
+        if self.pileups.iter().any(|p| p.needs().0 > 0) { return; }   // piece C's shadow pileups in use
+        let nb = self.branches.len();
+        let mut pos = vec![usize::MAX; nb];
+        let (mut min_off, mut min_idx) = (usize::MAX, usize::MAX);
+        for (k, m) in self.makers.iter().enumerate() {
+            if Some(k) == low { continue; }
+            let Some(m) = m else { continue };
+            let (n, o) = m.pileup.needs();
+            pos[k] = pos[k].min(n);
+            min_off = min_off.min(o);
+            let (n, i) = m.window.needs();
+            pos[k] = pos[k].min(n);
+            min_idx = min_idx.min(i);
+            if let Some(l) = low {
+                let (n, i) = m.low.needs();
+                pos[l] = pos[l].min(n);
+                min_idx = min_idx.min(i);
+            }
+        }
+        for k in 0..nb {
+            let b = &mut self.branches[k];
+            let list = match &b.ds { Some(d) => &d.out, None => &b.kept };
+            let p = pos[k].min(list.len());
+            // kept order is index order except within one alignment start (at most `target` reads)
+            let w = match &b.ds { Some(d) => d.target().max(1), None => 1 };
+            let tail = list.tail(p);
+            if let Some(&m) = tail[..tail.len().min(w)].iter().min() { min_idx = min_idx.min(m as usize); }
+            if let Some(d) = &b.ds { min_idx = min_idx.min(d.pending_min()); }
+            match &mut b.ds { Some(d) => d.out_mut().drop_before(p), None => b.kept.drop_before(p) }
+        }
+        let min_idx = min_idx.min(self.store_off.len());
+        if min_idx < self.store_off.len() {
+            let o = self.store_off[min_idx];
+            if o != usize::MAX { min_off = min_off.min(o); }
+        }
+        let min_off = min_off.min(self.store.len());
+        self.peak_held = self.peak_held.max(self.store.held());
+        let dead = min_off - self.store.base();
+        if dead >= (16 << 20) || (dead > 0 && 2 * dead >= self.store.held()) {
+            self.store.drop_before(min_off);
+            self.compacted += dead;
+            self.store_off.drop_before(min_idx);
+        }
+    }
+}
+
 impl Positional {
     fn new_like(d: &Positional) -> Positional { Positional::new(d.target()) }
 }
@@ -185,8 +245,8 @@ pub extern "C" fn rs_open(path: *const c_char, refp: *const c_char) -> *mut Sour
     let fai = unsafe { sk_fai_load(refp) };
     Box::into_raw(Box::new(Source { c, contig_len, branches: Vec::new(), pileups: Vec::new(), consts: None, rc: None,
         fai, rargs: None, makers: Vec::new(), ended: false, region_out: Vec::new(),
-        lean_hi: Vec::new(), lean_lo: Vec::new(), lean_bytes: Vec::new(), reach_at: [0, 0], reach: [0, 0], times: [0.0; 4],
-        store: Vec::new(), store_off: Vec::new(), n: 0, error: None }))
+        lean_hi: Vec::new(), lean_lo: Vec::new(), lean_bytes: Vec::new(), reach_at: [0, 0], reach: [0, 0], times: [0.0; 6],
+        store: Store::new(), store_off: Seq::new(), n: 0, lean: false, low_branch: None, compacted: 0, peak_held: 0, error: None }))
 }
 
 /// Branches k = 0..n: MAPQ in [min[k], max[k]); target 0: no downsampling.
@@ -198,7 +258,7 @@ pub extern "C" fn rs_configure(s: *mut Source, n: c_int, min: *const c_int, max:
         min: min[k].clamp(0, 255) as u8,
         max: max[k].clamp(0, 256) as u16,
         ds: if target > 0 { Some(Positional::new(target as usize)) } else { None },
-        kept: Vec::new(),
+        kept: Seq::new(),
     }).collect();
     s.pileups = s.branches.iter().map(|_| Pileup::new()).collect();
 }
@@ -239,7 +299,7 @@ pub extern "C" fn rs_activity(s: *mut Source, k: c_int, p: i64, ref_base: u8, ou
     let s = unsafe { &mut *s };
     let Some(consts) = &s.consts else { return -1 };
     let k = k as usize;
-    let kept: &[u32] = match &s.branches[k].ds { Some(d) => &d.out, None => &s.branches[k].kept };
+    let kept: &Seq<u32> = match &s.branches[k].ds { Some(d) => &d.out, None => &s.branches[k].kept };
     let offs = &s.store_off;
     let st = s.pileups[k].at(p, ref_base, kept, &s.store, &|i| offs[i as usize] as usize, consts);
     let o = unsafe { std::slice::from_raw_parts_mut(out, 3) };
@@ -390,6 +450,9 @@ pub extern "C" fn rs_lean_next(s: *mut Source, k: c_int, low: c_int, out: *mut *
     let s = unsafe { &mut *s };
     let run = |s: &mut Source| -> Result<(), String> {
         s.region_out.clear();
+        s.lean = true;
+        s.low_branch = if low >= 0 { Some(low as usize) } else { None };
+        if std::env::var_os("SCANTK_NO_COMPACT").is_none() { s.compact(); }
         let t0 = std::time::Instant::now();
         let nr = s.next_region(k as usize, true);
         s.times[1] += t0.elapsed().as_secs_f64();
@@ -398,12 +461,12 @@ pub extern "C" fn rs_lean_next(s: *mut Source, k: c_int, low: c_int, out: *mut *
         let lo: Option<Vec<u32>> = if low >= 0 {
             // the lower-MAPQ branch must be settled through the padded end too (as LowReads.overlapping pulls)
             loop {
-                let kept: &[u32] = match &s.branches[low as usize].ds { Some(d) => &d.out, None => &s.branches[low as usize].kept };
+                let kept: &Seq<u32> = match &s.branches[low as usize].ds { Some(d) => &d.out, None => &s.branches[low as usize].kept };
                 let last = kept.last().map(|&i| Rec::at(&s.store[s.store_off[i as usize] as usize..]).0.start()).unwrap_or(0);
                 if s.ended || last > r.pe { break; }
                 s.pull()?;
             }
-            let kept: &[u32] = match &s.branches[low as usize].ds { Some(d) => &d.out, None => &s.branches[low as usize].kept };
+            let kept: &Seq<u32> = match &s.branches[low as usize].ds { Some(d) => &d.out, None => &s.branches[low as usize].kept };
             let offs = &s.store_off;
             let off = |i: u32| offs[i as usize] as usize;
             let m = s.makers[k as usize].as_mut().unwrap();
@@ -424,14 +487,23 @@ pub extern "C" fn rs_lean_next(s: *mut Source, k: c_int, low: c_int, out: *mut *
             ix.iter().map(|&i| WRead::from_rec(&Rec::at(&s.store[s.store_off[i as usize] as usize..]).0)).collect()
         };
         let n = (r.e - r.s + 1) as usize;
+        let ta = std::time::Instant::now();
         let mut reads = finalize(load(&hi), r.ps, r.pe, kc, kc.mq_threshold)?;
+        let tb = std::time::Instant::now();
         let mut recs: Vec<RefRec> = Vec::with_capacity(n);
         ref_confidence(&mut reads, r.s, r.e, r.ps, &refb, c, kc, true, &mut recs)?;
+        let tc = std::time::Instant::now();
         let mut lrecs: Vec<RefRec> = Vec::new();
+        let mut tl = [0.0f64; 2];
         if let Some(lo) = &lo {
+            let t0 = std::time::Instant::now();
             let mut lr = finalize(load(lo), r.ps, r.pe, kc, kc.low_scoring_min)?;
+            let t1 = std::time::Instant::now();
             ref_confidence(&mut lr, r.s, r.e, r.ps, &refb, c, kc, false, &mut lrecs)?;
+            tl = [(t1 - t0).as_secs_f64(), t1.elapsed().as_secs_f64()];
         }
+        s.times[4] += (tb - ta).as_secs_f64() + tl[0];
+        s.times[5] += (tc - tb).as_secs_f64() + tl[1];
         for (i, x) in recs.iter().enumerate() {
             let (la, lb) = lrecs.get(i).map(|l| (l.ad[0], l.ad[1])).unwrap_or((0, 0));
             s.region_out.extend_from_slice(&[x.ad[0], x.ad[1], x.dp, x.gq, x.pl[0], x.pl[1], x.pl[2], la, lb,
@@ -500,7 +572,7 @@ pub extern "C" fn rs_kept(s: *mut Source, k: c_int, from: c_int, out: *mut *cons
     let s = unsafe { &mut *s };
     let v = s.branches[k as usize].out();
     let f = (from as usize).min(v.len());
-    unsafe { *out = v[f..].as_ptr(); }
+    unsafe { *out = v.tail(f).as_ptr(); }
     (v.len() - f) as c_int
 }
 
@@ -519,8 +591,8 @@ pub extern "C" fn rs_close(s: *mut Source) {
     if s.is_null() { return; }
     let s = unsafe { Box::from_raw(s) };
     if std::env::var_os("SCANTK_RS_TIMES").is_some() {
-        eprintln!("SCANTK_RS_TIMES pull {:.2} regions {:.2} refconf {:.2} handoff {:.2} store_bytes {}",
-                  s.times[0], s.times[1], s.times[2], s.times[3], s.store.capacity());
+        eprintln!("SCANTK_RS_TIMES pull {:.2} regions {:.2} refconf {:.2} (finalize {:.2} model {:.2}) handoff {:.2} store_capacity {} peak_held {} compacted {} offs_bytes {}",
+                  s.times[0], s.times[1], s.times[2], s.times[4], s.times[5], s.times[3], s.store.capacity(), s.peak_held, s.compacted, s.store_off.bytes());
     }
     unsafe { sk_reads_close(s.c) };
     if !s.fai.is_null() { unsafe { sk_fai_destroy(s.fai) }; }

@@ -4,6 +4,7 @@
 //! AlleleFrequencyCalculator.calculateSingleSampleBiallelicNonRefPosterior. GATK's tables and constants
 //! come from the JVM (Consts), so only pow/log10 in the posterior are Rust's own.
 use crate::bam::{Rec, D, EQ, H, I, M, N, P, S, X};
+use crate::store::{Seq, Store};
 
 /// Values from the JVM, computed by GATK itself.
 pub struct Consts {
@@ -152,10 +153,15 @@ pub struct Pileup {
 impl Pileup {
     pub fn new() -> Pileup { Pileup { window: Vec::new(), next: 0 } }
 
+    /// Store compaction: the next kept position to enter, and the smallest store offset still held.
+    pub fn needs(&self) -> (usize, usize) {
+        (self.next, self.window.iter().map(|c| c.off).min().unwrap_or(usize::MAX))
+    }
+
     /// isActive's value at 1-based position p (non-decreasing between calls). `kept` is the branch's
     /// kept reads (query indices, GATK order; all those starting at or before p); `store_off(i)` the
     /// store offset of read i.
-    pub fn at(&mut self, p: i64, ref_base: u8, kept: &[u32], store: &[u8], store_off: &dyn Fn(u32) -> usize,
+    pub fn at(&mut self, p: i64, ref_base: u8, kept: &Seq<u32>, store: &Store, store_off: &dyn Fn(u32) -> usize,
               k: &Consts) -> ActivityState {
         while self.next < kept.len() {
             let off = store_off(kept[self.next]);
