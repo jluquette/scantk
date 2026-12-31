@@ -417,6 +417,10 @@ worker. Same region, -Xmx8g, node load average about 40 (another user):
 | 16 | 43 | 381 | 9.1 GB | identical |
 | 16, ds3, random 50 kb units | 44 | 356 | 9.1 GB | identical (197 units) |
 
+scantk hc now always runs GKL's PairHMM on one OpenMP thread (GATK's default of 4 used more than
+one core for a one-thread run, and its OpenMP threads lack FTZ): the default one-thread run is now
+298 CPU s / 260 s wall (was 487 / 220), identical output.
+
 With -Xmx3g: 4 threads 316 CPU s / 82 s; 16 threads lost time to GC (75 s) and the ds3 run ran out
 of heap. The analysis below of the slow case is kept for the record.
 

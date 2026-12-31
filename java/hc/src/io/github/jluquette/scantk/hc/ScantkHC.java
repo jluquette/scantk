@@ -530,16 +530,21 @@ public final class ScantkHC extends AssemblyRegionWalker {
         if (threads < 1) {
             throw new UserException.BadInput("--threads must be at least 1");
         }
-        if (threads > 1) {
-            // one native PairHMM thread per engine (GATK's AVX PairHMM otherwise runs 4 OpenMP threads each)
-            try {
-                final java.lang.reflect.Field f = hcArgs.likelihoodArgs.pairHMMNativeArgs.getClass()
-                        .getDeclaredField("pairHmmNativeThreads");
-                f.setAccessible(true);
-                f.setInt(hcArgs.likelihoodArgs.pairHMMNativeArgs, 1);
-            } catch (final ReflectiveOperationException ex) {
-                throw new IllegalStateException("scantk hc: cannot set --native-pair-hmm-threads", ex);
+        // Always one OpenMP thread in GKL's PairHMM: GATK's default of 4 uses more than one core when the user
+        // asked for one, and GKL's OpenMP threads run without flush-to-zero (far more CPU for the same
+        // output). --threads is the way to use more cores.
+        try {
+            final java.lang.reflect.Field f = hcArgs.likelihoodArgs.pairHMMNativeArgs.getClass()
+                    .getDeclaredField("pairHmmNativeThreads");
+            f.setAccessible(true);
+            final int asked = f.getInt(hcArgs.likelihoodArgs.pairHMMNativeArgs);
+            if (asked != 1 && asked != 4) {
+                logger.warn("scantk hc: --native-pair-hmm-threads " + asked + " ignored: the PairHMM always runs on"
+                        + " one thread per engine; use --threads for more cores");
             }
+            f.setInt(hcArgs.likelihoodArgs.pairHMMNativeArgs, 1);
+        } catch (final ReflectiveOperationException ex) {
+            throw new IllegalStateException("scantk hc: cannot set --native-pair-hmm-threads", ex);
         }
         if (unitSize > 0 || threads > 1) {
             if (!Downsampling.NON_RANDOM) {
