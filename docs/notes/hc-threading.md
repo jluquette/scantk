@@ -404,6 +404,22 @@ identical to the step 1 reference at 1, 4, 8 and 16 threads (and ds3 at 16 threa
 | 8 threads | 88 | 656 | 7.1 GB |
 | 16 threads | 55 | 707 | 9.2 GB |
 
+**Fix (commit 8b5c501): flush-to-zero.** GKL's initNative turns FTZ on only on the thread that
+builds the engine (the main thread); MXCSR is per thread, so workers (and GKL's own OpenMP threads)
+computed denormals at full cost. `--threads` now copies the calling thread's FTZ state to each
+worker. Same region, -Xmx8g, node load average about 40 (another user):
+
+| Threads | Wall s | CPU s | Peak RSS | Output |
+|---|---|---|---|---|
+| 1 core (`--native-pair-hmm-threads 1`) | 264 | 297 | 2.2 GB | reference |
+| 4 | 76 | 308 | 7.9 GB | identical |
+| 8 | 53 | 330 | 9.0 GB | identical |
+| 16 | 43 | 381 | 9.1 GB | identical |
+| 16, ds3, random 50 kb units | 44 | 356 | 9.1 GB | identical (197 units) |
+
+With -Xmx3g: 4 threads 316 CPU s / 82 s; 16 threads lost time to GC (75 s) and the ds3 run ran out
+of heap. The analysis below of the slow case is kept for the record.
+
 - First version held units as VariantContexts: 16 threads ran out of an 8 GB heap (wrong: partial GVCF).
 - The speedup is poor because GKL's AVX PairHMM slows down when several Java threads call it in one
   JVM. PairHMM compute time ("Total compute time in PairHMM") is 60 s at one thread but about 405 s
