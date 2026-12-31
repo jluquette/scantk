@@ -80,7 +80,8 @@ state). Joe understands this breaks exact agreement with today's chunked output.
 
 ### Option 2: the pieces as threads in one JVM (chosen, first)
 One JVM runs N engines, each on one piece; one writer emits finished pieces in genome order.
-- Pros: shared reference, JIT and heap (estimate 2-4 GB at 16 threads, unmeasured); good balance over
+- Pros: shared reference, JIT and heap (Claude's guess: 2-4 GB in total at 16 threads, unmeasured;
+  well inside Joe's budget of 2-4 GB per thread, see 6.7); good balance over
   ~300 pieces genome-wide; 2-4 days; most parts reused by option 4.
 - Cons: needs the concurrency audit (GATK and scantk global state, native code reentrancy); as first
   proposed it kept the 10 Mb edge effects. Section 6 removes them (overlapping pieces, stitched where
@@ -238,7 +239,16 @@ generators.
 outputs per cell (pack gathers as today). Sub-chromosome `-L` still works but is for tests. A progress
 display like refine's (to decide).
 
-### 6.7 What not to build
+### 6.7 Memory budget (Joe, 2026-12-31)
+About **2-4 GB per thread is reasonable, closer to 2 GB most desirable** (so ~32-64 GB at 16 threads at
+most, ideally ~32 GB). A ceiling, not a target: the engines stay lean (today one hc process peaks at
+0.65-1.4 GB RSS with 125-179 MB of heap after GC). The headroom goes where it buys CPU: read-ahead
+buffers (6.5), the writer's reorder queue, and in option 4 keeping each chunk's decoded reads to avoid a
+second decode. Every timing run records peak RSS and heap; `-@ N` sets the JVM heap from N
+(default about 2 GB per thread, user-overridable), and the reorder queue and read caches are sized from
+the heap so a run cannot exceed it.
+
+### 6.8 What not to build
 No separate JVMs, no orchestration in the bash wrapper, no temp-file piece outputs, nothing that only
 serves 10 Mb pieces or reproduces their edges.
 
@@ -269,7 +279,7 @@ decoding cost grows with threads, overlap extension frequency.
   jitter in combine's genotyped output must become order-independent.
 
 ## 9. Open questions and unverified assumptions
-- Memory at 16-32 threads (2-4 GB is an estimate).
+- Memory at 16-32 threads: the budget is ~2 GB per thread, at most 4 (6.7); the actual use is unmeasured.
 - Native code reentrancy (NativePairHMM, NativeSW) not yet checked.
 - Whether inactive-region reference-confidence records depend on region boundaries (6.2).
 - Overlap size and how often it must be extended (N runs, centromeres and other long gaps).
