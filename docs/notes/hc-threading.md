@@ -1,6 +1,6 @@
 # Threading `scantk hc`: options, decision and work plan
 
-Started 2026-12-31. Status: **step 1 done (4dca968; results in 7), step 2 audit done (6.1), context code next.** Decisions are Joe's; everything else is
+Started 2026-12-31. Status: **steps 1 and 2 done (results in 7 and 6.1); step 3 (units, stitching, ordered writer) next.** Decisions are Joe's; everything else is
 Claude's proposal or finding. GATK facts below were read from the GATK 4.7.0.0 source
 (`scan2/src/gatk-4.7.0.0-source`, downloaded 2026-12-31) unless marked otherwise. Short entries go in
 `hc-dev-log.md`; this document is the full record for this step.
@@ -247,6 +247,22 @@ Test: N engines in one process, sequential, then concurrent, byte-identical to o
   per engine (and CPU-time comparisons must note it). And combine's `--skip-identical-haplotypes`
   (collate's default preset) works only inside NativePairHMM, so on Linux it is silently not applied:
   O2 collate runs score every pair (more exact, slower than intended). Joe: removed (ad825a2).
+- Every ThreadLocal is gone (none left in hc/src). On the context now: assembly screen and haplotype
+  reuse (d87b94b); I reads; ScantkLowMq's region state and ScantkPairs' per-record best alleles. The
+  shadowed genotyping engine passes its `scantk` to the hooks; ScantkHC passes `b.ctx`, ScantkCombine
+  `ctx(e)`. A null context means the hook is off.
+- Statistics counters (ScantkLowMq, ScantkPairs, NativeSW) are `LongAdder`s, ActivitySidecar's maxima
+  `LongAccumulator`s: one run-wide total, correct under threads, simpler than per-context sums.
+- `ScantkEngineContext.attach` warms GATK's two caches (GenotypesCache for ploidy 1, 2 and the engine's
+  ploidy, to MAX_CACHE_SIZE; the indel PL cache for the engine's ploidy) on the thread that builds the
+  engine.
+- Checks (runs/hc_threads/ireads, ctx3): e2e, per-contig-random, pack, collate, refine, hc-sites and
+  pack_read_span pass; hc with `--i-reads-output` (4643_neuron1 with bulk, 22:24-26 Mb): I-read BAM and
+  GVCF identical to main's build; hc `--count-pairs-once` (22:24-25 Mb): GVCF and the pair counts in
+  the log identical; collate at the three pack_span regions with random downsampling: sites and every
+  sample identical to main.
+- The "N engines in one process, then concurrent" test is folded into step 4: it is the same check, run
+  by the real scheduler, and a separate harness would be code built only for a test (6.8).
 
 ### 6.2 Work units, overlaps and stitching (removes edge effects)
 The scheduler deals in numbered work units, not "10 Mb pieces": a unit is a piece now and an assembly

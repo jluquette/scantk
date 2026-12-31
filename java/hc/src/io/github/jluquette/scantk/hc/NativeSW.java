@@ -15,7 +15,9 @@ public final class NativeSW {
 
     public static final int OFF = 0, NATIVE = 1, CHECK = 2;
     private static Integer mode;
-    public static long calls, checked;
+    /** Totals since start, for the log (thread-safe). */
+    public static final java.util.concurrent.atomic.LongAdder calls = new java.util.concurrent.atomic.LongAdder(),
+            checked = new java.util.concurrent.atomic.LongAdder();
 
     private NativeSW() {}
 

@@ -1053,11 +1053,11 @@ public final class ScantkCombine extends GATKTool {
         if (lowMmq == null) {
             return e.callRegion(region, feat, ref);
         }
-        org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkLowMq.begin(lowConfigs.get(e), low.overlapping(region.getPaddedSpan()), region);
+        org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkLowMq.begin(ctx(e), lowConfigs.get(e), low.overlapping(region.getPaddedSpan()), region);
         try {
-            return org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkLowMq.finish(e.callRegion(region, feat, ref));
+            return org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkLowMq.finish(ctx(e), e.callRegion(region, feat, ref));
         } finally {
-            org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkLowMq.clear();
+            org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkLowMq.clear(ctx(e));
         }
     }
 
@@ -1077,11 +1077,11 @@ public final class ScantkCombine extends GATKTool {
         if (lowMmq == null) {
             return e.callRegion(region, feat, ref);
         }
-        org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkLowMq.begin(lowConfigs.get(e), lowReads(ds, region.getPaddedSpan()), region);
+        org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkLowMq.begin(ctx(e), lowConfigs.get(e), lowReads(ds, region.getPaddedSpan()), region);
         try {
-            return org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkLowMq.finish(e.callRegion(region, feat, ref));
+            return org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkLowMq.finish(ctx(e), e.callRegion(region, feat, ref));
         } finally {
-            org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkLowMq.clear();
+            org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkLowMq.clear(ctx(e));
         }
     }
 
@@ -3169,8 +3169,8 @@ public final class ScantkCombine extends GATKTool {
             logger.info(String.format("scantk combine: cell-regions screened out of joint genotyping %d of %d",
                     screenedCellRegions, cellRegions));
         }
-        logger.info("scantk combine: indel stage held at most " + ActivitySidecar.RegionIterator.maxWindow
-                + " reads in its window, " + ActivitySidecar.RegionIterator.maxRegionReads + " in one region");
+        logger.info("scantk combine: indel stage held at most " + ActivitySidecar.RegionIterator.maxWindow.get()
+                + " reads in its window, " + ActivitySidecar.RegionIterator.maxRegionReads.get() + " in one region");
         logger.info("scantk combine: BAM sequence dictionaries: " + sharedDicts.values().stream().mapToInt(List::size).sum()
                 + " distinct, " + dictsShared + " header copies shared");
         if (!indelScoreDrop.isEmpty()) {

@@ -34,8 +34,8 @@ import java.util.Map;
  * The indel events behind HAP_INDEL are kept too ({@link #events}; the XE tag), as
  * POS:REF:ALT joined by ';', so evidence can be matched to an allele.
  *
- * Nothing is recorded unless begin() was called on this thread, so HaplotypeCaller's
- * output is unchanged.
+ * The state lives on the engine's ScantkEngineContext. Nothing is recorded unless begin()
+ * was called on that context, so HaplotypeCaller's output is unchanged.
  */
 public final class ScantkIReads {
 
@@ -43,9 +43,6 @@ public final class ScantkIReads {
     public static final int INFORMATIVE = 2;
     public static final int CIGAR_INDEL = 4;
     public static final int COMPANION = 8;
-
-    private static final ThreadLocal<Map<String, Integer>> STATE = new ThreadLocal<>();
-    private static final ThreadLocal<Map<String, java.util.TreeSet<String>>> EVENTS = new ThreadLocal<>();
 
     private ScantkIReads() { }
 
@@ -64,27 +61,27 @@ public final class ScantkIReads {
         return false;
     }
 
-    public static void begin() {
-        STATE.set(new HashMap<>());
-        EVENTS.set(new HashMap<>());
+    public static void begin(final ScantkEngineContext c) {
+        c.iReadFlags = new HashMap<>();
+        c.iReadEvents = new HashMap<>();
     }
 
     /** The events recorded since begin() (call before finish()). */
-    public static Map<String, java.util.TreeSet<String>> events() {
-        final Map<String, java.util.TreeSet<String>> e = EVENTS.get();
+    public static Map<String, java.util.TreeSet<String>> events(final ScantkEngineContext c) {
+        final Map<String, java.util.TreeSet<String>> e = c.iReadEvents;
         return e == null ? Collections.emptyMap() : e;
     }
 
-    public static Map<String, Integer> finish() {
-        final Map<String, Integer> m = STATE.get();
-        STATE.remove();
-        EVENTS.remove();
+    public static Map<String, Integer> finish(final ScantkEngineContext c) {
+        final Map<String, Integer> m = c.iReadFlags;
+        c.iReadFlags = null;
+        c.iReadEvents = null;
         return m == null ? Collections.emptyMap() : m;
     }
 
     /** Called by the genotyping engine after EventMap.buildEventMapsForHaplotypes. */
-    static void record(final AlleleLikelihoods<GATKRead, Haplotype> likelihoods) {
-        final Map<String, Integer> m = STATE.get();
+    static void record(final ScantkEngineContext c, final AlleleLikelihoods<GATKRead, Haplotype> likelihoods) {
+        final Map<String, Integer> m = c == null ? null : c.iReadFlags;
         if (m == null) {
             return;
         }
@@ -105,7 +102,7 @@ public final class ScantkIReads {
                 for (final Event e : events) {
                     if (r.getStart() <= e.getEnd() && r.getEnd() >= e.getStart()) {
                         if (hit == null) {
-                            hit = EVENTS.get().computeIfAbsent(key(r), k -> new java.util.TreeSet<>());
+                            hit = c.iReadEvents.computeIfAbsent(key(r), k -> new java.util.TreeSet<>());
                         }
                         hit.add(e.getStart() + ":" + e.refAllele().getBaseString() + ":" + e.altAllele().getBaseString());
                     }

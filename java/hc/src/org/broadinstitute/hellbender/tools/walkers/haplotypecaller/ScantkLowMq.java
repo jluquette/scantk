@@ -17,6 +17,7 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.LongAdder;
 import java.util.function.BiPredicate;
 import org.broadinstitute.hellbender.engine.AssemblyRegion;
 import org.broadinstitute.hellbender.engine.filters.ReadFilterLibrary;
@@ -91,7 +92,10 @@ public final class ScantkLowMq {
     }
 
     /** Totals since start, for the log. */
-    public static long regions, lowReads, scoredReads, scoredRegions, annotatedCalls, mismatchedCalls, refRecords;
+    /** Totals since start, for the log (summed over engines; thread-safe). */
+    public static final LongAdder regions = new LongAdder(), lowReads = new LongAdder(), scoredReads = new LongAdder(),
+            scoredRegions = new LongAdder(), annotatedCalls = new LongAdder(), mismatchedCalls = new LongAdder(),
+            refRecords = new LongAdder();
 
     public static String summary() {
         return regions + " regions, " + lowReads + " lower-MAPQ reads handed in, " + scoredReads + " scored in "
@@ -99,7 +103,8 @@ public final class ScantkLowMq {
                 + " reference records annotated, " + mismatchedCalls + " records left without (allele count changed)";
     }
 
-    private static final class State {
+    /** One region's state; lives on the engine's ScantkEngineContext. */
+    static final class State {
         final Config cfg;
         final List<GATKRead> raw;
         final SimpleInterval span;
@@ -212,25 +217,24 @@ public final class ScantkLowMq {
                     scored.changeEvidence(AssemblyBasedCallerUtils.realignReadsToTheirBestHaplotype(
                             scored, refHap, refLoc, e.aligner, a.getReadToHaplotypeSWParameters()));
                 }
-                scoredReads += pass.size();
+                scoredReads.add(pass.size());
                 if (DEBUG) {
                     System.err.println("LOWMQ   after PairHMM: " + scored.evidenceCount() + " of " + pass.size());
                 }
             }
-            scoredRegions++;
+            scoredRegions.increment();
             scoredFor = haplotypes;
             scoredSpan = window;
         }
     }
 
-    private static final ThreadLocal<State> STATE = new ThreadLocal<>();
     private static final boolean DEBUG = System.getenv("SCANTK_LOWMQ_DEBUG") != null;
 
     private ScantkLowMq() {
     }
 
     /** Before an engine call: the region's lower-MAPQ reads (sorted; not modified). */
-    public static void begin(final Config cfg, final List<GATKRead> low, final AssemblyRegion region) {
+    public static void begin(final ScantkEngineContext ctx, final Config cfg, final List<GATKRead> low, final AssemblyRegion region) {
         final State st = new State(cfg, low, region);
         if (ScantkPairs.ON) {
             st.highRaw = new ArrayList<>(region.getReads().size());
@@ -238,19 +242,22 @@ public final class ScantkLowMq {
                 st.highRaw.add(r.copy());
             }
         }
-        STATE.set(st);
-        regions++;
-        lowReads += low.size();
+        ctx.lowMq = st;
+        regions.increment();
+        lowReads.add(low.size());
     }
 
-    public static void clear() {
-        STATE.remove();
-        ScantkPairs.clearHigh();
+    public static void clear(final ScantkEngineContext ctx) {
+        if (ctx != null) {
+            ctx.lowMq = null;
+            ctx.pairsHigh = null;
+        }
     }
 
     /** ScantkPairs.ON: the engine's realigned genotyping reads and window (single-sample engines). */
-    static void genotyping(final AlleleLikelihoods<GATKRead, Haplotype> readLikelihoods, final SimpleInterval window) {
-        final State s = STATE.get();
+    static void genotyping(final ScantkEngineContext ctx, final AlleleLikelihoods<GATKRead, Haplotype> readLikelihoods,
+                           final SimpleInterval window) {
+        final State s = ctx == null ? null : ctx.lowMq;
         if (!ScantkPairs.ON || s == null || readLikelihoods.numberOfSamples() != 1) {
             return;
         }
@@ -262,9 +269,9 @@ public final class ScantkLowMq {
      * After the engine call: adds the fields to reference records (variant records
      * have them from annotateCall), then forgets the region.
      */
-    public static List<VariantContext> finish(final List<VariantContext> calls) {
-        final State s = STATE.get();
-        STATE.remove();
+    public static List<VariantContext> finish(final ScantkEngineContext ctx, final List<VariantContext> calls) {
+        final State s = ctx.lowMq;
+        ctx.lowMq = null;
         if (s == null || calls.isEmpty()) {
             return calls;
         }
@@ -332,7 +339,7 @@ public final class ScantkLowMq {
             } else {
                 out.add(addRef(vc, s.cfg, low, refBase(vc)));
             }
-            refRecords++;
+            refRecords.increment();
         }
         return out;
     }
@@ -407,17 +414,17 @@ public final class ScantkLowMq {
         for (final Genotype g : vc.getGenotypes()) {
             final int[] ad = g.hasAD() ? g.getAD() : new int[] {0, 0};
             if (ad[0] != a[0] || ad[1] != a[1]) {
-                ScantkPairs.refMismatch++;
+                ScantkPairs.refMismatch.increment();
             }
             final int[] nad = {Math.max(0, ad[0] - (a[0] - b[0])), Math.max(0, ad[1] - (a[1] - b[1]))};
-            ScantkPairs.collapsed += (a[0] - b[0]) + (a[1] - b[1]);
+            ScantkPairs.collapsed.add((a[0] - b[0]) + (a[1] - b[1]));
             final int dp = g.hasDP() ? Math.max(0, g.getDP() - dupHigh) : nad[0] + nad[1];
             final int addR = bu[0] - b[0], addN = bu[1] - b[1];
             gs.add(new GenotypeBuilder(g).AD(nad).DP(dp)
                     .attribute(cfg.adKey, Arrays.asList(nad[0] + addR, nad[1] + addN))
                     .attribute(cfg.dpKey, dp + addR + addN).make());
         }
-        ScantkPairs.refRecords++;
+        ScantkPairs.refRecords.increment();
         return new VariantContextBuilder(vc).genotypes(gs).make();
     }
 
@@ -448,13 +455,13 @@ public final class ScantkLowMq {
      * Called by the (shadowed) genotyping engine for each annotated call: the lower-MAPQ
      * reads' informative counts for the call's alleles, added to AD and DP.
      */
-    static VariantContext annotateCall(final VariantContext annotatedCall, final VariantContext call,
+    static VariantContext annotateCall(final ScantkEngineContext ctx, final VariantContext annotatedCall, final VariantContext call,
                                        final Map<Allele, List<Haplotype>> alleleMapper,
                                        final SimpleInterval overlap,
                                        final BiPredicate<GATKRead, SimpleInterval> qualifies,
                                        final boolean emitReferenceConfidence, final List<Haplotype> haplotypes,
                                        final SimpleInterval refLoc, final SimpleInterval window) {
-        final State s = STATE.get();
+        final State s = ctx == null ? null : ctx.lowMq;
         if (s == null) {
             return annotatedCall;
         }
@@ -463,7 +470,7 @@ public final class ScantkLowMq {
         }
         final List<Allele> callAlleles = call.getAlleles();
         if (annotatedCall.getNAlleles() != callAlleles.size()) {
-            mismatchedCalls++;
+            mismatchedCalls.increment();
             return annotatedCall;
         }
         // HaplotypeCallerGenotypingEngine's steps for the annotation likelihoods
@@ -489,7 +496,7 @@ public final class ScantkLowMq {
             if (ScantkPairs.ON) {
                 // one per pair across both read sets: the call's (already once-per-pair) AD plus what the
                 // lower-MAPQ reads add to the calling-MAPQ reads' once-per-pair counts
-                final List<ScantkPairs.Fr> hi = ScantkPairs.high(g.getSampleName());
+                final List<ScantkPairs.Fr> hi = ScantkPairs.high(ctx, g.getSampleName());
                 final List<ScantkPairs.Fr> un = new ArrayList<>(hi);
                 un.addAll(ScantkPairs.best(sub, g.getSampleName()));
                 final int n = callAlleles.size();
@@ -524,7 +531,7 @@ public final class ScantkLowMq {
             final int dp = g.hasDP() ? g.getDP() : Arrays.stream(ad).sum();
             gs.add(new GenotypeBuilder(g).attribute(s.cfg.adKey, mm).attribute(s.cfg.dpKey, dp + low).make());
         }
-        annotatedCalls++;
+        annotatedCalls.increment();
         return new VariantContextBuilder(annotatedCall).genotypes(gs).make();
     }
 }

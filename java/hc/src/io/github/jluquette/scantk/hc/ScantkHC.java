@@ -770,7 +770,7 @@ public final class ScantkHC extends AssemblyRegionWalker {
                 for (final GATKRead r : iOrig) {
                     iQuals.add(r.getBaseQualities());
                 }
-                org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkIReads.begin();
+                org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkIReads.begin(b.ctx);
             }
             java.util.Map<String, Integer> iFlags = java.util.Collections.emptyMap();
             java.util.Map<String, java.util.TreeSet<String>> iEvents = java.util.Collections.emptyMap();
@@ -782,21 +782,21 @@ public final class ScantkHC extends AssemblyRegionWalker {
                 final List<GATKRead> lowReads = low.overlapping(region.getPaddedSpan());
                 lowRandom = RandomState.capture();
                 mine.restore();
-                org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkLowMq.begin(lowConfig, lowReads, region);
+                org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkLowMq.begin(b.ctx, lowConfig, lowReads, region);
             }
             try {
                 calls = activityOnly ? java.util.Collections.emptyList()
                         : b.engine.callRegion(region, featureContext, referenceContext);
                 if (low != null) {
-                    calls = org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkLowMq.finish(calls);
+                    calls = org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkLowMq.finish(b.ctx, calls);
                 }
             } finally {
                 if (iReads) {
-                    iEvents = org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkIReads.events();
-                    iFlags = org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkIReads.finish();
+                    iEvents = org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkIReads.events(b.ctx);
+                    iFlags = org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkIReads.finish(b.ctx);
                 }
                 org.broadinstitute.hellbender.tools.walkers.haplotypecaller.readthreading.ScantkAssemblyScreen.clear(b.ctx);
-                org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkLowMq.clear();
+                org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkLowMq.clear(b.ctx);
             }
             if (iReads) {
                 collectIReads(iOrig, iQuals, iFlags, iEvents);

@@ -33,7 +33,16 @@ public final class ScantkEngineContext {
     public ScantkHaplotypeReuse.Region reuseReplay;
     public boolean reuseObserveEvents;
 
+    /** ScantkIReads: per region, read key -> XI flags and -> indel events (null: not recording). */
+    public java.util.Map<String, Integer> iReadFlags;
+    public java.util.Map<String, java.util.TreeSet<String>> iReadEvents;
+
     /** The context attached to `engine` (null if none). */
+    /** ScantkLowMq: the current region's lower-MAPQ state (begin to finish/clear). */
+    ScantkLowMq.State lowMq;
+    /** ScantkPairs: the last variant record's best alleles per sample (for ScantkLowMq's union counts). */
+    java.util.Map<String, java.util.List<ScantkPairs.Fr>> pairsHigh;
+
     public static ScantkEngineContext of(final HaplotypeCallerEngine engine) {
         return engine.defaultGenotypingEngine == null ? null : engine.defaultGenotypingEngine.scantk;
     }
@@ -50,7 +59,24 @@ public final class ScantkEngineContext {
         if (engine.assemblyEngine != null) {
             engine.assemblyEngine.scantk = c;
         }
+        warmCaches(engine);
         return c;
+    }
+
+    /**
+     * GATK's two run-wide caches that grow on demand without full locking (GenotypesCache,
+     * ReferenceConfidenceModel's indel PLs), filled here, on the thread that builds the engines,
+     * so that engines on other threads only read them.
+     */
+    private static synchronized void warmCaches(final HaplotypeCallerEngine engine) {
+        final int ploidy = engine.hcArgs.standardArgs.genotypeArgs.samplePloidy;
+        for (final int p : new int[] {1, 2, ploidy}) {
+            org.broadinstitute.hellbender.tools.walkers.genotyper.GenotypesCache.get(p,
+                    org.broadinstitute.hellbender.tools.walkers.genotyper.GenotypesCache.MAX_CACHE_SIZE - 1);
+        }
+        if (engine.referenceConfidenceModel != null) {
+            engine.referenceConfidenceModel.getIndelPLs(ploidy, 0);
+        }
     }
 
     /** Before each region. */
