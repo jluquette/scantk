@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # scantk: command dispatcher.
 #
-#   scantk hc [--java-options "..."] [--bulk BULK.crev ...] <HaplotypeCaller-style arguments>
+#   scantk hc [-@ THREADS] [--java-options "..."] [--bulk BULK.crev ...] <HaplotypeCaller-style arguments>
 #   scantk combine --gvcf G [--cell-reads crev:...] ...  joint phase of two-phase calling
 #   (scantk bulk was removed 2026-12-30: scantk pack --is-bulk genotypes the bulk)
 #   scantk pack -T REF -g CELL.g.vcf.gz [-g ...] -o CELL.crev CELL.bam  a cell's CREV: reads, GVCFs, pileup evidence
@@ -160,6 +160,8 @@ hc_main() {
     while [ $# -gt 0 ]; do
         case $1 in
             --bulk) [ $# -ge 2 ] || die "--bulk needs a value"; bulks+=("$2"); shift 2 ;;
+            -@) [ $# -ge 2 ] || die "-@ needs a value"; args+=(--threads "$2"); shift 2 ;;   # as pack, collate, refine
+            -@*) args+=(--threads "${1#-@}"); shift ;;
             *) case $1 in
                    -L|--intervals) [ $# -ge 2 ] && ivals+=("$2") ;;
                    --dont-use-soft-clipped-bases|--dont-use-soft-clipped-bases=*) has_sc=1 ;;

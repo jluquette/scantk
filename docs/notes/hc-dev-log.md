@@ -2647,3 +2647,18 @@ GATK's two lazily grown caches are filled before engines run. Output unchanged. 
 a settle distance and the reach of early reads; no overlap buffers needed. Identical to unsplit runs
 on every set tried (forced downsampling, N gap, several intervals, 5 kb units). Details:
 docs/notes/hc-threading.md 6.2 and 7.
+
+## 2026-12-31: hc threading steps 4, 6, 7, 8 (`hc -@ N`)
+
+- `scantk hc -@ N` (`--threads N`): units on N worker threads, written in order; every GVCF identical to the
+  single-thread run (10 Mb sets, whole chr22, 1-32 threads). Speedup on chr22 without its leading N:
+  11x at 16 threads, 16x at 32 (16 GB heap). Full record: hc-threading.md section 7.
+- Fixes found on the way: workers now get the main thread's flush-to-zero state (GKL's PairHMM was ~7x
+  slower on other threads); GKL's PairHMM always runs one OpenMP thread (GATK's default 4 used >1 core);
+  GC threads = threads/4 and a GCLocker retry setting (OutOfMemoryError with free heap at 32 threads);
+  unit output streams in 1 MB chunks (a unit across chr22's 16 Mb of N overflowed its buffer).
+- Defaults (bin/scantk, hc): heap max(3 GB, 1 GB + 0.5 GB per thread) unless `-Xmx` is given; deep CRAMs
+  may need more (stopgap until the Rust hc).
+- Step 5 (I/O threads) deferred: the writer thread used 3 CPU s of a 21 s 32-thread run. A unit that
+  starts in a long N stretch still runs on one worker (matters only for acrocentric chromosomes run alone).
+- Walkthrough: one `hc -@ 4` per sample instead of 5 Mb pieces.

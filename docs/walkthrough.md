@@ -1,15 +1,16 @@
 # scantk walkthrough: a three-step run by hand
 
-Data: chr22:20-30 Mb from Lodato et al. 2015, run as two 5 Mb pieces so the parallel steps show. The paths
-are those on HMS O2 for now; this file will become the demo run users follow.
+Data: chr22:20-30 Mb from Lodato et al. 2015. hc runs once per sample with threads (`-@`); collate runs as
+two 5 Mb regions so its parallel jobs show. The paths are those on HMS O2 for now; this file will become the
+demo run users follow.
 
 Samples (all CRAMs):
 - **The run:** donor 4643, with bulk 4643_liver and cells 4643_neuron1..3.
 - **Cross-sample panel:** donor 1465, with 1465_heart (its bulk) and 1465_neuron12.
 
 The steps:
-1. **Per sample:** `scantk hc` on each piece of the CRAM, then `scantk pack` joins the pieces into the
-   sample's CREV.
+1. **Per sample:** `scantk hc -@ N` on the sample's CRAM (one process, N threads; the output is the same
+   for any N), then `scantk pack` stores the GVCF and the reads in the sample's CREV.
    - A CREV is one file holding the reads (W qualities by default), the GVCFs and the evidence tables. It is
      the sample's long-term copy, for later runs' panels.
    - For the donor's bulk, `pack --is-bulk` also genotypes it.
@@ -30,18 +31,21 @@ source ~/scan2.sh
 scantk preset activate hs37d5          # ref, dbsnp, eagle, chunks (trace=yes prints each command; --no-trace)
 W=/n/data1/hms/dbmi/park/jluquette/claude/scantk/scan2/runs/walkthrough_chr22_v4
 C=/n/data1/hms/dbmi/park/jluquette/claude/scantk/scan2/data/lodato2015_chr22/hs37d5
+L=22:20000001-30000000
 R1=22:20000001-25000000
 R2=22:25000001-30000000
 CELLS="4643_neuron1 4643_neuron2 4643_neuron3"
 mkdir -p $W && cd $W && mkdir -p bulk hc crev collate refine
 ```
 
-Below, `&` runs a command in the background and `wait` waits for all of them. Every hc piece runs at once.
+Below, `&` runs a command in the background and `wait` waits for all of them. `hc -@ 4` uses 4 threads;
+its default Java heap grows with the thread count (max(3 GB, 1 GB + 0.5 GB per thread)); give
+`--java-options -Xmx...` for unusually deep CRAMs.
 
-## 1. Bulks: hc in pieces, then pack --is-bulk
+## 1. Bulks: hc, then pack --is-bulk
 
-`pack --is-bulk` joins the GVCF pieces into one GVCF per chromosome in the bulk's CREV
-(`hc/22.g.vcf.gz`). While it reads the CRAM, it also runs GenotypeGVCFs on that GVCF and stores three
+`pack --is-bulk` stores the GVCF in the bulk's CREV (`hc/22.g.vcf.gz`; GVCF pieces given as several `-g`
+are joined). While it reads the CRAM, it also runs GenotypeGVCFs on that GVCF and stores three
 members:
 - `bulk/22.genotyped.vcf.gz`, used by collate gather;
 - `bulk/22.forced.vcf.gz`, the sites each cell's `hc --bulk` forces;
@@ -53,32 +57,29 @@ Each bulk gets a donor ID. A study prefix keeps IDs from different studies apart
 
 ```bash
 for b in 4643_liver 1465_heart; do
-    scantk hc -I $C/$b.chr22.cram -L $R1 -O hc/$b.22.part1.g.vcf.gz > hc/$b.22.part1.log 2>&1 &
-    scantk hc -I $C/$b.chr22.cram -L $R2 -O hc/$b.22.part2.g.vcf.gz > hc/$b.22.part2.log 2>&1 &
+    scantk hc -@ 4 -I $C/$b.chr22.cram -L $L -O hc/$b.22.g.vcf.gz > hc/$b.22.log 2>&1 &
 done; wait
 for b in 4643_liver 1465_heart; do
-    scantk pack --is-bulk --donor lodato2015:${b%_*} -@ 2 -g hc/$b.22.part1.g.vcf.gz -g hc/$b.22.part2.g.vcf.gz \
+    scantk pack --is-bulk --donor lodato2015:${b%_*} -@ 2 -g hc/$b.22.g.vcf.gz \
         -o bulk/$b.crev $C/$b.chr22.cram > bulk/$b.pack.log 2>&1 &
 done; wait
-scantk crev info bulk/4643_liver.crev    # donor lodato2015:4643, bulk; scheme W; hc/22.g.vcf.gz (the two pieces joined); bulk/ genotyped, forced, interval
+scantk crev info bulk/4643_liver.crev    # donor lodato2015:4643, bulk; scheme W; hc/22.g.vcf.gz; bulk/ genotyped, forced, interval
 ```
 
-## 2. Step 1, per cell: hc in pieces (with the donor's bulk), then pack
+## 2. Step 1, per cell: hc (with the donor's bulk), then pack
 
 ```bash
 for c in $CELLS; do
-    scantk hc -I $C/$c.chr22.cram --bulk bulk/4643_liver.crev -L $R1 -O hc/$c.22.part1.g.vcf.gz > hc/$c.22.part1.log 2>&1 &
-    scantk hc -I $C/$c.chr22.cram --bulk bulk/4643_liver.crev -L $R2 -O hc/$c.22.part2.g.vcf.gz > hc/$c.22.part2.log 2>&1 &
+    scantk hc -@ 4 -I $C/$c.chr22.cram --bulk bulk/4643_liver.crev -L $L -O hc/$c.22.g.vcf.gz > hc/$c.22.log 2>&1 &
 done
 # the panel neuron: the same recipe, with ITS OWN donor's bulk
-scantk hc -I $C/1465_neuron12.chr22.cram --bulk bulk/1465_heart.crev -L $R1 -O hc/1465_neuron12.22.part1.g.vcf.gz > hc/1465_neuron12.22.part1.log 2>&1 &
-scantk hc -I $C/1465_neuron12.chr22.cram --bulk bulk/1465_heart.crev -L $R2 -O hc/1465_neuron12.22.part2.g.vcf.gz > hc/1465_neuron12.22.part2.log 2>&1 &
+scantk hc -@ 4 -I $C/1465_neuron12.chr22.cram --bulk bulk/1465_heart.crev -L $L -O hc/1465_neuron12.22.g.vcf.gz > hc/1465_neuron12.22.log 2>&1 &
 wait
 for c in $CELLS; do
-    scantk pack -@ 2 -b bulk/4643_liver.crev -g hc/$c.22.part1.g.vcf.gz -g hc/$c.22.part2.g.vcf.gz \
+    scantk pack -@ 2 -b bulk/4643_liver.crev -g hc/$c.22.g.vcf.gz \
         -o crev/$c.crev $C/$c.chr22.cram > crev/$c.pack.log 2>&1 &
 done
-scantk pack -@ 2 -b bulk/1465_heart.crev -g hc/1465_neuron12.22.part1.g.vcf.gz -g hc/1465_neuron12.22.part2.g.vcf.gz \
+scantk pack -@ 2 -b bulk/1465_heart.crev -g hc/1465_neuron12.22.g.vcf.gz \
     -o crev/1465_neuron12.crev $C/1465_neuron12.chr22.cram > crev/1465_neuron12.pack.log 2>&1 &
 wait
 ```

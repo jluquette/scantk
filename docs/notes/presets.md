@@ -78,7 +78,8 @@ job logs record it.
 | collate gather | | --dbsnp | --eagle-ref, --genetic-map |
 
 An option is added only when the command line does not already set it (by any of its names). `chunks` is not
-consumed by any subcommand yet (the pipeline / a future hc helper will).
+consumed by any subcommand yet: the pipeline will use it for collate's region jobs (hc runs once per
+sample with `-@`, not in pieces).
 
 ## Pipeline
 

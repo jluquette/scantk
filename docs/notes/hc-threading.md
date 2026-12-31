@@ -1,6 +1,6 @@
 # Threading `scantk hc`: options, decision and work plan
 
-Started 2026-12-31. Status: **steps 1 and 2 done (results in 7 and 6.1); step 3 units and cuts done on one thread (6.2, 7); the ordered writer and the thread pool (steps 3-4) next.** Decisions are Joe's; everything else is
+Started 2026-12-31. Status: **steps 1-4 and 6-8 done (step 6 reduced to whole chr22; step 5 deferred: the writer is not a bottleneck). Results in 7.** Decisions are Joe's; everything else is
 Claude's proposal or finding. GATK facts below were read from the GATK 4.7.0.0 source
 (`scan2/src/gatk-4.7.0.0-source`, downloaded 2026-12-31) unless marked otherwise. Short entries go in
 `hc-dev-log.md`; this document is the full record for this step.
@@ -489,6 +489,17 @@ need more; a stopgap until the Rust hc.
 
 Measurements recorded for option 4: memory per engine, the serial share (activity, decoding), how
 decoding cost grows with threads, overlap extension frequency.
+
+**Step 7 (2026-12-31).** Test suites on the hc-threads build: `bin/scantk _test`, crev, preset, e2e
+(pack, collate, refine), per-contig-random, hc-sites, pack_read_span, units: all PASS (`libscantk-check`
+fails as always on Linux: x86 libm, <=4 ULP). Real data (`runs/hc_threads/step7`): 4643_neuron1 packed from
+the 1-thread and the 32-thread whole-chr22 GVCFs (same bulk CREV), collate on 22:20.0-20.3, 25.0-25.3 and
+29.7-30.0 Mb: sites and both samples identical (438, 693, 555 lines).
+
+**Step 8 (2026-12-31).** `scantk hc -@ N` = `--threads N` (bin/scantk). The walkthrough runs one
+`hc -@ 4` per sample (no 5 Mb hc pieces; collate keeps its two regions); README usage and the presets
+note updated. Check: `hc -@ 4 --bulk` on 22:24-26 Mb identical to `-@ 1`. No scantk Snakemake pipeline
+exists yet (to-do); it should run hc once per sample with `-@` and use the chunk list for collate.
 
 ## 8. Later: option 4 on this base
 - Units become activity chunks and assembly regions inside a piece; the stitch check becomes the test
