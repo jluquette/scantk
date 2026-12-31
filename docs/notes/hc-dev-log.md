@@ -2676,3 +2676,14 @@ quality fix; filterNonPassingReads; ReferenceConfidenceModel per position) plus 
 Shadow check in Java over 4 runs of 22:20-30 Mb: 34.2 M reference records equal, GVCFs identical.
 Details in rust-hc.md. Decision (Joe away): the check hands Rust the region's reads from Java, so
 region assembly (AssemblyRegionIterator's read cache) is a separate later step.
+
+## 2026-12-31: Rust hc lean mode, memory (Joe away; decisions logged)
+
+- Lean mode's read store is compacted as regions are made (identical GVCFs); Rust's own memory is now a
+  few MB. With `-Xmx512m -XX:+UseSerialGC`, lean at one thread peaks at 0.83 GB RSS (target 1 GB) and
+  uses 237 CPU s for 10 Mb of PTA C2 vs 300 for the Java hc. Details and the heap table: rust-hc.md.
+- The 4-thread lean numbers reported earlier were wrong: the rust-hc worktree had no
+  build/libscantkhc.so, so workers ran GKL without flush-to-zero. Built it (identical to hc-threads');
+  ScantkHC now warns when it is missing at >1 thread. Thread scaling is being re-measured.
+- The stage 1 CPU target (70% of Java) cannot be reached in stage 1: Rust is ~21 s of ~240 s; the rest is
+  GATK's active-region work, which stages 2-3 move.

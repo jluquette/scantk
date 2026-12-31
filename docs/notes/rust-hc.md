@@ -108,3 +108,36 @@ Results:
   the query in its store, and the Java heap is still sized for the Java hc.
   With threads (4 runs at once on the node), lean vs E1 (Java path with Rust checks): PTA t4 605 vs
   675, MDA t4 194 vs 241, 4643_neuron1 ds3 t8 253 vs 325, 4643_neuron2 t4 328 vs 399 CPU s.
+- Store compaction (2026-12-31, lean mode only): the read store, its offsets and the branches' kept
+  lists are indexed by absolute position (store.rs), and before each region Rust drops what no
+  consumer can still need: the region makers' activity pileups and read windows (Java keeps its own
+  copies of the reads it was given). Offsets are now 64-bit (the u32 offsets would have overflowed
+  past 4 GB of reads in one query). PTA C2 22:20-30 Mb, 1 thread: identical GVCF; store peak 5 MB
+  (was the whole query, about 1.8 GB); peak RSS 2.00 -> 1.41 GB at -Xmx3g.
+- Rust stage timers (SCANTK_RS_TIMES=1 prints them at close), same run: pull (htslib + filters +
+  downsampling) 2.4 s, regions (pileups + isActive + region cuts) 5.8 s, inactive reference model
+  12.9 s (finalize 6.2, model 5.2, read loading the rest); handoff of active reads 0.05 s. Rust is
+  about 21 of the run's 240-260 CPU s; the rest is Java's active-region work (JFR, lean, 1 Mb: 85% of
+  Java samples in callRegion; HashMap/Kmer graph building, MannWhitneyU rank sums, tandem repeat
+  search), so the stage 1 CPU target (70% of Java) is out of reach until stages 2-3, as predicted.
+- Java heap in lean mode (same run, 1 thread, user CPU s / peak RSS; all GVCFs identical):
+
+  | JVM options | CPU s | peak RSS |
+  |---|---|---|
+  | -Xmx3g (G1) | 262 | 1.41 GB |
+  | -Xmx1g (G1) | 263 | 0.95 GB |
+  | -Xmx768m (G1) | 261 | 1.13 GB |
+  | -Xmx1g -XX:+UseSerialGC | 240 | 1.18 GB |
+  | -Xmx768m -XX:+UseSerialGC | 238 | 1.12 GB |
+  | -Xmx512m -XX:+UseSerialGC | 237 | 0.83 GB |
+  | Java hc, -Xmx3g (G1) | 300 | 1.77 GB |
+  | Java hc, -Xmx3g -XX:+UseSerialGC | 279 | 1.43 GB |
+
+  At one thread the serial collector saves about 8% CPU (G1's concurrent work) in both modes. Lean
+  with -Xmx512m and the serial collector meets the 1 GB target at one thread: 237 s is 79% of the
+  Java hc as run by default (85% of the Java hc with the serial collector).
+- Thread scaling, correction: the earlier lean runs at 4-8 threads (2.4x the CPU of one thread) ran
+  without scantk's native library, which this worktree had not built (make build/libscantkhc.so; on
+  O2 without -Werror). Without it the workers do not get flush-to-zero and GKL's PairHMM costs about
+  7x (hc-threading.md, FTZ fix): PairHMM 410 s summed at 4 threads vs 54 s at 1. ScantkHC now warns
+  when the library is missing at more than one thread. Rerun with the library: below.

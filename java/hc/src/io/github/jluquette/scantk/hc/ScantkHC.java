@@ -1115,6 +1115,10 @@ public final class ScantkHC extends AssemblyRegionWalker {
         final int ftz = Fpu.threadFtz();
         logger.info("scantk hc: flush-to-zero on the calling thread: " + (ftz < 0 ? "unknown" : ftz == 1 ? "on" : "off")
                 + (ftz >= 0 ? " (copied to workers)" : ""));
+        if (ftz < 0 && threads > 1) {
+            logger.warn("scantk hc: scantk's native library is missing (make build/libscantkhc.so), so workers run "
+                    + "GKL's PairHMM without flush-to-zero: several times the CPU (same output)");
+        }
         final java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(threads, r -> {
             final Thread t = new Thread(() -> {
                 if (ftz >= 0) {
