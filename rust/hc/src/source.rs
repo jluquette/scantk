@@ -4,6 +4,7 @@
 use crate::activity::{Consts, Pileup};
 use crate::bam::{hc_standard_filters, java_hash, Rec};
 use crate::downsample::Positional;
+use crate::refconf::{finalize, ref_confidence, RcConsts, RefRec, WRead};
 use std::os::raw::{c_char, c_int, c_void};
 
 extern "C" {
@@ -33,6 +34,7 @@ pub struct Source {
     branches: Vec<Branch>,
     pileups: Vec<Pileup>,
     consts: Option<Consts>,
+    rc: Option<RcConsts>,
     store: Vec<u8>,         // records kept by some branch's filters in this query (BAM-encoded)
     store_off: Vec<u32>,    // per query index: offset in store (u32::MAX: not stored)
     n: u32,                 // records handed out in this query
@@ -99,7 +101,7 @@ pub extern "C" fn rs_open(path: *const c_char, refp: *const c_char) -> *mut Sour
     if c.is_null() { return std::ptr::null_mut(); }
     let n = unsafe { sk_reads_ncontigs(c) };
     let contig_len = (0..n).map(|t| unsafe { sk_reads_contig_len(c, t) }).collect();
-    Box::into_raw(Box::new(Source { c, contig_len, branches: Vec::new(), pileups: Vec::new(), consts: None,
+    Box::into_raw(Box::new(Source { c, contig_len, branches: Vec::new(), pileups: Vec::new(), consts: None, rc: None,
         store: Vec::new(), store_off: Vec::new(), n: 0, error: None }))
 }
 
@@ -161,6 +163,78 @@ pub extern "C" fn rs_activity(s: *mut Source, k: c_int, p: i64, ref_base: u8, ou
     o[1] = if st.hq_soft_clips { 1.0 } else { 0.0 };
     o[2] = st.mean_clips;
     0
+}
+
+/// The reference model's constants (refconf::RcConsts): d = getIndelPLs(2, n) vectors for n = 0..=nmax
+/// (3 values each); b = min tail qual, MAPQ threshold, low scoring minimum, half PCR qual, base qual
+/// threshold, indel size, read length threshold, correct overlaps (0/1); t = Nucleotide.intersect, 65536.
+#[no_mangle]
+pub extern "C" fn rs_set_rc_consts(s: *mut Source, d: *const f64, nd: c_int, b: *const c_int, t: *const u8) {
+    let s = unsafe { &mut *s };
+    let d = unsafe { std::slice::from_raw_parts(d, nd as usize) };
+    let b = unsafe { std::slice::from_raw_parts(b, 8) };
+    let t = unsafe { std::slice::from_raw_parts(t, 65536) };
+    let indel_gl: Vec<[f64; 3]> = d.chunks(3).map(|c| [c[0], c[1], c[2]]).collect();
+    s.rc = Some(RcConsts {
+        max_indel_informative: indel_gl.len() - 1,
+        indel_gl,
+        min_tail_qual: b[0] as u8,
+        mq_threshold: b[1],
+        low_scoring_min: b[2],
+        half_pcr_qual: b[3],
+        base_qual_threshold: b[4] as u8,
+        indel_size: b[5] as i64,
+        read_length_threshold: b[6] as i64,
+        correct_overlap: b[7] != 0,
+        intersect: t.to_vec(),
+    });
+}
+
+/// Piece D: the reference records of an inactive region (span and padded span 1-based, inclusive; refb the
+/// padded span's reference). hi: the region's reads (query indices, GATK's order); lo: the lower-MAPQ
+/// reads (nl < 0: none). out: 9 ints per span position (AD ref, AD non-ref, DP, GQ, PL x3, low AD x2).
+/// Returns 0, -1 without constants, -2 on an error (rs_error).
+#[no_mangle]
+pub extern "C" fn rs_refconf(s: *mut Source, hi: *const i32, nh: c_int, lo: *const i32, nl: c_int, span_s: i64, span_e: i64,
+                             pad_s: i64, pad_e: i64, refb: *const u8, nref: c_int, out: *mut i32) -> c_int {
+    let s = unsafe { &mut *s };
+    let (Some(c), Some(k)) = (&s.consts, &s.rc) else { return -1 };
+    let refb = unsafe { std::slice::from_raw_parts(refb, nref as usize) };
+    let n = (span_e - span_s + 1) as usize;
+    let out = unsafe { std::slice::from_raw_parts_mut(out, 9 * n) };
+    let load = |ix: &[i32]| -> Vec<WRead> {
+        ix.iter().map(|&i| {
+            let off = s.store_off[i as usize] as usize;
+            WRead::from_rec(&Rec::at(&s.store[off..]).0)
+        }).collect()
+    };
+    let run = || -> Result<(Vec<RefRec>, Option<Vec<RefRec>>), String> {
+        let hi = unsafe { std::slice::from_raw_parts(hi, nh as usize) };
+        let mut reads = finalize(load(hi), pad_s, pad_e, k, k.mq_threshold)?;
+        let mut recs = Vec::with_capacity(n);
+        ref_confidence(&mut reads, span_s, span_e, pad_s, refb, c, k, true, &mut recs)?;
+        let low = if nl >= 0 {
+            let lo = unsafe { std::slice::from_raw_parts(lo, nl as usize) };
+            let mut reads = finalize(load(lo), pad_s, pad_e, k, k.low_scoring_min)?;
+            let mut l = Vec::with_capacity(n);
+            ref_confidence(&mut reads, span_s, span_e, pad_s, refb, c, k, false, &mut l)?;
+            Some(l)
+        } else { None };
+        Ok((recs, low))
+    };
+    match run() {
+        Ok((recs, low)) => {
+            for (i, r) in recs.iter().enumerate() {
+                let o = &mut out[9 * i..9 * i + 9];
+                o[0] = r.ad[0]; o[1] = r.ad[1]; o[2] = r.dp; o[3] = r.gq;
+                o[4] = r.pl[0]; o[5] = r.pl[1]; o[6] = r.pl[2];
+                let (a, b) = low.as_ref().map(|l| (l[i].ad[0], l[i].ad[1])).unwrap_or((0, 0));
+                o[7] = a; o[8] = b;
+            }
+            0
+        }
+        Err(e) => { s.error.get_or_insert(e); -2 }
+    }
 }
 
 #[no_mangle]

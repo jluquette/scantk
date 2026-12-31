@@ -2668,3 +2668,11 @@ docs/notes/hc-threading.md 6.2 and 7.
 - Branch rust-hc (from hc-threads). Rust starts the JVM through a C shim (JNI invocation API) and
   hands htslib-read records over as BAM bytes. Records equal htsjdk's on all of chr22; the handoff
   costs about 0.5 µs per record. Details in docs/notes/rust-hc.md.
+
+## 2026-12-31: Rust hc piece D (inactive regions) checked
+
+refconf.rs reproduces GATK's whole inactive-region path (finalizeRegion's clipping, sort and mate-overlap
+quality fix; filterNonPassingReads; ReferenceConfidenceModel per position) plus AD_MMQ1/DP_MMQ1.
+Shadow check in Java over 4 runs of 22:20-30 Mb: 34.2 M reference records equal, GVCFs identical.
+Details in rust-hc.md. Decision (Joe away): the check hands Rust the region's reads from Java, so
+region assembly (AssemblyRegionIterator's read cache) is a separate later step.

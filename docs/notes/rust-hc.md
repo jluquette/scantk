@@ -67,3 +67,16 @@ Results:
   bit except 44 within 1e-12 (Java's Math.pow/log10 vs Rust's); GVCFs identical. Forced-allele
   positions (--bulk) are not compared: GATK returns 1 there before reading; Rust does not know the
   forced alleles yet.
+- D (2026-12-31): refconf.rs. Rust takes an inactive region's reads (the query indices Java's region
+  holds, so region assembly stays out of this check) and the lower-MAPQ reads, and redoes
+  referenceModelForNoVariation: finalizeRegion (hard-clip soft clips, low-quality tails (<= min base
+  quality - 1), adaptor, padded region; CigarBuilder's reordering and end-deletion removal;
+  ReadCoordinateComparator sort; overlapping mates' qualities: equal bases min(q, 20), conflicting 0),
+  filterNonPassingReads, then per position AD, DP, SNP GLs capped by hom-ref, indel-informative reads
+  (GATK's per-read cache, filled at the first position a read is asked about, and the stop at 40 that
+  leaves later reads' caches empty), worst-GQ choice, PL, GQ; the lower-MAPQ reads the same way at the
+  scoring threshold for AD_MMQ1/DP_MMQ1. GATK's indel PL vectors and Nucleotide.intersect come from the
+  JVM. Reference records carry no dbSNP IDs, so there is nothing to do for dbSNP. Java compares every
+  reference record of every inactive region (AD, DP, GQ, PL, AD_MMQ1, DP_MMQ1) and stops at the first
+  difference. Same 4 runs as C: 148,908 inactive regions, 34.2 M reference records, all equal on the
+  first try; GVCFs identical.

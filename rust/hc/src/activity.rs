@@ -25,7 +25,7 @@ pub struct Consts {
 impl Consts {
     fn qual_to_error_prob_log10(q: u8) -> f64 { (q as f64) * -0.1 }
 
-    fn approx_log10_sum_log10(&self, a: f64, b: f64) -> f64 {
+    pub(crate) fn approx_log10_sum_log10(&self, a: f64, b: f64) -> f64 {
         let (a, b) = if a > b { (b, a) } else { (a, b) };
         if a == f64::NEG_INFINITY { return b; }
         let diff = b - a;

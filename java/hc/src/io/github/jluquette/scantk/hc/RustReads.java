@@ -31,6 +31,9 @@ public final class RustReads implements ReadsDataSource {
     private static native int nActivity(long h, int branch, int pos, byte ref, double[] out);
     private static native int nQueryMulti(long h, String[] regions);
     private static native byte[] nNext(long h);
+    private static native void nSetRcConsts(long h, double[] d, int[] b, byte[] t);
+    private static native int nRefConf(long h, int[] hi, int[] lo, int spanStart, int spanEnd, int padStart, int padEnd,
+                                       byte[] ref, int[] out);
     private static native void nClose(long h);
 
     private final SAMFileHeader header;
@@ -188,6 +191,41 @@ public final class RustReads implements ReadsDataSource {
         }
         return act;
     }
+
+    /** Piece D: the reference model's constants (see rust/hc/src/source.rs rs_set_rc_consts). */
+    public synchronized void setRcConsts(final double[] d, final int[] b, final byte[] t) {
+        if (handle == 0) {
+            throw new IllegalStateException("scantk.rustReads: setRcConsts after close");
+        }
+        nSetRcConsts(handle, d, b, t);
+    }
+
+    /**
+     * Piece D: Rust's reference records for an inactive region, 9 ints per span position (AD ref, AD non-ref,
+     * DP, GQ, PL x3, lower-MAPQ AD ref and non-ref). hi/lo: query indices (lo null: no lower-MAPQ reads).
+     */
+    public synchronized int[] refConf(final int[] hi, final int[] lo, final int spanStart, final int spanEnd,
+                                      final int padStart, final int padEnd, final byte[] ref) {
+        if (handle == 0) {
+            throw new IllegalStateException("scantk.rustReads: refConf after close");
+        }
+        final int[] out = new int[9 * (spanEnd - spanStart + 1)];
+        final int rc = nRefConf(handle, hi, lo, spanStart, spanEnd, padStart, padEnd, ref, out);
+        if (rc != 0) {
+            throw new IllegalStateException("scantk.rustReads: refConf failed (" + rc + ")");
+        }
+        return out;
+    }
+
+    /** A read's index in its query (-1: not from this source). */
+    public static int index(final GATKRead r) {
+        final Object x = r.getTransientAttribute(INDEX);
+        return x == null ? -1 : (Integer) x;
+    }
+
+    /** Piece D checks: regions and reference records compared (all equal, or the run stops). */
+    public static final java.util.concurrent.atomic.AtomicLong REF_REGIONS = new java.util.concurrent.atomic.AtomicLong(),
+            REF_RECORDS = new java.util.concurrent.atomic.AtomicLong();
 
     /** Activity checks: positions compared, equal bit for bit, within 1e-12 (relative), forced (not compared). */
     public static final java.util.concurrent.atomic.AtomicLong ACT_N = new java.util.concurrent.atomic.AtomicLong(),

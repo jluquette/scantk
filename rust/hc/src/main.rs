@@ -10,6 +10,7 @@ use std::time::Instant;
 mod activity;
 mod bam;
 mod downsample;
+mod refconf;
 mod source;
 
 extern "C" {

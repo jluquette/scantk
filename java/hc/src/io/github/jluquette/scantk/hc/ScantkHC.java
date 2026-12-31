@@ -270,6 +270,7 @@ public final class ScantkHC extends AssemblyRegionWalker {
         final List<int[]> head = new ArrayList<>();   // boundaries from the start cut (start, end, active)
         final List<int[]> tail = new ArrayList<>();   // boundaries from the end cut
         htsjdk.variant.vcf.VCFEncoder encoder;        // --threads: this worker's encoder for this branch
+        RustReads rr;                                 // scantk.rustReads: the worker's source (piece D checks)
 
         Branch(final int mmq, final GATKPath path) {
             this.mmq = mmq;
@@ -682,6 +683,63 @@ public final class ScantkHC extends AssemblyRegionWalker {
         }
     }
 
+    /**
+     * Piece D: the reference model's constants and tables from GATK's own objects (rust/hc/src/refconf.rs
+     * RcConsts); false (no checks) for a setup the Rust reference model does not implement.
+     */
+    private boolean rustRefConsts(final RustReads rr, final HaplotypeCallerEngine engine,
+                                  final org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkLowMq.Config low) {
+        final String unsupported = !referenceConfidenceMode() ? "no reference confidence"
+                : !hcArgs.dontUseSoftClippedBases ? "soft-clipped bases used"
+                : hcArgs.softClipLowQualityEnds ? "--soft-clip-low-quality-ends"
+                : hcArgs.assemblerArgs.errorCorrectReads ? "error correction"
+                : hcArgs.pileupDetectionArgs.usePileupDetection ? "pileup detection"
+                : hcArgs.keepRG != null ? "--keep-read-group"
+                : hcArgs.sampleNameToUse != null ? "--sample-name"
+                : hcArgs.standardArgs.genotypeArgs.supportVariants != null ? "--population-callset"
+                : hcArgs.overrideSoftclipFragmentCheck ? "--override-fragment-softclip-check"
+                : hcArgs.likelihoodArgs.likelihoodEngineImplementation.name().startsWith("Flow") ? "flow-based"
+                : org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkPairs.ON ? "one count per pair"
+                : getHeaderForReads().getReadGroups().stream().map(g -> g.getSample()).distinct().count() != 1 ? "several samples"
+                : null;
+        if (unsupported != null) {
+            logger.info("scantk.rustReads: inactive-region checks off (" + unsupported + ")");
+            return false;
+        }
+        try {
+            final Class<?> rcmClass = org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ReferenceConfidenceModel.class;
+            final Object rcm = field(engine, HaplotypeCallerEngine.class, "referenceConfidenceModel");
+            final int maxN = (Integer) staticField(rcmClass, "MAX_N_INDEL_INFORMATIVE_READS");
+            final java.lang.reflect.Method m = rcmClass.getDeclaredMethod("getIndelPLs", int.class, int.class);
+            m.setAccessible(true);
+            final double[] d = new double[3 * (maxN + 1)];
+            for (int n = 0; n <= maxN; n++) {
+                final double[] v = ((htsjdk.variant.variantcontext.GenotypeLikelihoods) m.invoke(rcm, 2, n)).getAsVector();
+                System.arraycopy(v, 0, d, 3 * n, 3);
+            }
+            final int[] b = {
+                (Byte) field(engine, HaplotypeCallerEngine.class, "minTailQuality"),
+                hcArgs.mappingQualityThreshold,
+                low == null ? 0 : low.scoringMinimum(),
+                org.broadinstitute.hellbender.utils.fragments.FragmentUtils.HALF_OF_DEFAULT_PCR_SNV_ERROR_QUAL,
+                (Byte) staticField(rcmClass, "BASE_QUAL_THRESHOLD"),
+                (Integer) field(rcm, rcmClass, "indelInformativeDepthIndelSize"),
+                (Integer) staticField(HaplotypeCallerEngine.class, "READ_LENGTH_FILTER_THRESHOLD"),
+                hcArgs.doNotCorrectOverlappingBaseQualities ? 0 : 1,
+            };
+            final byte[] t = new byte[65536];
+            for (int x = 0; x < 256; x++) {
+                for (int y = 0; y < 256; y++) {
+                    t[x * 256 + y] = (byte) (org.broadinstitute.hellbender.utils.Nucleotide.intersect((byte) x, (byte) y) ? 1 : 0);
+                }
+            }
+            rr.setRcConsts(d, b, t);
+            return true;
+        } catch (final ReflectiveOperationException ex) {
+            throw new IllegalStateException("scantk.rustReads: cannot read GATK's reference model constants", ex);
+        }
+    }
+
     private static Object field(final Object o, final Class<?> c, final String name) throws ReflectiveOperationException {
         final java.lang.reflect.Field f = c.getDeclaredField(name);
         f.setAccessible(true);
@@ -749,6 +807,8 @@ public final class ScantkHC extends AssemblyRegionWalker {
         if (RustReads.ON) {
             logger.info("scantk.rustReads: reads from htslib; " + RustReads.CHECKED.get()
                     + " branch reads checked against Rust's filters and downsampling, all equal");
+            logger.info("scantk.rustReads: inactive regions: " + RustReads.REF_REGIONS.get() + " regions, "
+                    + RustReads.REF_RECORDS.get() + " reference records equal");
             logger.info("scantk.rustReads: activity at " + RustReads.ACT_N.get() + " positions: " + RustReads.ACT_EXACT.get()
                     + " equal, " + RustReads.ACT_ULP.get() + " within 1e-12; " + RustReads.ACT_FORCED.get() + " forced (not compared)");
         }
@@ -1185,6 +1245,7 @@ public final class ScantkHC extends AssemblyRegionWalker {
         ReadTee unitTee = null;
         Sink sink = direct;
         boolean swapRandom = true;   // GATK's global random state per engine (one thread only)
+        boolean refCheck;            // scantk.rustReads: check inactive regions' reference records (piece D)
 
         Worker(final List<Branch> branches, final org.broadinstitute.hellbender.engine.ReadsDataSource reads,
                final ReferenceDataSource reference, final org.broadinstitute.hellbender.engine.FeatureManager features) {
@@ -1238,6 +1299,7 @@ public final class ScantkHC extends AssemblyRegionWalker {
                 rr.configure(mins, maxs, Math.max(0, assemblyRegionArgs.maxReadsPerAlignmentStart));
                 if (!rustConstsSet.contains(rr)) {
                     rustConsts(rr, branches.get(0).engine);
+                    refCheck = rustRefConsts(rr, branches.get(0).engine, lowConfig);
                     rustConstsSet.add(rr);
                 }
             }
@@ -1298,6 +1360,7 @@ public final class ScantkHC extends AssemblyRegionWalker {
                 }
                 if (rr != null) {
                     reads = rr.check(reads, k, "MAPQ " + mmq + "+");
+                    b.rr = rr;
                 }
                 if (regionLog != null) {
                     final Iterator<GATKRead> inner = reads;
@@ -1445,6 +1508,62 @@ public final class ScantkHC extends AssemblyRegionWalker {
             }
         }
 
+        private int[] indices(final List<GATKRead> reads) {
+            final int[] x = new int[reads.size()];
+            for (int i = 0; i < x.length; i++) {
+                x[i] = RustReads.index(reads.get(i));
+                if (x[i] < 0) {
+                    throw new IllegalStateException("scantk.rustReads piece D: a region read without its query index");
+                }
+            }
+            return x;
+        }
+
+        /** Piece D: Rust's reference records for this inactive region against the engine's (+ ScantkLowMq's). */
+        private void checkRefConf(final Branch b, final AssemblyRegion region, final ReferenceContext referenceContext,
+                                  final int[] hi, final int[] lo, final List<VariantContext> calls) {
+            final SimpleInterval span = region.getSpan();
+            final SimpleInterval padded = region.getPaddedSpan();
+            final byte[] ref = referenceContext.getBases(padded).clone();
+            for (int i = 0; i < ref.length; i++) {
+                ref[i] = (byte) Character.toUpperCase((char) ref[i]);
+            }
+            final int[] o = b.rr.refConf(hi, lo, span.getStart(), span.getEnd(), padded.getStart(), padded.getEnd(), ref);
+            final int n = span.size();
+            if (calls.size() != n) {
+                throw new IllegalStateException("scantk.rustReads piece D: " + span + " has " + calls.size() + " records, not " + n);
+            }
+            for (int i = 0; i < n; i++) {
+                final VariantContext vc = calls.get(i);
+                final htsjdk.variant.variantcontext.Genotype g = vc.getGenotype(0);
+                final int[] ad = g.getAD();
+                final int[] pl = g.getPL();
+                final int j = 9 * i;
+                boolean ok = vc.getStart() == span.getStart() + i && ad != null && pl != null && pl.length == 3
+                        && ad[0] == o[j] && ad[1] == o[j + 1] && g.getDP() == o[j + 2] && g.getGQ() == o[j + 3]
+                        && pl[0] == o[j + 4] && pl[1] == o[j + 5] && pl[2] == o[j + 6];
+                String low = "";
+                if (lo != null && ok) {
+                    final Object la = g.getExtendedAttribute(org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkLowMq.adKey(lowMmq));
+                    final Object ld = g.getExtendedAttribute(org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkLowMq.dpKey(lowMmq));
+                    final String want = "[" + (ad[0] + o[j + 7]) + ", " + (ad[1] + o[j + 8]) + "]";
+                    final String wantDp = String.valueOf(g.getDP() + o[j + 7] + o[j + 8]);
+                    ok = la != null && ld != null && la.toString().equals(want) && ld.toString().equals(wantDp);
+                    low = " " + org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkLowMq.adKey(lowMmq) + " " + la + "/" + want + " " + org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkLowMq.dpKey(lowMmq) + " " + ld + "/" + wantDp;
+                }
+                if (!ok) {
+                    throw new IllegalStateException("scantk.rustReads piece D mismatch at " + vc.getContig() + ":" + vc.getStart()
+                            + " (region " + span + ", padded " + padded + ", " + hi.length + " reads" + (lo == null ? "" : ", "
+                            + lo.length + " lower-MAPQ") + "): GATK AD " + java.util.Arrays.toString(ad) + " DP " + g.getDP()
+                            + " GQ " + g.getGQ() + " PL " + java.util.Arrays.toString(pl) + "; Rust AD [" + o[j] + ", " + o[j + 1]
+                            + "] DP " + o[j + 2] + " GQ " + o[j + 3] + " PL [" + o[j + 4] + ", " + o[j + 5] + ", " + o[j + 6] + "]"
+                            + " lowAD [" + o[j + 7] + ", " + o[j + 8] + "]" + low);
+                }
+            }
+            RustReads.REF_REGIONS.incrementAndGet();
+            RustReads.REF_RECORDS.addAndGet(n);
+        }
+
         /** Calls one assembly region for one engine, with that engine's random state in place. */
         private void step(final Branch b, final ReferenceDataSource reference) {
             if (swapRandom) {
@@ -1496,6 +1615,13 @@ public final class ScantkHC extends AssemblyRegionWalker {
                     }
                     org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkIReads.begin(b.ctx);
                 }
+                // piece D: the region's reads (and lower-MAPQ reads) as Rust's query indices, before the engine clips them
+                final boolean dCheck = refCheck && b.rr != null && !region.isActive() && !activityOnly && assemblyScreen == null;
+                int[] dHi = null;
+                int[] dLo = null;
+                if (dCheck) {
+                    dHi = indices(region.getReads());
+                }
                 java.util.Map<String, Integer> iFlags = java.util.Collections.emptyMap();
                 java.util.Map<String, java.util.TreeSet<String>> iEvents = java.util.Collections.emptyMap();
                 List<VariantContext> calls;
@@ -1511,6 +1637,9 @@ public final class ScantkHC extends AssemblyRegionWalker {
                         mine.restore();
                     }
                     org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkLowMq.begin(b.ctx, lowConfig, lowReads, region);
+                    if (dCheck) {
+                        dLo = indices(lowReads);
+                    }
                 }
                 try {
                     calls = activityOnly ? java.util.Collections.emptyList()
@@ -1525,6 +1654,9 @@ public final class ScantkHC extends AssemblyRegionWalker {
                     }
                     org.broadinstitute.hellbender.tools.walkers.haplotypecaller.readthreading.ScantkAssemblyScreen.clear(b.ctx);
                     org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkLowMq.clear(b.ctx);
+                }
+                if (dCheck) {
+                    checkRefConf(b, region, referenceContext, dHi, dLo, calls);
                 }
                 if (debugRegion != null && region.isActive() && !activityOnly) {
                     debugRegion(b, region, featureContext, referenceContext, calls);

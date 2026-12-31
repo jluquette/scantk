@@ -250,6 +250,9 @@ extern int rs_kept(rs_source *s, int k, int from, const uint32_t **out);
 extern const char *rs_error(rs_source *s);
 extern void rs_set_consts(rs_source *s, const double *d, int nd, int nj, const int *b);
 extern int rs_activity(rs_source *s, int k, int64_t p, uint8_t ref, double *out);
+extern void rs_set_rc_consts(rs_source *s, const double *d, int nd, const int *b, const uint8_t *t);
+extern int rs_refconf(rs_source *s, const int32_t *hi, int nh, const int32_t *lo, int nl, int64_t span_s, int64_t span_e,
+                      int64_t pad_s, int64_t pad_e, const uint8_t *ref, int nref, int32_t *out);
 extern void rs_close(rs_source *s);
 
 #define SK_BATCH_BYTES (4u << 20)
@@ -346,6 +349,55 @@ static jint JNICALL rr_activity(JNIEnv *env, jclass c, jlong h, jint k, jint pos
     return rc;
 }
 
+/* Piece D constants: d = indel GL vectors, b = 8 ints, t = 65536 intersect flags (see source.rs). */
+static void JNICALL rr_set_rc_consts(JNIEnv *env, jclass c, jlong h, jdoubleArray d, jintArray b, jbyteArray t) {
+    (void) c;
+    jsize nd = (*env)->GetArrayLength(env, d);
+    if ((*env)->GetArrayLength(env, b) != 8 || (*env)->GetArrayLength(env, t) != 65536) {
+        throw_ise(env, "rs_set_rc_consts: bad array sizes");
+        return;
+    }
+    jdouble *dv = (*env)->GetDoubleArrayElements(env, d, NULL);
+    jint *bv = (*env)->GetIntArrayElements(env, b, NULL);
+    jbyte *tv = (*env)->GetByteArrayElements(env, t, NULL);
+    int bi[8];
+    for (int i = 0; i < 8; i++) bi[i] = bv[i];
+    rs_set_rc_consts((rs_source *) (intptr_t) h, dv, nd, bi, (const uint8_t *) tv);
+    (*env)->ReleaseDoubleArrayElements(env, d, dv, JNI_ABORT);
+    (*env)->ReleaseIntArrayElements(env, b, bv, JNI_ABORT);
+    (*env)->ReleaseByteArrayElements(env, t, tv, JNI_ABORT);
+}
+
+/* Piece D: an inactive region's reference records (9 ints per span position into out); 0 or <0. */
+static jint JNICALL rr_refconf(JNIEnv *env, jclass c, jlong h, jintArray hi, jintArray lo, jint ss, jint se, jint ps, jint pe,
+                               jbyteArray ref, jintArray out) {
+    (void) c;
+    rs_source *r = (rs_source *) (intptr_t) h;
+    jsize nh = (*env)->GetArrayLength(env, hi);
+    jsize nl = lo ? (*env)->GetArrayLength(env, lo) : -1;
+    jsize nref = (*env)->GetArrayLength(env, ref);
+    jsize nout = (*env)->GetArrayLength(env, out);
+    if (se < ss || nout < 9 * (se - ss + 1) || nref != pe - ps + 1 || ss < ps || se > pe) {
+        throw_ise(env, "rs_refconf: bad arguments");
+        return -3;
+    }
+    jint *hv = (*env)->GetIntArrayElements(env, hi, NULL);
+    jint *lv = lo ? (*env)->GetIntArrayElements(env, lo, NULL) : NULL;
+    jbyte *rv = (*env)->GetByteArrayElements(env, ref, NULL);
+    jint *ov = (*env)->GetIntArrayElements(env, out, NULL);
+    int rc = rs_refconf(r, (const int32_t *) hv, nh, (const int32_t *) lv, nl, ss, se, ps, pe, (const uint8_t *) rv, nref,
+                        (int32_t *) ov);
+    (*env)->ReleaseIntArrayElements(env, out, ov, rc == 0 ? 0 : JNI_ABORT);
+    (*env)->ReleaseByteArrayElements(env, ref, rv, JNI_ABORT);
+    if (lv) (*env)->ReleaseIntArrayElements(env, lo, lv, JNI_ABORT);
+    (*env)->ReleaseIntArrayElements(env, hi, hv, JNI_ABORT);
+    if (rc == -2) {
+        const char *e = rs_error(r);
+        throw_ise(env, e ? e : "rs_refconf failed");
+    }
+    return rc;
+}
+
 static void JNICALL rr_close(JNIEnv *env, jclass c, jlong h) {
     (void) env; (void) c;
     rs_close((rs_source *) (intptr_t) h);
@@ -365,6 +417,8 @@ int sk_jvm_register_reads(void) {
         {"nKept", "(JII)[I", (void *) rr_kept},
         {"nSetConsts", "(J[DI[I)V", (void *) rr_set_consts},
         {"nActivity", "(JIIB[D)I", (void *) rr_activity},
+        {"nSetRcConsts", "(J[D[I[B)V", (void *) rr_set_rc_consts},
+        {"nRefConf", "(J[I[IIIII[B[I)I", (void *) rr_refconf},
         {"nClose", "(J)V", (void *) rr_close},
     };
     if ((*env)->RegisterNatives(env, c, m, sizeof m / sizeof m[0]) != 0 || check(env)) return -3;
