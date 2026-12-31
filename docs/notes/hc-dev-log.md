@@ -2638,3 +2638,12 @@ smaller against the AVX PairHMM plus the cost of per-read haplotype subsets. Joe
 combine (option, presets, log), NativePairHMM (skip path, counters) and collate's presets. Linux output
 is unchanged (pack_span collate region 22:25.0-25.3 Mb: every member identical but timings); on a Mac,
 collate now scores every pair, as on Linux.
+
+## 2026-12-31: hc threading steps 2 and 3 (units on one thread)
+
+Step 2: every ThreadLocal moved to the per-engine ScantkEngineContext; log counters are LongAdders;
+GATK's two lazily grown caches are filled before engines run. Output unchanged. Step 3: `--unit-size`
+(test option) traverses a contig as independent work units that cut at inactive-to-active flips past
+a settle distance and the reach of early reads; no overlap buffers needed. Identical to unsplit runs
+on every set tried (forced downsampling, N gap, several intervals, 5 kb units). Details:
+docs/notes/hc-threading.md 6.2 and 7.
