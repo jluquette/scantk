@@ -87,6 +87,21 @@ run_java() {  # run_java <main class> <tool> args...
             args+=("$1"); shift
         fi
     done
+    # GC defaults (before user_opts, so --java-options wins): one parallel GC thread per 4 worker
+    # threads (the JVM would otherwise use most of the machine's cores during each pause, even for
+    # one thread); and GKL's native code holds JNI critical sections often enough at many threads
+    # that JDK 17's G1 gives up on a stalled allocation after 2 retries and throws OutOfMemoryError
+    # with free heap, so it may retry longer.
+    local nthr=1 i
+    for ((i = 0; i < ${#args[@]}; i++)); do
+        case ${args[i]} in
+            --threads) nthr=${args[i+1]:-1} ;;
+            --threads=*) nthr=${args[i]#--threads=} ;;
+        esac
+    done
+    case $nthr in ''|*[!0-9]*) nthr=1 ;; esac
+    local gc_opts="-XX:ParallelGCThreads=$(( nthr < 4 ? 1 : (nthr + 3) / 4 )) -XX:+UnlockDiagnosticVMOptions -XX:GCLockerRetryAllocationCount=1000"
+    user_opts="$gc_opts$user_opts"
     set -- "$tool" ${args[@]+"${args[@]}"}
     [ -f "$HC_JAR" ] || die "$HC_JAR not built: run 'make' in $ROOT"
     local gj; gj=$(find_gatk_jar)

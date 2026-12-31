@@ -424,6 +424,32 @@ one core for a one-thread run, and its OpenMP threads lack FTZ): the default one
 With -Xmx3g: 4 threads 316 CPU s / 82 s; 16 threads lost time to GC (75 s) and the ds3 run ran out
 of heap. The analysis below of the slow case is kept for the record.
 
+**GC at many threads.** With `-XX:ParallelGCThreads=1`, 16-32 threads spent much of the run in GC
+pauses (MDA C1 at 32 threads: 23 s of pauses in a 42 s run), and 3 of 5 runs at 32 threads died:
+GKL's native code (inflater, deflater, Smith-Waterman) holds JNI critical sections, so JDK 17's G1
+put off collections ("Retried waiting for GCLocker too often") and threw OutOfMemoryError with free
+heap. bin/scantk now defaults to one parallel GC thread per 4 worker threads and
+`-XX:GCLockerRetryAllocationCount=1000` (`--java-options` still wins). PTA C2, -Xmx8g, 8 GC threads:
+
+| Threads | Wall s | CPU s | Speedup |
+|---|---|---|---|
+| 1 | 248 | 296 | 1.0 |
+| 2 | 130 | 311 | 1.9 |
+| 4 | 69 | 315 | 3.6 |
+| 8 | 39 | 335 | 6.3 |
+| 16 | 24.5 | 375 | 10.1 |
+| 32 | 21.6 | 475 | 11.5 |
+
+16 / 32 threads on the other references (wall s; 1 thread): MDA C1 17.5 / 19.5 (134), neuron1
+19.3 / 18.7 (175), neuron1 ds3 19.5 / 19.7 (170), neuron2 22.7 / 24.5 (188). All identical.
+
+Why 32 threads gains little on 10 Mb: per-thread CPU (/proc, PTA at 32 threads) puts the main
+(writer) thread at 3.2 CPU s, so output compression is not the limit; workers use 11-13 s each,
+GC threads 3.8 s each plus 11 s for each concurrent marker, and JIT about 40 s. During the threaded
+phase the 32 cores are full (workers + GC + JIT), with a ramp at the start and a tail at the end
+(200 units of 50 kb, about 6 per worker). CPU per unit of work also rises with all cores busy
+(296 -> 475 CPU s). jstack: no worker blocked or waiting on a lock in 384 samples.
+
 - First version held units as VariantContexts: 16 threads ran out of an 8 GB heap (wrong: partial GVCF).
 - The speedup is poor because GKL's AVX PairHMM slows down when several Java threads call it in one
   JVM. PairHMM compute time ("Total compute time in PairHMM") is 60 s at one thread but about 405 s
