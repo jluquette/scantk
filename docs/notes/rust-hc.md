@@ -242,4 +242,6 @@ combine paths get it too.
 - PCR indel error model: the per-base tandem repeat search (ReadLikelihoodCalculationEngine.findTandemRepeatUnits,
   about 10% of Java samples) is shadowed with the same comparisons minus argument checks, prefix copies
   and per-call arrays (ScantkStr; -Dscantk.strCheck=true compares with GATK's code on every call: no
-  difference on PTA C2 or MDA C2 10 Mb). PTA C2 use mode: 191.3 -> 187.3 CPU s; GVCFs identical.
+  difference on PTA C2 or MDA C2 10 Mb). PTA C2 use mode: 191.3 -> 187.3 CPU s; GVCFs identical. Then
+  per read: runs of b[j] == b[j + L] for L = 1..8 give every repeat count in O(1) (same check passes;
+  JFR share 10.8 -> 7.6% of Java samples; end-to-end CPU within run-to-run noise).
