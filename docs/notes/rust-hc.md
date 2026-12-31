@@ -239,3 +239,7 @@ PTA C2 or 4643_neuron1 10 Mb): 191.3 CPU s (-6.4%) with every annotation kept, p
 (GATK cached the permutation lists forever). What the rank sums still cost is about 1.4%, so dropping
 annotations is not worth an output change now. The change is in the shared jar, so the Java hc and
 combine paths get it too.
+- PCR indel error model: the per-base tandem repeat search (ReadLikelihoodCalculationEngine.findTandemRepeatUnits,
+  about 10% of Java samples) is shadowed with the same comparisons minus argument checks, prefix copies
+  and per-call arrays (ScantkStr; -Dscantk.strCheck=true compares with GATK's code on every call: no
+  difference on PTA C2 or MDA C2 10 Mb). PTA C2 use mode: 191.3 -> 187.3 CPU s; GVCFs identical.
