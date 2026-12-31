@@ -222,8 +222,8 @@ pruning sample, junction trees (linked de Bruijn graphs), error correction of re
   int arrays) need about 4-5 GB of heap at 32 threads. At -Xmx4g the run died there; the failure then
   showed as a segfault in rs_reach (a worker calling into a closed Rust source while the run was
   failing), which hid the Java error. Fixed (1af8c53): workers are awaited before sources close.
-  The 4 GB at 32 threads target needs a cap on concurrent large regions (or stage 3's smaller
-  per-region state).
+  (Superseded: see "Memory at 32 threads, round 2"; the live heap was dbSNP index copies and held output,
+  not in-flight regions.)
 
 ## Annotation cost (2026-12-31; Joe asked whether unused annotations are now worth dropping)
 
