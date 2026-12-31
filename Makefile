@@ -82,6 +82,18 @@ build/scantk-collate: build/libscantkcollate.a $(wildcard rust/collate/src/*.rs)
 		$(CARGO) build --release --offline --manifest-path rust/collate/Cargo.toml
 	cp build/rust/release/scantk-collate $@.new && mv $@.new $@
 
+# Rust scantk hc, stage 1 prototype (docs/notes/rust-hc.md): htslib reads into an embedded JVM.
+build/libscantkhcrs.a: c/hc/shim.c
+	@test -f "$(JAVA_HOME)/include/jni.h" || { echo "jni.h not found under JAVA_HOME=$(JAVA_HOME)" >&2; exit 2; }
+	mkdir -p build/hcrs-obj
+	$(CC) $(C_ARCH) $(C_CFLAGS) -I"$(JAVA_HOME)/include" -I"$(JAVA_HOME)/include/$(JNI_OS)" -c c/hc/shim.c -o build/hcrs-obj/shim.o
+	ar rcs $@.new build/hcrs-obj/shim.o && mv $@.new $@
+
+build/scantk-hc-rs: build/libscantkhcrs.a $(wildcard rust/hc/src/*.rs) rust/hc/Cargo.toml rust/hc/build.rs
+	SCANTK_C_LIB_DIR="$(abspath build)" HTSLIB_PREFIX="$(HTSLIB_PREFIX)" JAVA_HOME="$(JAVA_HOME)" CARGO_TARGET_DIR="$(abspath build/rust)" \
+		$(CARGO) build --release --offline --manifest-path rust/hc/Cargo.toml
+	cp build/rust/release/scantk-hc-rs $@.new && mv $@.new $@
+
 build/scantk-tools: $(TOOLS_SRC) $(C_HDR) $(LIBSCANTK) $(RMATH_LIB)
 	@test -f "$(HTSLIB_PREFIX)/include/htslib/sam.h" || { echo "htslib not found: set HTSLIB_PREFIX or put htsfile on PATH" >&2; exit 2; }
 	mkdir -p build

@@ -2662,3 +2662,9 @@ docs/notes/hc-threading.md 6.2 and 7.
 - Step 5 (I/O threads) deferred: the writer thread used 3 CPU s of a 21 s 32-thread run. A unit that
   starts in a long N stretch still runs on one worker (matters only for acrocentric chromosomes run alone).
 - Walkthrough: one `hc -@ 4` per sample instead of 5 Mb pieces.
+
+## 2026-12-31: Rust hc, P1 (embedded JVM)
+
+- Branch rust-hc (from hc-threads). Rust starts the JVM through a C shim (JNI invocation API) and
+  hands htslib-read records over as BAM bytes. Records equal htsjdk's on all of chr22; the handoff
+  costs about 0.5 µs per record. Details in docs/notes/rust-hc.md.
