@@ -196,7 +196,7 @@ Affects output (must be per-engine):
 - `NativePairHMM.haplotypeCount` and `haplotypeFingerprint`: set at each PairHMM call, read by
   ScantkHC (line ~804) into the record's `SCANTK_HC_NHAP` and into the region log. Shared between
   engines, one engine would write another's count.
-- `NativePairHMM.skipIdentical` (combine sets it; a run-wide option, but belongs in the context).
+- `NativePairHMM.skipIdentical`: gone with the option (ad825a2).
 
 Already per-thread (`ThreadLocal`), correct only while one engine stays on one thread; convert to the
 context so option 4's work units can move between threads:
@@ -210,7 +210,7 @@ construction, not from each engine): `ScantkPairs.ON`, `ScantkPanel.SAMPLES`, `S
 
 Statistics only (racy `long +=`, wrong totals in the log, no effect on records): ScantkLowMq and
 ScantkPairs counters, `NativeSW.calls/checked`, `ActivitySidecar.maxWindow/maxRegionReads`; already
-atomic: `NativePairHMM.pairsScored/pairsSkipped`, ScantkBranchPrune counters. Move to the context and
+atomic: ScantkBranchPrune counters. Move to the context and
 sum at the end.
 
 Debug only (off by default; make per-engine or document as single-engine): NativePairHMM dump state
@@ -246,7 +246,7 @@ Test: N engines in one process, sequential, then concurrent, byte-identical to o
   (`--native-pair-hmm-threads`). With N engines that is up to 4N threads: threaded hc must set it to 1
   per engine (and CPU-time comparisons must note it). And combine's `--skip-identical-haplotypes`
   (collate's default preset) works only inside NativePairHMM, so on Linux it is silently not applied:
-  O2 collate runs score every pair (more exact, slower than intended). Reported to Joe; not changed.
+  O2 collate runs score every pair (more exact, slower than intended). Joe: removed (ad825a2).
 
 ### 6.2 Work units, overlaps and stitching (removes edge effects)
 The scheduler deals in numbered work units, not "10 Mb pieces": a unit is a piece now and an assembly
