@@ -755,36 +755,68 @@ public final class ScantkHC extends AssemblyRegionWalker {
         return units;
     }
 
+    /** Encoded VCF lines of one branch, up to CHUNK_BYTES, with their coordinates for the index. */
+    private static final class Chunk {
+        byte[] bytes = new byte[1 << 16];
+        int used;
+        int[] end = new int[1024], start = new int[1024], stop = new int[1024];   // per record: end offset, VCF start, VCF end
+        int n;
+
+        void add(final byte[] line, final int vcfStart, final int vcfEnd) {
+            if (used + line.length > bytes.length) {
+                bytes = java.util.Arrays.copyOf(bytes, Math.max(2 * bytes.length, used + line.length));
+            }
+            System.arraycopy(line, 0, bytes, used, line.length);
+            used += line.length;
+            if (n == end.length) {
+                end = java.util.Arrays.copyOf(end, 2 * n);
+                start = java.util.Arrays.copyOf(start, 2 * n);
+                stop = java.util.Arrays.copyOf(stop, 2 * n);
+            }
+            end[n] = used;
+            start[n] = vcfStart;
+            stop[n] = vcfEnd;
+            n++;
+        }
+    }
+
+    /** Chunk size: a full chunk is handed to the writer's queue for its unit (property for tests only). */
+    private static final int CHUNK_BYTES = Integer.getInteger("scantk.hc.chunkBytes", 1 << 20);
+
+    /** A unit that is not yet the writer's waits once it holds this much encoded output (property for tests only). */
+    private static final long UNIT_BUFFER_CAP = Long.getLong("scantk.hc.unitBufferCap", 256L << 20);
+
     /**
-     * A unit's called regions, held until the writer reaches it: each branch's records as encoded VCF
-     * lines (encoded on the worker; about 130 bytes a record instead of a VariantContext), with their
-     * coordinates for the index; I-read inputs; and each branch's cuts for the handover check.
+     * A unit's called regions: each branch's records as encoded VCF lines (encoded on the worker; about
+     * 130 bytes a record instead of a VariantContext) in chunks of CHUNK_BYTES; I-read inputs; and each
+     * branch's cuts for the handover check. Full chunks go to a queue that the writer drains once the
+     * unit is the next to write (`head`), so a long unit (one that spans an N gap or a centromere, where
+     * no cut can be placed) streams to the output instead of being held whole. A unit that is not yet the
+     * head waits once it holds UNIT_BUFFER_CAP; the head never waits, so the run always progresses.
      */
     private static final class UnitOutput implements Sink {
         final Unit unit;
         final int nb;
         List<Branch> branches;   // the worker's (for their encoders)
-        final byte[][] bytes;
-        final int[] used;
-        final int[][] recEnd, recStart, recStop;   // per record: end offset in bytes, VCF start, VCF end
-        final int[] nrec;
+        final Chunk[] cur;
+        final List<java.util.ArrayDeque<Chunk>> full = new ArrayList<>();   // guarded by this
+        long held;               // bytes in `full`, guarded by this
+        boolean head;            // guarded by this
+        boolean done;            // guarded by this
         final List<List<SimpleInterval>> spans = new ArrayList<>();
         final List<IPart> iparts = new ArrayList<>();
         final int[] cutFrom, cutTo;
-        final List<List<int[]>> head = new ArrayList<>(), tail = new ArrayList<>();
+        final List<List<int[]>> head0 = new ArrayList<>(), tail = new ArrayList<>();
 
         UnitOutput(final Unit unit, final int nb) {
             this.unit = unit;
             this.nb = nb;
-            bytes = new byte[nb][1 << 16];
-            used = new int[nb];
-            recEnd = new int[nb][1024];
-            recStart = new int[nb][1024];
-            recStop = new int[nb][1024];
-            nrec = new int[nb];
+            cur = new Chunk[nb];
             cutFrom = new int[nb];
             cutTo = new int[nb];
             for (int k = 0; k < nb; k++) {
+                cur[k] = new Chunk();
+                full.add(new java.util.ArrayDeque<>());
                 spans.add(new ArrayList<>());
             }
         }
@@ -793,25 +825,30 @@ public final class ScantkHC extends AssemblyRegionWalker {
         public void region(final int k, final AssemblyRegion region, final List<VariantContext> recs, final IPart ip) {
             final htsjdk.variant.vcf.VCFEncoder enc = branches.get(k).encoder;
             for (final VariantContext vc : recs) {
-                final byte[] line = (enc.encode(vc) + "\n").getBytes(htsjdk.variant.vcf.VCFEncoder.VCF_CHARSET);
-                if (used[k] + line.length > bytes[k].length) {
-                    bytes[k] = java.util.Arrays.copyOf(bytes[k], Math.max(2 * bytes[k].length, used[k] + line.length));
+                cur[k].add((enc.encode(vc) + "\n").getBytes(htsjdk.variant.vcf.VCFEncoder.VCF_CHARSET), vc.getStart(), vc.getEnd());
+                if (cur[k].used >= CHUNK_BYTES) {
+                    pass(k);
                 }
-                System.arraycopy(line, 0, bytes[k], used[k], line.length);
-                used[k] += line.length;
-                if (nrec[k] == recEnd[k].length) {
-                    recEnd[k] = java.util.Arrays.copyOf(recEnd[k], 2 * nrec[k]);
-                    recStart[k] = java.util.Arrays.copyOf(recStart[k], 2 * nrec[k]);
-                    recStop[k] = java.util.Arrays.copyOf(recStop[k], 2 * nrec[k]);
-                }
-                recEnd[k][nrec[k]] = used[k];
-                recStart[k][nrec[k]] = vc.getStart();
-                recStop[k][nrec[k]] = vc.getEnd();
-                nrec[k]++;
             }
             spans.get(k).add(region.getSpan());
             if (ip != null) {
                 iparts.add(ip);
+            }
+        }
+
+        /** Hands branch k's current chunk to the writer's queue; waits while over the cap and not the head. */
+        private synchronized void pass(final int k) {
+            full.get(k).add(cur[k]);
+            held += cur[k].used;
+            cur[k] = new Chunk();
+            notifyAll();
+            try {
+                while (!head && held >= UNIT_BUFFER_CAP) {
+                    wait();
+                }
+            } catch (final InterruptedException ex) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException("scantk hc: interrupted", ex);
             }
         }
 
@@ -820,9 +857,45 @@ public final class ScantkHC extends AssemblyRegionWalker {
                 final Branch b = bs.get(k);
                 cutFrom[k] = b.cutFrom;
                 cutTo[k] = b.cutTo;
-                head.add(new ArrayList<>(b.head));
+                head0.add(new ArrayList<>(b.head));
                 tail.add(new ArrayList<>(b.tail));
             }
+            synchronized (this) {
+                for (int k = 0; k < nb; k++) {
+                    if (cur[k].n > 0) {
+                        full.get(k).add(cur[k]);
+                        held += cur[k].used;
+                        cur[k] = new Chunk();
+                    }
+                }
+                done = true;
+                notifyAll();
+            }
+        }
+
+        /** Writer side: marks this unit the head; then each call returns the chunks queued so far (null when done). */
+        synchronized List<java.util.ArrayDeque<Chunk>> take(final java.util.concurrent.Future<?> f) throws InterruptedException {
+            if (!head) {
+                head = true;
+                notifyAll();
+            }
+            while (held == 0 && !done) {
+                if (f.isDone()) {
+                    return null;   // failed: the caller's get() throws
+                }
+                wait(200);
+            }
+            if (held == 0) {
+                return null;
+            }
+            final List<java.util.ArrayDeque<Chunk>> got = new ArrayList<>();
+            for (int k = 0; k < nb; k++) {
+                got.add(new java.util.ArrayDeque<>(full.get(k)));
+                full.get(k).clear();
+            }
+            held = 0;
+            notifyAll();
+            return got;
         }
     }
 
@@ -874,6 +947,7 @@ public final class ScantkHC extends AssemblyRegionWalker {
         });
         final int nb = branches.size();
         final java.util.ArrayDeque<java.util.concurrent.Future<UnitOutput>> inFlight = new java.util.ArrayDeque<>();
+        final java.util.ArrayDeque<UnitOutput> outs = new java.util.ArrayDeque<>();
         int submitted = 0;
         UnitOutput prev = null;
         final StringBuilder cuts = new StringBuilder();
@@ -881,24 +955,40 @@ public final class ScantkHC extends AssemblyRegionWalker {
             for (int i = 0; i < all.size(); i++) {
                 while (submitted < all.size() && inFlight.size() < 4 * threads) {
                     final Unit u = all.get(submitted++);
+                    final UnitOutput uo = new UnitOutput(u, nb);
+                    outs.add(uo);
                     inFlight.add(pool.submit(() -> {
                         final Worker w = idle.take();
                         try {
-                            final UnitOutput out = new UnitOutput(u, nb);
-                            out.branches = w.branches;
-                            w.sink = out;
+                            uo.branches = w.branches;
+                            w.sink = uo;
                             w.runPipelines(u.intervals, u, header, w.reference);
-                            out.finish(w.branches);
-                            return out;
+                            uo.finish(w.branches);
+                            return uo;
                         } finally {
                             w.sink = direct;
                             idle.put(w);
                         }
                     }));
                 }
-                final UnitOutput out;
+                final java.util.concurrent.Future<UnitOutput> fut = inFlight.poll();
+                final UnitOutput out = outs.poll();
+                final String contig = out.unit.intervals.get(0).getContig();
                 try {
-                    out = inFlight.poll().get();
+                    // write this unit's chunks as they come (records are written before its handover check;
+                    // a failed check stops the run)
+                    for (List<java.util.ArrayDeque<Chunk>> got; (got = out.take(fut)) != null; ) {
+                        for (int k = 0; k < nb; k++) {
+                            for (final Chunk c : got.get(k)) {
+                                int off = 0;
+                                for (int j = 0; j < c.n; j++) {
+                                    raw.get(k).add(contig, c.start[j], c.stop[j], c.bytes, off, c.end[j] - off);
+                                    off = c.end[j];
+                                }
+                            }
+                        }
+                    }
+                    fut.get();
                 } catch (final java.util.concurrent.ExecutionException ex) {
                     final Throwable c = ex.getCause();
                     if (c instanceof RuntimeException) {
@@ -912,13 +1002,7 @@ public final class ScantkHC extends AssemblyRegionWalker {
                 final Unit u = out.unit;
                 for (int k = 0; k < nb; k++) {
                     if (u.index > 0) {
-                        checkHandover(branches.get(k).mmq, u, prev.cutTo[k], prev.tail.get(k), out.cutFrom[k], out.head.get(k));
-                    }
-                    final String contig = u.intervals.get(0).getContig();
-                    int off = 0;
-                    for (int j = 0; j < out.nrec[k]; j++) {
-                        raw.get(k).add(contig, out.recStart[k][j], out.recStop[k][j], out.bytes[k], off, out.recEnd[k][j] - off);
-                        off = out.recEnd[k][j];
+                        checkHandover(branches.get(k).mmq, u, prev.cutTo[k], prev.tail.get(k), out.cutFrom[k], out.head0.get(k));
                     }
                     if (k == 0) {
                         for (final SimpleInterval sp : out.spans.get(k)) {
