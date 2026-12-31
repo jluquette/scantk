@@ -390,6 +390,26 @@ the I-read BAM; every handover check passed:
   20 kb, 131 with 5 kb (each unit re-traverses 1 kb plus 2 kb of boundaries, and skipped regions are
   not called). Peak RSS unchanged (1.3 GB).
 
+**Step 4, first measurements (2026-12-31, compute-p-17-180, PTA C2 22:20-30 Mb, -Xmx8g).** `--threads N`:
+workers with their own engines and sources run units; workers encode their records to VCF text
+(ScantkRawVcf writes the bytes and tabix entries as VCFWriter.add would); the calling thread writes
+units in order. Default units: span / (16 N), 50 kb to 1 Mb; at most 4N units in flight. GVCF records
+identical to the step 1 reference at 1, 4, 8 and 16 threads (and ds3 at 16 threads); tabix queries work.
+
+| Threads | Wall s | CPU s | Peak RSS |
+|---|---|---|---|
+| 1 | 220 | 487 | 2.2 GB |
+| 4 | 159 | 653 | 4.3 GB |
+| 8 | 88 | 656 | 7.1 GB |
+| 16 | 55 | 707 | 9.2 GB |
+
+- First version held units as VariantContexts: 16 threads ran out of an 8 GB heap (wrong: partial GVCF).
+- Control for the CPU rise: four separate one-thread processes on 2.5 Mb quarters, run at once, take
+  590 CPU s together (vs 487 alone), so most of the rise is the node under parallel load (clock,
+  caches; another user had about 8 busy cores). Threads add about 10% on top.
+- Peak RSS follows the heap limit (the JVM fills the heap before collecting); the memory per thread
+  still needs a measurement with smaller heaps (step 6).
+
 Measurements recorded for option 4: memory per engine, the serial share (activity, decoding), how
 decoding cost grows with threads, overlap extension frequency.
 

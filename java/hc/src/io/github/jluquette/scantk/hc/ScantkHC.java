@@ -269,6 +269,7 @@ public final class ScantkHC extends AssemblyRegionWalker {
         int cutTo;
         final List<int[]> head = new ArrayList<>();   // boundaries from the start cut (start, end, active)
         final List<int[]> tail = new ArrayList<>();   // boundaries from the end cut
+        htsjdk.variant.vcf.VCFEncoder encoder;        // --threads: this worker's encoder for this branch
 
         Branch(final int mmq, final GATKPath path) {
             this.mmq = mmq;
@@ -731,7 +732,7 @@ public final class ScantkHC extends AssemblyRegionWalker {
         final int lo = contigIntervals.get(0).getStart();
         final int hi = contigIntervals.get(contigIntervals.size() - 1).getEnd();
         final int size = unitSize > 0 ? unitSize
-                : (int) Math.max(100_000L, Math.min(1_000_000L, (hi - lo + 1L) / (4L * threads)));
+                : (int) Math.max(50_000L, Math.min(1_000_000L, (hi - lo + 1L) / (16L * threads)));
         final List<Unit> units = new ArrayList<>();
         units.add(new Unit(0, lo, lo, contigIntervals, pad));
         for (int x = lo; ; ) {
@@ -749,31 +750,64 @@ public final class ScantkHC extends AssemblyRegionWalker {
         return units;
     }
 
-    /** A unit's called regions, held until the writer reaches it, and each branch's cuts for the handover check. */
+    /**
+     * A unit's called regions, held until the writer reaches it: each branch's records as encoded VCF
+     * lines (encoded on the worker; about 130 bytes a record instead of a VariantContext), with their
+     * coordinates for the index; I-read inputs; and each branch's cuts for the handover check.
+     */
     private static final class UnitOutput implements Sink {
         final Unit unit;
-        final List<List<List<VariantContext>>> records = new ArrayList<>();   // per branch, per called region
+        final int nb;
+        List<Branch> branches;   // the worker's (for their encoders)
+        final byte[][] bytes;
+        final int[] used;
+        final int[][] recEnd, recStart, recStop;   // per record: end offset in bytes, VCF start, VCF end
+        final int[] nrec;
         final List<List<SimpleInterval>> spans = new ArrayList<>();
-        final List<List<IPart>> iparts = new ArrayList<>();
+        final List<IPart> iparts = new ArrayList<>();
         final int[] cutFrom, cutTo;
         final List<List<int[]>> head = new ArrayList<>(), tail = new ArrayList<>();
 
         UnitOutput(final Unit unit, final int nb) {
             this.unit = unit;
+            this.nb = nb;
+            bytes = new byte[nb][1 << 16];
+            used = new int[nb];
+            recEnd = new int[nb][1024];
+            recStart = new int[nb][1024];
+            recStop = new int[nb][1024];
+            nrec = new int[nb];
             cutFrom = new int[nb];
             cutTo = new int[nb];
             for (int k = 0; k < nb; k++) {
-                records.add(new ArrayList<>());
                 spans.add(new ArrayList<>());
-                iparts.add(new ArrayList<>());
             }
         }
 
         @Override
         public void region(final int k, final AssemblyRegion region, final List<VariantContext> recs, final IPart ip) {
-            records.get(k).add(recs);
+            final htsjdk.variant.vcf.VCFEncoder enc = branches.get(k).encoder;
+            for (final VariantContext vc : recs) {
+                final byte[] line = (enc.encode(vc) + "\n").getBytes(htsjdk.variant.vcf.VCFEncoder.VCF_CHARSET);
+                if (used[k] + line.length > bytes[k].length) {
+                    bytes[k] = java.util.Arrays.copyOf(bytes[k], Math.max(2 * bytes[k].length, used[k] + line.length));
+                }
+                System.arraycopy(line, 0, bytes[k], used[k], line.length);
+                used[k] += line.length;
+                if (nrec[k] == recEnd[k].length) {
+                    recEnd[k] = java.util.Arrays.copyOf(recEnd[k], 2 * nrec[k]);
+                    recStart[k] = java.util.Arrays.copyOf(recStart[k], 2 * nrec[k]);
+                    recStop[k] = java.util.Arrays.copyOf(recStop[k], 2 * nrec[k]);
+                }
+                recEnd[k][nrec[k]] = used[k];
+                recStart[k][nrec[k]] = vc.getStart();
+                recStop[k][nrec[k]] = vc.getEnd();
+                nrec[k]++;
+            }
             spans.get(k).add(region.getSpan());
-            iparts.get(k).add(ip);
+            if (ip != null) {
+                iparts.add(ip);
+            }
         }
 
         void finish(final List<Branch> bs) {
@@ -790,7 +824,8 @@ public final class ScantkHC extends AssemblyRegionWalker {
     /**
      * --threads: every contig's units on a pool of workers (each with its own engines and sources);
      * this thread writes the units in order as they complete, checking every handover. At most
-     * 2 x threads units are in flight, so the held output stays bounded.
+     * 4 x threads units are in flight (a slow unit holds back the writer, not the workers), so the held
+     * output stays bounded.
      */
     private void runThreaded(final List<List<SimpleInterval>> contigs, final SAMFileHeader header) {
         final java.util.concurrent.BlockingQueue<Worker> idle = new java.util.concurrent.LinkedBlockingQueue<>();
@@ -801,6 +836,15 @@ public final class ScantkHC extends AssemblyRegionWalker {
             idle.add(w);
         }
         main.swapRandom = false;
+        final List<htsjdk.variant.variantcontext.writer.ScantkRawVcf> raw = new ArrayList<>();
+        for (final Branch b : branches) {
+            raw.add(new htsjdk.variant.variantcontext.writer.ScantkRawVcf(b.writer));
+        }
+        for (final Worker w : workers) {
+            for (int k = 0; k < branches.size(); k++) {
+                w.branches.get(k).encoder = raw.get(k).newEncoder();
+            }
+        }
         final List<Unit> all = new ArrayList<>();
         final List<Integer> contigEnd = new ArrayList<>();   // index in `all` of each contig's last unit
         for (final List<SimpleInterval> c : contigs) {
@@ -820,12 +864,13 @@ public final class ScantkHC extends AssemblyRegionWalker {
         final StringBuilder cuts = new StringBuilder();
         try {
             for (int i = 0; i < all.size(); i++) {
-                while (submitted < all.size() && inFlight.size() < 2 * threads) {
+                while (submitted < all.size() && inFlight.size() < 4 * threads) {
                     final Unit u = all.get(submitted++);
                     inFlight.add(pool.submit(() -> {
                         final Worker w = idle.take();
                         try {
                             final UnitOutput out = new UnitOutput(u, nb);
+                            out.branches = w.branches;
                             w.sink = out;
                             w.runPipelines(u.intervals, u, header, w.reference);
                             out.finish(w.branches);
@@ -854,10 +899,20 @@ public final class ScantkHC extends AssemblyRegionWalker {
                     if (u.index > 0) {
                         checkHandover(branches.get(k).mmq, u, prev.cutTo[k], prev.tail.get(k), out.cutFrom[k], out.head.get(k));
                     }
-                    final List<List<VariantContext>> recs = out.records.get(k);
-                    for (int j = 0; j < recs.size(); j++) {
-                        write(k, out.spans.get(k).get(j), recs.get(j), out.iparts.get(k).get(j));
+                    final String contig = u.intervals.get(0).getContig();
+                    int off = 0;
+                    for (int j = 0; j < out.nrec[k]; j++) {
+                        raw.get(k).add(contig, out.recStart[k][j], out.recStop[k][j], out.bytes[k], off, out.recEnd[k][j] - off);
+                        off = out.recEnd[k][j];
                     }
+                    if (k == 0) {
+                        for (final SimpleInterval sp : out.spans.get(k)) {
+                            progressMeter.update(sp);
+                        }
+                    }
+                }
+                for (final IPart ip : out.iparts) {
+                    collectIReads(ip.reads, ip.quals, ip.flags, ip.events);
                 }
                 if (u.next != null) {
                     cuts.append(cuts.length() == 0 ? "" : ",").append(out.cutTo[0]);
