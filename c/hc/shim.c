@@ -268,6 +268,7 @@ extern int rs_shard(rs_source *s, const char *contig, const int64_t *ivs, int ni
 extern int rs_next_region(rs_source *s, int k, const int32_t **out);
 extern int rs_lean_next(rs_source *s, int k, int low, const int32_t **out);
 extern void rs_lean_reads(rs_source *s, const uint8_t **out, size_t *len);
+extern int rs_lean_final(rs_source *s, const uint8_t **out, size_t *len);
 extern void rs_reach(rs_source *s, int set, int64_t a, int64_t b, int64_t *out);
 extern void rs_set_rc_consts(rs_source *s, const double *d, int nd, const int *b, const uint8_t *t);
 extern int rs_lik_init(const int32_t *ints, const uint8_t *cache, int ncache);
@@ -444,6 +445,24 @@ static jbyteArray JNICALL rr_lean_reads(JNIEnv *env, jclass c, jlong h) {
     const uint8_t *p;
     size_t len;
     rs_lean_reads((rs_source *) (intptr_t) h, &p, &len);
+    jbyteArray a = (*env)->NewByteArray(env, (jsize) len);
+    if (a && len) (*env)->SetByteArrayRegion(env, a, 0, (jsize) len, (const jbyte *) p);
+    return a;
+}
+
+/* Lean mode: the last active region's finalized reads (BAM-encoded); null: finalize in Java. */
+static jbyteArray JNICALL rr_lean_final(JNIEnv *env, jclass c, jlong h) {
+    (void) c;
+    rs_source *r = (rs_source *) (intptr_t) h;
+    const uint8_t *p;
+    size_t len;
+    int n = rs_lean_final(r, &p, &len);
+    if (n == -1) return NULL;
+    if (n < 0) {
+        const char *e = rs_error(r);
+        throw_ise(env, e ? e : "rs_lean_final failed");
+        return NULL;
+    }
     jbyteArray a = (*env)->NewByteArray(env, (jsize) len);
     if (a && len) (*env)->SetByteArrayRegion(env, a, 0, (jsize) len, (const jbyte *) p);
     return a;
@@ -657,6 +676,7 @@ int sk_jvm_register_reads(void) {
         {"nNextRegion", "(JI)[I", (void *) rr_next_region},
         {"nLeanNext", "(JII)[I", (void *) rr_lean_next},
         {"nLeanReads", "(J)[B", (void *) rr_lean_reads},
+        {"nLeanFinal", "(J)[B", (void *) rr_lean_final},
         {"nReach", "(JZJJ)[J", (void *) rr_reach},
         {"nSetRcConsts", "(J[D[I[B)V", (void *) rr_set_rc_consts},
         {"nRefConf", "(J[I[IIIII[B[I)I", (void *) rr_refconf},

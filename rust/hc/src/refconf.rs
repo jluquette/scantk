@@ -54,6 +54,8 @@ pub struct WRead {
     pub bases: Vec<u8>,
     pub quals: Vec<u8>,
     indel_cache: Option<Vec<bool>>,
+    pub src: u32,   // the record it came from (caller's numbering)
+    pub qoff: u32,  // offset of bases[0] in that record's bases (left hard clips)
 }
 
 impl WRead {
@@ -62,7 +64,7 @@ impl WRead {
         WRead {
             name: r.name().to_vec(), flag: r.flag(), mapq: r.mapq(), tid: r.tid(), mtid: r.mtid(), mpos1: r.mstart(),
             isize: r.isize(), unmapped: false, start: r.start(), cigar: r.cigar().collect(),
-            bases: (0..n).map(|i| r.base(i)).collect(), quals: r.qual().to_vec(), indel_cache: None,
+            bases: (0..n).map(|i| r.base(i)).collect(), quals: r.qual().to_vec(), indel_cache: None, src: 0, qoff: 0,
         }
     }
     /// A read as Java hands it over (ScantkRefConf): no name, mate on the same contig (only its start is used).
@@ -70,7 +72,7 @@ impl WRead {
                       quals: Vec<u8>) -> WRead {
         WRead {
             name: Vec::new(), flag, mapq, tid: 0, mtid: if mpos1 > 0 { 0 } else { -1 }, mpos1, isize,
-            unmapped: flag & 0x4 != 0, start, cigar, bases, quals, indel_cache: None,
+            unmapped: flag & 0x4 != 0, start, cigar, bases, quals, indel_cache: None, src: 0, qoff: 0,
         }
     }
     pub fn len(&self) -> usize { self.bases.len() }
@@ -96,8 +98,8 @@ impl WRead {
         s
     }
     /// ReadUtils.emptyRead
-    fn empty(&self) -> WRead {
-        let mut e = self.clone();
+    fn empty(self) -> WRead {
+        let mut e = self;
         e.unmapped = true;
         e.mapq = 0;
         e.cigar.clear();
@@ -228,37 +230,43 @@ fn read_index_for_ref(a_start: i64, c: &[(u8, u32)], coord: i64) -> Option<(i64,
 }
 
 /// ClippingOp.applyHardClipBases
-fn apply_hard_clip(r: &WRead, start: i64, stop: i64) -> WRead {
+fn apply_hard_clip(r: WRead, start: i64, stop: i64) -> WRead {
     let new_len = r.len() as i64 - (stop - start + 1);
     if new_len == 0 { return r.empty(); }
     let copy_start = if start == 0 { (stop + 1) as usize } else { 0 };
-    let mut c = r.clone();
-    c.cigar = if r.unmapped { Vec::new() } else { clip_cigar(&r.cigar, start, stop + 1) };
-    c.bases = r.bases[copy_start..copy_start + new_len as usize].to_vec();
-    c.quals = r.quals[copy_start..copy_start + new_len as usize].to_vec();
-    if start == 0 && !r.unmapped {
-        c.start = r.start + alignment_start_shift(&r.cigar, stop + 1);
+    let mut c = r;
+    let cigar = if c.unmapped { Vec::new() } else { clip_cigar(&c.cigar, start, stop + 1) };
+    if start == 0 && !c.unmapped {
+        c.start += alignment_start_shift(&c.cigar, stop + 1);
     }
+    c.cigar = cigar;
+    if copy_start > 0 {
+        c.bases.drain(..copy_start);
+        c.quals.drain(..copy_start);
+    }
+    c.bases.truncate(new_len as usize);
+    c.quals.truncate(new_len as usize);
+    if start == 0 { c.qoff += (stop + 1) as u32; }
     c
 }
 
 /// ReadClipper.clipRead(HARDCLIP_BASES) with these operations (none: the read itself).
-fn clip_read(r: &WRead, ops: &[(i64, i64)]) -> WRead {
-    if ops.is_empty() { return r.clone(); }
-    let mut c = r.clone();
+fn clip_read(r: WRead, ops: &[(i64, i64)]) -> WRead {
+    if ops.is_empty() { return r; }
+    let mut c = r;
     for &(s, e) in ops {
         let l = c.len() as i64;
         if s < l {
             let e = if e >= l { l - 1 } else { e };
-            c = apply_hard_clip(&c, s, e);
+            c = apply_hard_clip(c, s, e);
         }
     }
     if c.len() == 0 { return c.empty(); }
     c
 }
 
-fn hard_clip_soft_clipped(r: &WRead) -> WRead {
-    if r.len() == 0 { return r.clone(); }
+fn hard_clip_soft_clipped(r: WRead) -> WRead {
+    if r.len() == 0 { return r; }
     let (mut ri, mut cut_left, mut cut_right, mut right_tail) = (0i64, -1i64, -1i64, false);
     for &(op, l) in &r.cigar {
         if op == S {
@@ -274,8 +282,8 @@ fn hard_clip_soft_clipped(r: &WRead) -> WRead {
     clip_read(r, &ops)
 }
 
-fn hard_clip_low_qual_ends(r: &WRead, q: u8) -> WRead {
-    if r.len() == 0 { return r.clone(); }
+fn hard_clip_low_qual_ends(r: WRead, q: u8) -> WRead {
+    if r.len() == 0 { return r; }
     let l = r.len() as i64;
     let mut right = l - 1;
     while right >= 0 && (r.quals[right as usize] as i8) <= q as i8 { right -= 1; }
@@ -289,8 +297,8 @@ fn hard_clip_low_qual_ends(r: &WRead, q: u8) -> WRead {
 }
 
 /// ReadClipper.clipByReferenceCoordinates(refStart, refStop, HARDCLIP_BASES); Err: GATK would throw.
-fn clip_by_ref(r: &WRead, ref_start: i64, ref_stop: i64) -> Result<WRead, String> {
-    if r.len() == 0 { return Ok(r.clone()); }
+fn clip_by_ref(r: WRead, ref_start: i64, ref_stop: i64) -> Result<WRead, String> {
+    if r.len() == 0 { return Ok(r); }
     let (start, stop);
     if ref_start < 0 {
         start = 0;
@@ -302,7 +310,7 @@ fn clip_by_ref(r: &WRead, ref_start: i64, ref_stop: i64) -> Result<WRead, String
         start = read_index_for_ref(r.soft_start(), &r.cigar, ref_start).map(|x| x.0).unwrap_or(-1);
         stop = r.len() as i64 - 1;
     }
-    if start == -1 || stop == -1 { return Ok(r.clone()); }
+    if start == -1 || stop == -1 { return Ok(r); }
     let l = r.len() as i64;
     if start < 0 || stop > l - 1 || start > stop || (start > 0 && stop < l - 1) {
         return Err(format!("{}: bad clip {}-{} (GATK throws)", String::from_utf8_lossy(&r.name), start, stop));
@@ -310,21 +318,22 @@ fn clip_by_ref(r: &WRead, ref_start: i64, ref_stop: i64) -> Result<WRead, String
     Ok(clip_read(r, &[(start, stop)]))
 }
 
-fn hard_clip_both_ends(r: &WRead, left: i64, right: i64) -> Result<WRead, String> {
+fn hard_clip_both_ends(r: WRead, left: i64, right: i64) -> Result<WRead, String> {
     if r.len() == 0 || left == right { return Ok(r.empty()); }
     let lt = clip_by_ref(r, right, -1)?;
-    if left > lt.gend() { return Ok(r.empty()); }
-    clip_by_ref(&lt, -1, left)
+    // (GATK empties the unclipped read here; the right clip kept its start, and empty reads are dropped)
+    if left > lt.gend() { return Ok(lt.empty()); }
+    clip_by_ref(lt, -1, left)
 }
 
 /// ReadClipper.hardClipToRegion
-fn hard_clip_to_region(r: &WRead, s: i64, e: i64) -> Result<WRead, String> {
+fn hard_clip_to_region(r: WRead, s: i64, e: i64) -> Result<WRead, String> {
     let (a, b) = (r.gstart(), r.gend());
     if a <= e && b >= s {
         if a < s && b > e { hard_clip_both_ends(r, s - 1, e + 1) }
         else if a < s { clip_by_ref(r, -1, s - 1) }
         else if b > e { clip_by_ref(r, e + 1, -1) }
-        else { Ok(r.clone()) }
+        else { Ok(r) }
     } else {
         Ok(r.empty())
     }
@@ -344,8 +353,8 @@ fn adaptor_boundary(r: &WRead) -> Option<i64> {
     Some(if r.reverse() { r.mate_start() - 1 } else { r.gstart() + (r.isize as i64).abs() })
 }
 
-fn hard_clip_adaptor(r: &WRead) -> Result<WRead, String> {
-    match adaptor_boundary(r) {
+fn hard_clip_adaptor(r: WRead) -> Result<WRead, String> {
+    match adaptor_boundary(&r) {
         Some(b) if b >= r.gstart() && b <= r.gend() => {
             if r.reverse() { clip_by_ref(r, -1, b) } else { clip_by_ref(r, b, -1) }
         }
@@ -400,18 +409,20 @@ fn adjust_overlap(reads: &mut [WRead], left: usize, right: usize, half: i32) {
 }
 
 /// finalizeRegion (as configured above) on the region's reads, then the given filterNonPassingReads.
-pub fn finalize(reads: Vec<WRead>, pad_s: i64, pad_e: i64, k: &RcConsts, min_mq: i32) -> Result<Vec<WRead>, String> {
+/// min_mq None: finalizeRegion only (an active region; HaplotypeCallerEngine filters later).
+pub fn finalize(reads: Vec<WRead>, pad_s: i64, pad_e: i64, k: &RcConsts, min_mq: Option<i32>) -> Result<Vec<WRead>, String> {
     let mut out = Vec::with_capacity(reads.len());
     for orig in reads {
-        let t = hard_clip_soft_clipped(&orig);
-        let r = hard_clip_low_qual_ends(&t, k.min_tail_qual);
+        let t = hard_clip_soft_clipped(orig);
+        let r = hard_clip_low_qual_ends(t, k.min_tail_qual);
         // HardClipAndPossiblyAddToCollection
         if !(r.gstart() <= r.gend() && !r.unmapped) { continue; }
-        let a = hard_clip_adaptor(&r)?;
+        let a = hard_clip_adaptor(r)?;
         let cigar_read_len: u64 = a.cigar.iter().filter(|e| consumes_read(e.0)).map(|e| e.1 as u64).sum();
         if a.len() == 0 || cigar_read_len == 0 { continue; }
-        let b = hard_clip_to_region(&a, pad_s, pad_e)?;
-        if b.gstart() <= b.gend() && b.len() > 0 && a.gstart() <= pad_e && pad_s <= a.gend() {
+        let (a_s, a_e) = (a.gstart(), a.gend());
+        let b = hard_clip_to_region(a, pad_s, pad_e)?;
+        if b.gstart() <= b.gend() && b.len() > 0 && a_s <= pad_e && pad_s <= a_e {
             out.push(b);
         }
     }
@@ -430,6 +441,7 @@ pub fn finalize(reads: Vec<WRead>, pad_s: i64, pad_e: i64, k: &RcConsts, min_mq:
         }
         for (j, i) in pairs { adjust_overlap(&mut out, j, i, k.half_pcr_qual); }
     }
+    let Some(min_mq) = min_mq else { return Ok(out) };
     // HaplotypeCallerEngine.filterNonPassingReads (unclippedReadLength: the length less soft clips)
     out.retain(|r| {
         let soft: i64 = r.cigar.iter().filter(|e| e.0 == S).map(|e| e.1 as i64).sum();
@@ -693,4 +705,84 @@ pub fn ref_confidence(reads: &mut [WRead], span_s: i64, span_e: i64, pad_s: i64,
         out.push(rec);
     }
     Ok(())
+}
+
+/// htslib hts_reg2bin(beg, end, 14, 5) (end exclusive).
+fn reg2bin(beg: i64, end: i64) -> u16 {
+    let end = end - 1;
+    let (mut s, mut t) = (14, ((1i64 << 15) - 1) / 7);
+    for l in (1..=5).rev() {
+        if beg >> s == end >> s { return (t + (beg >> s)) as u16; }
+        s += 3;
+        t -= 1 << (3 * l);
+    }
+    0
+}
+
+/// A finalized read as a BAM record: the original record `o` with this read's position, CIGAR, bases
+/// (the original's, from qoff) and qualities, and BI/BD cut to match (ClippingOp.applyHardClipBases).
+/// None: the record has only one of BI and BD (GATK would add the other; not done here).
+pub fn encode_bam(w: &WRead, o: &Rec, out: &mut Vec<u8>) -> Option<()> {
+    let (bi, bd) = (o.aux(b"BI").is_some(), o.aux(b"BD").is_some());
+    if bi != bd { return None; }
+    let n = w.len();
+    let q0 = w.qoff as usize;
+    let at = out.len();
+    out.extend_from_slice(&[0u8; 4]);
+    let ob = o.b;
+    out.extend_from_slice(&ob[4..8]);                                  // tid
+    let pos = (w.start - 1) as i32;
+    out.extend_from_slice(&pos.to_le_bytes());
+    let rl: i64 = w.cigar.iter().filter(|e| consumes_ref(e.0)).map(|e| e.1 as i64).sum();
+    let end = pos as i64 + if rl > 0 { rl } else { 1 };
+    out.push(ob[12]);                                                  // l_qname
+    out.push(w.mapq);
+    out.extend_from_slice(&reg2bin(pos as i64, end).to_le_bytes());
+    out.extend_from_slice(&(w.cigar.len() as u16).to_le_bytes());
+    out.extend_from_slice(&w.flag.to_le_bytes());
+    out.extend_from_slice(&(n as i32).to_le_bytes());
+    out.extend_from_slice(&ob[24..36]);                                // mate tid, mate pos, isize
+    out.extend_from_slice(&ob[36..36 + ob[12] as usize]);              // name + NUL
+    for &(op, l) in &w.cigar { out.extend_from_slice(&((l << 4) | op as u32).to_le_bytes()); }
+    let so = o.seq_off();
+    let nib = |i: usize| { let b = ob[so + i / 2]; if i % 2 == 0 { b >> 4 } else { b & 0xf } };
+    let mut i = 0;
+    while i < n {
+        let hi = nib(q0 + i);
+        let lo = if i + 1 < n { nib(q0 + i + 1) } else { 0 };
+        out.push((hi << 4) | lo);
+        i += 2;
+    }
+    out.extend_from_slice(&w.quals);
+    let full = o.l_seq();
+    let mut p = o.aux_off();
+    while p + 3 <= ob.len() {
+        let (t, ty) = ([ob[p], ob[p + 1]], ob[p + 2]);
+        let v = p + 3;
+        let len = match ty {
+            b'A' | b'c' | b'C' => 1,
+            b's' | b'S' => 2,
+            b'i' | b'I' | b'f' => 4,
+            b'Z' | b'H' => ob[v..].iter().position(|&c| c == 0)? + 1,
+            b'B' => {
+                let sub = ob[v];
+                let cnt = u32::from_le_bytes([ob[v + 1], ob[v + 2], ob[v + 3], ob[v + 4]]) as usize;
+                let wd = match sub { b'c' | b'C' => 1, b's' | b'S' => 2, _ => 4 };
+                5 + cnt * wd
+            }
+            _ => return None,
+        };
+        if (t == *b"BI" || t == *b"BD") && ty == b'Z' && (q0 != 0 || n != full) {
+            if len - 1 != full { return None; }
+            out.extend_from_slice(&ob[p..v]);
+            out.extend_from_slice(&ob[v + q0..v + q0 + n]);
+            out.push(0);
+        } else {
+            out.extend_from_slice(&ob[p..v + len]);
+        }
+        p = v + len;
+    }
+    let bs = (out.len() - at - 4) as i32;
+    out[at..at + 4].copy_from_slice(&bs.to_le_bytes());
+    Some(())
 }

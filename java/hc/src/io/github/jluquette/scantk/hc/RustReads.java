@@ -36,6 +36,7 @@ public final class RustReads implements ReadsDataSource {
     private static native int[] nNextRegion(long h, int k);
     private static native int[] nLeanNext(long h, int k, int low);
     private static native byte[] nLeanReads(long h);
+    private static native byte[] nLeanFinal(long h);
     private static native long[] nReach(long h, boolean set, long a, long b);
     private static native void nSetRcConsts(long h, double[] d, int[] b, byte[] t);
     private static native int nLikInit(int[] ints, byte[] cache);
@@ -269,6 +270,25 @@ public final class RustReads implements ReadsDataSource {
             throw new IllegalStateException("scantk.rustReads: leanReads after close");
         }
         final byte[] b = nLeanReads(h());
+        final List<GATKRead> out = new java.util.ArrayList<>();
+        final BAMRecordCodec codec = new BAMRecordCodec(header);
+        codec.setInputStream(new ByteArrayInputStream(b));
+        for (SAMRecord r; (r = codec.decode()) != null; ) {
+            r.setValidationStringency(ValidationStringency.SILENT);
+            out.add(new SAMRecordToGATKReadAdapter(r));
+        }
+        return out;
+    }
+
+    /** Lean mode: the last active region's reads after GATK's finalizeRegion; null: finalize in Java. */
+    public synchronized List<GATKRead> leanFinal() {
+        if (handle == 0) {
+            throw new IllegalStateException("scantk.rustReads: leanFinal after close");
+        }
+        final byte[] b = nLeanFinal(h());
+        if (b == null) {
+            return null;
+        }
         final List<GATKRead> out = new java.util.ArrayList<>();
         final BAMRecordCodec codec = new BAMRecordCodec(header);
         codec.setInputStream(new ByteArrayInputStream(b));

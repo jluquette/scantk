@@ -48,6 +48,7 @@ pub struct Source {
     lean_hi: Vec<u32>,            // lean mode: the last active region's reads and lower-MAPQ reads
     lean_lo: Vec<u32>,
     lean_bytes: Vec<u8>,
+    lean_span: (i64, i64),        // lean mode: the last active region's padded span
     reach_at: [i64; 2],           // unit cut bookkeeping: padStart of the unit and of the next (0: none)
     times: [f64; 6],              // SCANTK_RS_TIMES: seconds in pull, regions (activity), reference model, read handoff; of the reference model: finalize, ref_confidence
     reach: [i64; 2],              // max end of raw reads starting before reach_at[0]; of those also reaching reach_at[1]
@@ -245,7 +246,7 @@ pub extern "C" fn rs_open(path: *const c_char, refp: *const c_char) -> *mut Sour
     let fai = unsafe { sk_fai_load(refp) };
     Box::into_raw(Box::new(Source { c, contig_len, branches: Vec::new(), pileups: Vec::new(), consts: None, rc: None,
         fai, rargs: None, makers: Vec::new(), ended: false, region_out: Vec::new(),
-        lean_hi: Vec::new(), lean_lo: Vec::new(), lean_bytes: Vec::new(), reach_at: [0, 0], reach: [0, 0], times: [0.0; 6],
+        lean_hi: Vec::new(), lean_lo: Vec::new(), lean_bytes: Vec::new(), lean_span: (0, 0), reach_at: [0, 0], reach: [0, 0], times: [0.0; 6],
         store: Store::new(), store_off: Seq::new(), n: 0, lean: false, low_branch: None, compacted: 0, peak_held: 0, error: None }))
 }
 
@@ -354,12 +355,12 @@ pub extern "C" fn rs_refconf(s: *mut Source, hi: *const i32, nh: c_int, lo: *con
     };
     let run = || -> Result<(Vec<RefRec>, Option<Vec<RefRec>>), String> {
         let hi = unsafe { std::slice::from_raw_parts(hi, nh as usize) };
-        let mut reads = finalize(load(hi), pad_s, pad_e, k, k.mq_threshold)?;
+        let mut reads = finalize(load(hi), pad_s, pad_e, k, Some(k.mq_threshold))?;
         let mut recs = Vec::with_capacity(n);
         ref_confidence(&mut reads, span_s, span_e, pad_s, refb, c, k, true, &mut recs)?;
         let low = if nl >= 0 {
             let lo = unsafe { std::slice::from_raw_parts(lo, nl as usize) };
-            let mut reads = finalize(load(lo), pad_s, pad_e, k, k.low_scoring_min)?;
+            let mut reads = finalize(load(lo), pad_s, pad_e, k, Some(k.low_scoring_min))?;
             let mut l = Vec::with_capacity(n);
             ref_confidence(&mut reads, span_s, span_e, pad_s, refb, c, k, false, &mut l)?;
             Some(l)
@@ -530,6 +531,7 @@ pub extern "C" fn rs_lean_next(s: *mut Source, k: c_int, low: c_int, out: *mut *
         if r.active {
             s.lean_hi = hi;
             s.lean_lo = lo.unwrap_or_default();
+            s.lean_span = (r.ps, r.pe);
             s.times[1] += t1.elapsed().as_secs_f64();
             return Ok(());
         }
@@ -541,7 +543,7 @@ pub extern "C" fn rs_lean_next(s: *mut Source, k: c_int, low: c_int, out: *mut *
         };
         let n = (r.e - r.s + 1) as usize;
         let ta = std::time::Instant::now();
-        let mut reads = finalize(load(&hi), r.ps, r.pe, kc, kc.mq_threshold)?;
+        let mut reads = finalize(load(&hi), r.ps, r.pe, kc, Some(kc.mq_threshold))?;
         let tb = std::time::Instant::now();
         let mut recs: Vec<RefRec> = Vec::with_capacity(n);
         ref_confidence(&mut reads, r.s, r.e, r.ps, &refb, c, kc, true, &mut recs)?;
@@ -550,7 +552,7 @@ pub extern "C" fn rs_lean_next(s: *mut Source, k: c_int, low: c_int, out: *mut *
         let mut tl = [0.0f64; 2];
         if let Some(lo) = &lo {
             let t0 = std::time::Instant::now();
-            let mut lr = finalize(load(lo), r.ps, r.pe, kc, kc.low_scoring_min)?;
+            let mut lr = finalize(load(lo), r.ps, r.pe, kc, Some(kc.low_scoring_min))?;
             let t1 = std::time::Instant::now();
             ref_confidence(&mut lr, r.s, r.e, r.ps, &refb, c, kc, false, &mut lrecs)?;
             tl = [(t1 - t0).as_secs_f64(), t1.elapsed().as_secs_f64()];
@@ -583,6 +585,35 @@ pub extern "C" fn rs_lean_reads(s: *mut Source, out: *mut *const u8, len: *mut u
     }
     unsafe { *out = s.lean_bytes.as_ptr(); *len = s.lean_bytes.len(); }
     s.times[3] += t0.elapsed().as_secs_f64();
+}
+
+/// Lean mode: the last active region's reads after GATK's finalizeRegion (AssemblyBasedCallerUtils, as
+/// configured for the reference model; no hard-clipped pileup reads), BAM-encoded and concatenated.
+/// Returns the count, -1 when not done here (the caller finalizes), -2 on error.
+#[no_mangle]
+pub extern "C" fn rs_lean_final(s: *mut Source, out: *mut *const u8, len: *mut usize) -> c_int {
+    let s = unsafe { &mut *s };
+    let t0 = std::time::Instant::now();
+    let run = |s: &mut Source| -> Result<c_int, String> {
+        let Some(kc) = &s.rc else { return Err("no reference-model constants".into()) };
+        let reads: Vec<WRead> = s.lean_hi.iter().enumerate().map(|(j, &i)| {
+            let mut w = WRead::from_rec(&Rec::at(&s.store[s.store_off[i as usize] as usize..]).0);
+            w.src = j as u32;
+            w
+        }).collect();
+        let fin = finalize(reads, s.lean_span.0, s.lean_span.1, kc, None)?;
+        s.lean_bytes.clear();
+        for w in &fin {
+            let o = s.store_off[s.lean_hi[w.src as usize] as usize] as usize;
+            let (r, _) = Rec::at(&s.store[o..]);
+            if crate::refconf::encode_bam(w, &r, &mut s.lean_bytes).is_none() { return Ok(-1); }
+        }
+        Ok(fin.len() as c_int)
+    };
+    let n = match run(s) { Ok(n) => n, Err(e) => { s.error.get_or_insert(e); -2 } };
+    unsafe { *out = s.lean_bytes.as_ptr(); *len = s.lean_bytes.len(); }
+    s.times[3] += t0.elapsed().as_secs_f64();
+    n
 }
 
 /// Unit cut bookkeeping: the unit's padStart and the next unit's (0: none); reach -> [reach, next reach].

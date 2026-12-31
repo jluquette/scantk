@@ -27,6 +27,8 @@ final class LeanRegions implements Iterator<AssemblyRegion> {
     /** The last region's records (inactive; rs_lean_next's layout) and lower-MAPQ reads (active). */
     int[] lastRecs;
     List<GATKRead> lastLow;
+    /** The last active region's reads after finalizeRegion in Rust (ScantkRustFinalize; null: none). */
+    List<GATKRead> lastFinal;
 
     LeanRegions(final RustReads rr, final int k, final int low, final SAMFileHeader header, final String contig,
                 final ScantkHC.Unit unit) {
@@ -58,6 +60,7 @@ final class LeanRegions implements Iterator<AssemblyRegion> {
                 new SimpleInterval(contig, x[4], x[5]), active, header);
         lastRecs = null;
         lastLow = null;
+        lastFinal = null;
         if (active) {
             final List<GATKRead> reads = rr.leanReads();
             final int nHi = x[6];
@@ -65,6 +68,10 @@ final class LeanRegions implements Iterator<AssemblyRegion> {
                 r.add(reads.get(i));
             }
             lastLow = x[7] >= 0 ? new java.util.ArrayList<>(reads.subList(nHi, reads.size())) : null;
+            if (ScantkRustFinalize.MODE != 0
+                    && !org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkPairs.ON) {
+                lastFinal = rr.leanFinal();
+            }
         } else {
             lastRecs = x;
         }

@@ -1931,6 +1931,10 @@ public final class ScantkHC extends AssemblyRegionWalker {
                     org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkLowMq.begin(b.ctx, lowConfig,
                             leanRegions.lastLow, region);
                 }
+                if (leanRegions != null && region.isActive() && ScantkRustFinalize.MODE != 0 && !activityOnly
+                        && !org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkPairs.ON) {
+                    ScantkRustFinalize.apply(region, leanRegions.lastFinal, hcArgs, getHeaderForReads());
+                }
                 try {
                     calls = activityOnly ? java.util.Collections.emptyList()
                             : leanRegions != null && !region.isActive() ? leanRecords(region, leanRegions.lastRecs)

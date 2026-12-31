@@ -2738,3 +2738,10 @@ region assembly (AssemblyRegionIterator's read cache) is a separate later step.
 - Vendored GKL 0.9.1's PairHMM (c/gkl_pairhmm) and ported modifyReadQualities to Rust (lik.rs);
   -Dscantk.rustLik=check|use. 14.4 M likelihoods bit-identical on PTA/MDA/Lodato 10 Mb, GVCFs identical,
   CPU -4%. Off by default, like rustAsm and rustRefConf (flip all three together once stage 3 is done).
+
+## 2026-12-31: stage 3 piece B, finalizeRegion in Rust (Joe away)
+
+- Active regions' finalizeRegion now in Rust in lean mode (-Dscantk.rustFinalize=check|use): reads
+  BAM-encoded from the original records (all tags kept; BI/BD cut), region marked finalized. 3.36 M
+  reads equal to GATK's on PTA/MDA/Lodato 10 Mb, GVCFs identical. GATK's unused hard-clipped pileup
+  read list is not built. Clipping in Rust moves instead of cloning. CPU -3 to -4.5%.

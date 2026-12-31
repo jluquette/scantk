@@ -327,3 +327,32 @@ numbers), so stage 3 removes the Java around it.
   to GATK's bit for bit (and the HMM qualities); every GVCF identical.
 - CPU side by side (rustAsm=use, rustRefConf=use in both): PTA 191.5 -> 182.8 (-4.5%), Lodato
   128.4 -> 123.7 (-3.6%).
+
+## Stage 3, piece B: active-region finalizeRegion in Rust (2026-12-31, Joe away)
+
+GATK's finalizeRegion (AssemblyBasedCallerUtils: hard-clip soft clips, low-quality ends, adaptor, the
+padded region; sort; overlapping-mate quality fix) was 17% of Java samples, mostly ReadClipper. Rust
+already did the same steps for inactive regions (refconf.rs finalize), so lean mode now does them for
+active regions too:
+- rs_lean_final (source.rs): finalize without the MAPQ/length filter (the engine's
+  filterNonPassingReads runs later), then each read BAM-encoded from its original record with the new
+  position, CIGAR, bases (the original's 4-bit codes from WRead.qoff, the left clip) and qualities;
+  every tag kept as is except BI/BD, cut to the clipped bases as ClippingOp does. A record with only one
+  of BI/BD returns -1 and Java finalizes (GATK would add the missing one); never seen.
+- Java (ScantkRustFinalize, -Dscantk.rustFinalize=check|use): use clears the region's reads, adds
+  Rust's and sets region.setFinalized(true), so GATK's finalizeRegion returns at once. Off with
+  ScantkPairs (it copies the raw reads) and when Rust's list is empty but the raw list is not
+  (callRegion's region.size() == 0 test would differ); javaFallback counts those (0 so far).
+- Rust does not build GATK's second, "hard-clipped pileup" read list (trackHardclippedReads=true in
+  assembleReads): only pileup detection reads it, and that is off. This halves the clipping work.
+- Check, 22:20-30 Mb: every finalized read (name, flags, position, CIGAR, mate, bases, qualities, all
+  tags) equal to GATK's: PTA C2 18,744 regions / 1,395,069 reads, MDA C2 14,776 / 912,112, 4643_neuron1
+  13,920 / 1,056,275. Every GVCF identical.
+- Also: the Rust clipping functions now move reads instead of cloning them at each step (up to four
+  copies of name, CIGAR, bases and qualities per read). Rust finalize for inactive regions 6.06 -> 3.96 s
+  (PTA), the active-region handoff 2.87 -> 2.07 s. Output identical.
+- CPU (user+sys) with rustAsm, rustRefConf, rustLik all =use: PTA 186.2 -> 180.6 (-3.0%), Lodato
+  126.4 -> 120.7 (-4.5%).
+- Tried and dropped: a longer feature-query lookahead for dbSNP (the rsID lookup showed as ~7% of Java
+  samples, mostly tabix queries on cache misses). 10 kb and 50 kb vs GATK's 1 kb, output identical, CPU
+  unchanged within noise (PTA 180.7 / 186.5 / 181.8 s, Lodato 119.6 / 119.5 / 119.5 s). Not kept.

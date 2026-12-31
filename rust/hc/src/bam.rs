@@ -59,7 +59,7 @@ impl<'a> Rec<'a> {
             ((v & 0xf) as u8, v >> 4)
         })
     }
-    fn seq_off(&self) -> usize { self.cigar_off() + 4 * self.n_cigar() }
+    pub fn seq_off(&self) -> usize { self.cigar_off() + 4 * self.n_cigar() }
     fn qual_off(&self) -> usize { self.seq_off() + (self.l_seq() + 1) / 2 }
     pub fn qual(&self) -> &'a [u8] { &self.b[self.qual_off()..self.qual_off() + self.l_seq()] }
     /// The base at read offset i, as htsjdk decodes it ("=ACMGRSVTWYHKDBN").
@@ -68,7 +68,7 @@ impl<'a> Rec<'a> {
         let code = if i % 2 == 0 { b >> 4 } else { b & 0xf };
         b"=ACMGRSVTWYHKDBN"[code as usize]
     }
-    fn aux_off(&self) -> usize { self.qual_off() + self.l_seq() }
+    pub fn aux_off(&self) -> usize { self.qual_off() + self.l_seq() }
     /// A tag's type and value bytes (for Z/H: up to and without the NUL).
     pub fn aux(&self, tag: &[u8; 2]) -> Option<(u8, &'a [u8])> {
         let b = self.b;
