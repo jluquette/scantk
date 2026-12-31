@@ -458,6 +458,16 @@ takes the whole stretch (about 50 s) while the rest fill the in-flight limit. Wi
 (22:16050001-51304566): 32 threads 37.8 s (16 GB) / 50.9 s (8 GB), 16 threads 51.8 s. The effect is
 limited to runs whose first unit is a long N stretch (acrocentric chromosomes run alone).
 
+Without the N stretch, single thread 590 s; all three threaded runs identical (35,254,566 records):
+32 threads 15.6x (16 GB heap; 11.6x with 8 GB), 16 threads 11.4x.
+
+Read-free bases cost about 3 us each (one thread, 10 Mb of N, `--bulk`: 31 s wall, 43 CPU s). JFR shares:
+scantk's MAPQ 1 pass rebuilding every reference record to add AD_MMQ1/DP_MMQ1 (ScantkLowMq.addRef)
+~20%; GATK activity ~17%; dbSNP tabix lookups ~15%; reference-confidence model and record building
+~15-20%; interval iteration ~5%; scantk random-state snapshots ~4%; VCF encoding and BGZF <1%. On
+chr22 that floor is ~105 s of 590 s; the scantk share is 2-3% of a real run. Left for the one-output
+MMQ1 change and the Rust hc.
+
 Default heap (bin/scantk, hc only, if --java-options gives no -Xmx): max(3 GB, 1 GB + 0.5 GB per
 thread). Memory also grows with sequencing depth, so unusually deep CRAMs (some Lodato cells) may
 need more; a stopgap until the Rust hc.
