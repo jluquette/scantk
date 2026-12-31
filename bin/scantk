@@ -129,6 +129,8 @@ run_java() {  # run_java <main class> <tool> args...
     if [ "${SCANTK_RUST_READS:-}" = 1 ] && [ "$tool" = ScantkHC ]; then
         [ -x "$ROOT/build/scantk-hc-rs" ] || die "SCANTK_RUST_READS=1: build/scantk-hc-rs not built (make build/scantk-hc-rs)"
         launch=("$ROOT/build/scantk-hc-rs" java -Dscantk.rustReads=true)
+        # SCANTK_RUST_LEAN=1 (tests only): Rust also builds the regions and the inactive regions' records
+        [ "${SCANTK_RUST_LEAN:-}" = 1 ] && launch+=(-Dscantk.rustLean=true)
     fi
     exec "${launch[@]}" \
         $native \

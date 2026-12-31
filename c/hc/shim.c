@@ -266,6 +266,9 @@ extern int rs_activity(rs_source *s, int k, int64_t p, uint8_t ref, double *out)
 extern void rs_set_region_args(rs_source *s, const int *b, double threshold, const double *kernel, int nk);
 extern int rs_shard(rs_source *s, const char *contig, const int64_t *ivs, int niv, const int64_t *forced, int nf);
 extern int rs_next_region(rs_source *s, int k, const int32_t **out);
+extern int rs_lean_next(rs_source *s, int k, int low, const int32_t **out);
+extern void rs_lean_reads(rs_source *s, const uint8_t **out, size_t *len);
+extern void rs_reach(rs_source *s, int set, int64_t a, int64_t b, int64_t *out);
 extern void rs_set_rc_consts(rs_source *s, const double *d, int nd, const int *b, const uint8_t *t);
 extern int rs_refconf(rs_source *s, const int32_t *hi, int nh, const int32_t *lo, int nl, int64_t span_s, int64_t span_e,
                       int64_t pad_s, int64_t pad_e, const uint8_t *ref, int nref, int32_t *out);
@@ -409,6 +412,43 @@ static jintArray JNICALL rr_next_region(JNIEnv *env, jclass c, jlong h, jint k) 
     return a;
 }
 
+/* Lean mode: branch k's next region (see source.rs rs_lean_next). */
+static jintArray JNICALL rr_lean_next(JNIEnv *env, jclass c, jlong h, jint k, jint low) {
+    (void) c;
+    rs_source *r = (rs_source *) (intptr_t) h;
+    const int32_t *p;
+    int n = rs_lean_next(r, k, low, &p);
+    if (n < 0) {
+        const char *e = rs_error(r);
+        throw_ise(env, e ? e : "rs_lean_next failed");
+        return NULL;
+    }
+    jintArray a = (*env)->NewIntArray(env, n);
+    if (a) (*env)->SetIntArrayRegion(env, a, 0, n, (const jint *) p);
+    return a;
+}
+
+/* Lean mode: the last active region's reads (BAM-encoded). */
+static jbyteArray JNICALL rr_lean_reads(JNIEnv *env, jclass c, jlong h) {
+    (void) c;
+    const uint8_t *p;
+    size_t len;
+    rs_lean_reads((rs_source *) (intptr_t) h, &p, &len);
+    jbyteArray a = (*env)->NewByteArray(env, (jsize) len);
+    if (a && len) (*env)->SetByteArrayRegion(env, a, 0, (jsize) len, (const jbyte *) p);
+    return a;
+}
+
+/* Unit cut bookkeeping: set (a, b) or get [reach, next reach]. */
+static jlongArray JNICALL rr_reach(JNIEnv *env, jclass c, jlong h, jboolean set, jlong a, jlong b) {
+    (void) c;
+    int64_t o[2] = {0, 0};
+    rs_reach((rs_source *) (intptr_t) h, set ? 1 : 0, a, b, o);
+    jlongArray x = (*env)->NewLongArray(env, 2);
+    if (x) (*env)->SetLongArrayRegion(env, x, 0, 2, (const jlong *) o);
+    return x;
+}
+
 /* Piece D constants: d = indel GL vectors, b = 8 ints, t = 65536 intersect flags (see source.rs). */
 static void JNICALL rr_set_rc_consts(JNIEnv *env, jclass c, jlong h, jdoubleArray d, jintArray b, jbyteArray t) {
     (void) c;
@@ -480,6 +520,9 @@ int sk_jvm_register_reads(void) {
         {"nSetRegionArgs", "(J[ID[D)V", (void *) rr_set_region_args},
         {"nShard", "(JLjava/lang/String;[J[J)I", (void *) rr_shard},
         {"nNextRegion", "(JI)[I", (void *) rr_next_region},
+        {"nLeanNext", "(JII)[I", (void *) rr_lean_next},
+        {"nLeanReads", "(J)[B", (void *) rr_lean_reads},
+        {"nReach", "(JZJJ)[J", (void *) rr_reach},
         {"nSetRcConsts", "(J[D[I[B)V", (void *) rr_set_rc_consts},
         {"nRefConf", "(J[I[IIIII[B[I)I", (void *) rr_refconf},
         {"nClose", "(J)V", (void *) rr_close},

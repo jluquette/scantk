@@ -5,7 +5,7 @@ use crate::activity::{Consts, Pileup};
 use crate::bam::{hc_standard_filters, java_hash, Rec};
 use crate::downsample::Positional;
 use crate::refconf::{finalize, ref_confidence, RcConsts, RefRec, WRead};
-use crate::regions::{Maker, RegionArgs};
+use crate::regions::{Maker, Region, RegionArgs, Step};
 use std::os::raw::{c_char, c_int, c_void};
 
 extern "C" {
@@ -44,6 +44,11 @@ pub struct Source {
     makers: Vec<Option<Maker>>,   // per branch, for the current shard
     ended: bool,                  // the current query has no more reads
     region_out: Vec<i32>,
+    lean_hi: Vec<u32>,            // lean mode: the last active region's reads and lower-MAPQ reads
+    lean_lo: Vec<u32>,
+    lean_bytes: Vec<u8>,
+    reach_at: [i64; 2],           // unit cut bookkeeping: padStart of the unit and of the next (0: none)
+    reach: [i64; 2],              // max end of raw reads starting before reach_at[0]; of those also reaching reach_at[1]
     store: Vec<u8>,         // records kept by some branch's filters in this query (BAM-encoded)
     store_off: Vec<u32>,    // per query index: offset in store (u32::MAX: not stored)
     n: u32,                 // records handed out in this query
@@ -55,6 +60,8 @@ impl Source {
         self.n = 0;
         self.ended = false;
         self.makers.clear();
+        self.reach_at = [0, 0];
+        self.reach = [0, 0];
         self.store.clear();
         self.store_off.clear();
         self.pileups = self.branches.iter().map(|_| Pileup::new()).collect();
@@ -72,6 +79,16 @@ impl Source {
             let idx = self.n;
             self.n += 1;
             self.store_off.push(u32::MAX);
+            if self.reach_at[0] > 0 || self.reach_at[1] > 0 {
+                // ScantkHC's Unit.reach / nextReach, over the raw reads (GATKRead getStart/getEnd: 0 when unmapped)
+                let mapped = r.flag() & 0x4 == 0 && r.tid() >= 0 && r.pos() >= 0;
+                let (st, en) = if mapped {
+                    let rl: i64 = r.cigar().filter(|e| matches!(e.0, 0 | 2 | 3 | 7 | 8)).map(|e| e.1 as i64).sum();
+                    (r.start(), r.start() + rl - 1)
+                } else { (0, 0) };
+                if self.reach_at[0] > 0 && st < self.reach_at[0] { self.reach[0] = self.reach[0].max(en); }
+                if self.reach_at[1] > 0 && st < self.reach_at[1] && en >= self.reach_at[1] { self.reach[1] = self.reach[1].max(en); }
+            }
             if self.branches.is_empty() { continue; }
             let mq = r.mapq();
             let mut pass: Option<bool> = None;
@@ -102,6 +119,50 @@ impl Source {
     }
 }
 
+impl Source {
+    /// Lean mode: the next batch of the query into the branches (false at the end).
+    fn pull(&mut self) -> Result<bool, String> {
+        if self.ended { return Ok(false); }
+        let mut p: *const u8 = std::ptr::null();
+        let mut len = 0usize;
+        let n = unsafe { sk_reads_batch(self.c, 4 << 20, &mut p, &mut len) };
+        if n < 0 { return Err("htslib read error".into()); }
+        if n == 0 {
+            self.end();
+            self.ended = true;
+            return Ok(false);
+        }
+        let b = unsafe { std::slice::from_raw_parts(p, len) }.to_vec();
+        self.see(&b);
+        if let Some(e) = &self.error { return Err(e.clone()); }
+        Ok(true)
+    }
+
+    /// Branch k's next region, pulling reads in lean mode.
+    fn next_region(&mut self, k: usize, lean: bool) -> Result<Option<(Region, Vec<u32>)>, String> {
+        loop {
+            let (Some(c), Some(a)) = (&self.consts, &self.rargs) else { return Err("no constants or region settings".into()) };
+            let Some(Some(m)) = self.makers.get_mut(k) else { return Err("no shard".into()) };
+            let kept: &[u32] = match &self.branches[k].ds { Some(d) => &d.out, None => &self.branches[k].kept };
+            let offs = &self.store_off;
+            let off = |i: u32| offs[i as usize] as usize;
+            match m.next(a, kept, self.ended, &self.store, &off, c, self.fai)? {
+                Step::Region(r) => {
+                    let reads = m.window.reads(r.ps, r.pe, kept, &self.store, &off);
+                    return Ok(Some((r, reads)));
+                }
+                Step::End => return Ok(None),
+                Step::NeedMore => {
+                    if !lean {
+                        return Err(format!("region maker (branch {}): the branch's reads do not reach the next position yet", k));
+                    }
+                    self.pull()?;
+                }
+            }
+        }
+    }
+}
+
 impl Positional {
     fn new_like(d: &Positional) -> Positional { Positional::new(d.target()) }
 }
@@ -115,6 +176,7 @@ pub extern "C" fn rs_open(path: *const c_char, refp: *const c_char) -> *mut Sour
     let fai = unsafe { sk_fai_load(refp) };
     Box::into_raw(Box::new(Source { c, contig_len, branches: Vec::new(), pileups: Vec::new(), consts: None, rc: None,
         fai, rargs: None, makers: Vec::new(), ended: false, region_out: Vec::new(),
+        lean_hi: Vec::new(), lean_lo: Vec::new(), lean_bytes: Vec::new(), reach_at: [0, 0], reach: [0, 0],
         store: Vec::new(), store_off: Vec::new(), n: 0, error: None }))
 }
 
@@ -292,19 +354,12 @@ pub extern "C" fn rs_shard(s: *mut Source, contig: *const c_char, ivs: *const i6
 }
 
 /// Branch k's next assembly region: out -> [1, start, end, active, padded start, padded end, n, n read
-/// indices] or [0] at the end. Returns the length, or -1 / -2 (rs_error).
+/// indices] or [0] at the end. Returns the length, or -2 (rs_error).
 #[no_mangle]
 pub extern "C" fn rs_next_region(s: *mut Source, k: c_int, out: *mut *const i32) -> c_int {
     let s = unsafe { &mut *s };
-    let k = k as usize;
-    let (Some(c), Some(a)) = (&s.consts, &s.rargs) else { return -1 };
-    let Some(Some(m)) = s.makers.get_mut(k) else { return -1 };
-    let kept: &[u32] = match &s.branches[k].ds { Some(d) => &d.out, None => &s.branches[k].kept };
-    let offs = &s.store_off;
-    let off = |i: u32| offs[i as usize] as usize;
-    match m.next(a, kept, s.ended, &s.store, &off, c, s.fai) {
-        Ok(Some(r)) => {
-            let reads = m.reads(r.ps, r.pe, kept, &s.store, &off);
+    match s.next_region(k as usize, false) {
+        Ok(Some((r, reads))) => {
             s.region_out.clear();
             s.region_out.extend_from_slice(&[1, r.s as i32, r.e as i32, r.active as i32, r.ps as i32, r.pe as i32,
                 reads.len() as i32]);
@@ -315,6 +370,89 @@ pub extern "C" fn rs_next_region(s: *mut Source, k: c_int, out: *mut *const i32)
     }
     unsafe { *out = s.region_out.as_ptr(); }
     s.region_out.len() as c_int
+}
+
+/// Lean mode: branch k's next region with Rust doing the reading. low: the lower-MAPQ branch (-1: none).
+/// out -> [1, start, end, active, padded start, padded end, n reads, n lower-MAPQ reads, records] or [0];
+/// records (inactive regions only): 10 ints per span position (AD ref, AD non-ref, DP, GQ, PL x3,
+/// lower-MAPQ AD x2, reference base). An active region's reads: rs_lean_reads. Returns the length or -2.
+#[no_mangle]
+pub extern "C" fn rs_lean_next(s: *mut Source, k: c_int, low: c_int, out: *mut *const i32) -> c_int {
+    let s = unsafe { &mut *s };
+    let run = |s: &mut Source| -> Result<(), String> {
+        s.region_out.clear();
+        let Some((r, hi)) = s.next_region(k as usize, true)? else { s.region_out.push(0); return Ok(()) };
+        let lo: Option<Vec<u32>> = if low >= 0 {
+            // the lower-MAPQ branch must be settled through the padded end too (as LowReads.overlapping pulls)
+            loop {
+                let kept: &[u32] = match &s.branches[low as usize].ds { Some(d) => &d.out, None => &s.branches[low as usize].kept };
+                let last = kept.last().map(|&i| Rec::at(&s.store[s.store_off[i as usize] as usize..]).0.start()).unwrap_or(0);
+                if s.ended || last > r.pe { break; }
+                s.pull()?;
+            }
+            let kept: &[u32] = match &s.branches[low as usize].ds { Some(d) => &d.out, None => &s.branches[low as usize].kept };
+            let offs = &s.store_off;
+            let off = |i: u32| offs[i as usize] as usize;
+            let m = s.makers[k as usize].as_mut().unwrap();
+            Some(m.low.reads(r.ps, r.pe, kept, &s.store, &off))
+        } else { None };
+        s.region_out.extend_from_slice(&[1, r.s as i32, r.e as i32, r.active as i32, r.ps as i32, r.pe as i32,
+            hi.len() as i32, lo.as_ref().map(|v| v.len() as i32).unwrap_or(-1)]);
+        if r.active {
+            s.lean_hi = hi;
+            s.lean_lo = lo.unwrap_or_default();
+            return Ok(());
+        }
+        let (Some(c), Some(kc)) = (&s.consts, &s.rc) else { return Err("no reference-model constants".into()) };
+        let m = s.makers[k as usize].as_mut().unwrap();
+        let refb = m.ref_cache.get(s.fai, r.ps, r.pe)?.to_vec();
+        let load = |ix: &[u32]| -> Vec<WRead> {
+            ix.iter().map(|&i| WRead::from_rec(&Rec::at(&s.store[s.store_off[i as usize] as usize..]).0)).collect()
+        };
+        let n = (r.e - r.s + 1) as usize;
+        let mut reads = finalize(load(&hi), r.ps, r.pe, kc, kc.mq_threshold)?;
+        let mut recs: Vec<RefRec> = Vec::with_capacity(n);
+        ref_confidence(&mut reads, r.s, r.e, r.ps, &refb, c, kc, true, &mut recs)?;
+        let mut lrecs: Vec<RefRec> = Vec::new();
+        if let Some(lo) = &lo {
+            let mut lr = finalize(load(lo), r.ps, r.pe, kc, kc.low_scoring_min)?;
+            ref_confidence(&mut lr, r.s, r.e, r.ps, &refb, c, kc, false, &mut lrecs)?;
+        }
+        for (i, x) in recs.iter().enumerate() {
+            let (la, lb) = lrecs.get(i).map(|l| (l.ad[0], l.ad[1])).unwrap_or((0, 0));
+            s.region_out.extend_from_slice(&[x.ad[0], x.ad[1], x.dp, x.gq, x.pl[0], x.pl[1], x.pl[2], la, lb,
+                refb[(r.s - r.ps) as usize + i] as i32]);
+        }
+        Ok(())
+    };
+    if let Err(e) = run(s) { s.error.get_or_insert(e); return -2; }
+    unsafe { *out = s.region_out.as_ptr(); }
+    s.region_out.len() as c_int
+}
+
+/// Lean mode: the last active region's reads then its lower-MAPQ reads, BAM-encoded and concatenated.
+#[no_mangle]
+pub extern "C" fn rs_lean_reads(s: *mut Source, out: *mut *const u8, len: *mut usize) {
+    let s = unsafe { &mut *s };
+    s.lean_bytes.clear();
+    for &i in s.lean_hi.iter().chain(s.lean_lo.iter()) {
+        let o = s.store_off[i as usize] as usize;
+        let (r, _) = Rec::at(&s.store[o..]);
+        s.lean_bytes.extend_from_slice(r.b);
+    }
+    unsafe { *out = s.lean_bytes.as_ptr(); *len = s.lean_bytes.len(); }
+}
+
+/// Unit cut bookkeeping: the unit's padStart and the next unit's (0: none); reach -> [reach, next reach].
+#[no_mangle]
+pub extern "C" fn rs_reach(s: *mut Source, set: c_int, a: i64, b: i64, out: *mut i64) {
+    let s = unsafe { &mut *s };
+    if set != 0 {
+        s.reach_at = [a, b];
+        s.reach = [0, 0];
+    } else {
+        unsafe { *out = s.reach[0]; *out.add(1) = s.reach[1]; }
+    }
 }
 
 #[no_mangle]

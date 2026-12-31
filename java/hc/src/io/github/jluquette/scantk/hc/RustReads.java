@@ -34,6 +34,9 @@ public final class RustReads implements ReadsDataSource {
     private static native void nSetRegionArgs(long h, int[] b, double threshold, double[] kernel);
     private static native int nShard(long h, String contig, long[] ivs, long[] forced);
     private static native int[] nNextRegion(long h, int k);
+    private static native int[] nLeanNext(long h, int k, int low);
+    private static native byte[] nLeanReads(long h);
+    private static native long[] nReach(long h, boolean set, long a, long b);
     private static native void nSetRcConsts(long h, double[] d, int[] b, byte[] t);
     private static native int nRefConf(long h, int[] hi, int[] lo, int spanStart, int spanEnd, int padStart, int padEnd,
                                        byte[] ref, int[] out);
@@ -219,6 +222,43 @@ public final class RustReads implements ReadsDataSource {
             throw new IllegalStateException("scantk.rustReads: nextRegion after close");
         }
         return nNextRegion(handle, k);
+    }
+
+    /** Lean mode (scantk.rustLean, tests): Rust reads, builds regions and computes inactive regions' records. */
+    public static final boolean LEAN = ON && Boolean.getBoolean("scantk.rustLean");
+
+    /** Lean mode: branch k's next region (see rust/hc/src/source.rs rs_lean_next); low: -1 for none. */
+    public synchronized int[] leanNext(final int k, final int low) {
+        if (handle == 0) {
+            throw new IllegalStateException("scantk.rustReads: leanNext after close");
+        }
+        return nLeanNext(handle, k, low);
+    }
+
+    /** Lean mode: the last active region's reads then its lower-MAPQ reads (nHi + nLo records). */
+    public synchronized List<GATKRead> leanReads() {
+        if (handle == 0) {
+            throw new IllegalStateException("scantk.rustReads: leanReads after close");
+        }
+        final byte[] b = nLeanReads(handle);
+        final List<GATKRead> out = new java.util.ArrayList<>();
+        final BAMRecordCodec codec = new BAMRecordCodec(header);
+        codec.setInputStream(new ByteArrayInputStream(b));
+        for (SAMRecord r; (r = codec.decode()) != null; ) {
+            r.setValidationStringency(ValidationStringency.SILENT);
+            out.add(new SAMRecordToGATKReadAdapter(r));
+        }
+        return out;
+    }
+
+    /** Unit cut bookkeeping in Rust: set the unit's and the next unit's padStart (0: none). */
+    public synchronized void setReach(final int padStart, final int nextPadStart) {
+        nReach(handle, true, padStart, nextPadStart);
+    }
+
+    /** [reach, next reach] over the raw reads Rust has read so far. */
+    public synchronized long[] reach() {
+        return nReach(handle, false, 0, 0);
     }
 
     /** Piece E checks: regions compared (all equal, or the run stops). */

@@ -95,3 +95,16 @@ Results:
   reference model 13%, region pileups 5%, isActive 5%, MMQ1 reference records 3%, read decoding 2%).
   So stage 1 alone is near the "70% of Java's CPU" target at best; assembly and PairHMM (stages 2-3)
   are where most of the CPU is.
+- E2 lean mode (2026-12-31; SCANTK_RUST_LEAN=1 with SCANTK_RUST_READS=1, tests only): Rust pulls the
+  reads itself, runs the branches' filters and downsampling, builds the regions and computes every
+  inactive region's records; Java's read pipelines, AssemblyRegionIterator, isActive and reference
+  model are not used. Java (LeanRegions) gets each region from Rust: active regions with their reads
+  and lower-MAPQ reads (BAM bytes, decoded as in piece A) for callRegion and ScantkLowMq; inactive
+  regions as 10 ints per position, from which it builds the records as GATK and ScantkLowMq.addRef do.
+  Unit cuts (--threads) need the reach of early reads (ScantkHC.Unit), which Rust tracks over the raw
+  reads. Five runs of 22:20-30 Mb (the four above and PTA C2 at 1 thread): GVCFs identical.
+  CPU and memory, PTA C2 22:20-30 Mb, 1 thread (run side by side): Java hc 307 user CPU s, 1.73 GB
+  peak RSS; lean 254 s (83%), 2.01 GB. Not yet at the targets (70%, 1 GB): Rust keeps every read of
+  the query in its store, and the Java heap is still sized for the Java hc.
+  With threads (4 runs at once on the node), lean vs E1 (Java path with Rust checks): PTA t4 605 vs
+  675, MDA t4 194 vs 241, 4643_neuron1 ds3 t8 253 vs 325, 4643_neuron2 t4 328 vs 399 CPU s.

@@ -160,6 +160,29 @@ impl Profile {
     }
 }
 
+/// Maker::next's outcome.
+pub enum Step { Region(Region), End, NeedMore }
+
+/// A window over a branch's kept reads, for regions in start order: the reads overlapping a span.
+pub struct Window { next_read: usize, live: Vec<(u32, i64, i64)> }
+
+impl Window {
+    pub fn new() -> Window { Window { next_read: 0, live: Vec::new() } }
+    /// The kept reads overlapping [ps, pe], in order.
+    pub fn reads(&mut self, ps: i64, pe: i64, kept: &[u32], store: &[u8], store_off: &dyn Fn(u32) -> usize) -> Vec<u32> {
+        while self.next_read < kept.len() {
+            let i = kept[self.next_read];
+            let (r, _) = Rec::at(&store[store_off(i)..]);
+            let s = r.start();
+            if s > pe { break; }
+            self.live.push((i, s, s + ref_len(&r) - 1));
+            self.next_read += 1;
+        }
+        self.live.retain(|x| x.2 >= ps);
+        self.live.iter().filter(|x| x.1 <= pe).map(|x| x.0).collect()
+    }
+}
+
 /// One branch's region iterator over the current shard.
 pub struct Maker {
     ivs: Vec<(i64, i64)>,
@@ -171,9 +194,8 @@ pub struct Maker {
     pub ref_cache: RefCache,
     forced: Vec<(i64, i64)>,   // merged, sorted
     fi: usize,
-    // the region's reads: a window over the branch's kept reads
-    next_read: usize,
-    live: Vec<(u32, i64, i64)>,  // (query index, start, end)
+    pub window: Window,          // the region's reads
+    pub low: Window,             // the lower-MAPQ branch's reads (lean mode)
 }
 
 fn ref_len(r: &Rec) -> i64 {
@@ -185,7 +207,7 @@ impl Maker {
         let p = ivs.first().map(|x| x.0).unwrap_or(0);
         Maker {
             ivs, iv: 0, p, prof: Profile { probs: Vec::new(), start: 0, stop: 0, contig_len }, pending: VecDeque::new(),
-            pileup: Pileup::new(), ref_cache: RefCache::new(contig), forced, fi: 0, next_read: 0, live: Vec::new(),
+            pileup: Pileup::new(), ref_cache: RefCache::new(contig), forced, fi: 0, window: Window::new(), low: Window::new(),
         }
     }
 
@@ -194,16 +216,17 @@ impl Maker {
         self.fi < self.forced.len() && self.forced[self.fi].0 <= p
     }
 
-    /// The next region, or None at the end of the shard. `kept`: the branch's kept reads so far;
-    /// `ended`: the query has no more reads. Err if Rust does not yet hold the reads it needs.
+    /// The next region, End at the end of the shard, or NeedMore when the branch's reads so far do not
+    /// settle the next position (pull more and call again). `kept`: the branch's kept reads so far;
+    /// `ended`: the query has no more reads.
     pub fn next(&mut self, a: &RegionArgs, kept: &[u32], ended: bool, store: &[u8], store_off: &dyn Fn(u32) -> usize,
-                k: &Consts, fai: *mut c_void) -> Result<Option<Region>, String> {
+                k: &Consts, fai: *mut c_void) -> Result<Step, String> {
         let contig_len = self.prof.contig_len;
         let last_start = kept.last().map(|&i| Rec::at(&store[store_off(i)..]).0.start()).unwrap_or(0);
         while self.iv < self.ivs.len() {
             let p = self.p;
             if !ended && last_start <= p {
-                return Err(format!("region maker at {}: the branch's reads end at {} and the query has more", p, last_start));
+                return Ok(Step::NeedMore);
             }
             if !self.prof.probs.is_empty() {
                 let force = p != self.prof.stop + 1;
@@ -223,26 +246,13 @@ impl Maker {
                 if self.iv < self.ivs.len() { self.p = self.ivs[self.iv].0; }
             }
             if let Some(f) = self.pending.front() {
-                if p > f.pe { return Ok(self.pending.pop_front()); }
+                if p > f.pe { return Ok(Step::Region(self.pending.pop_front().unwrap())); }
             }
         }
         if !self.prof.probs.is_empty() {
             self.prof.pop_ready(a, true, contig_len, &mut self.pending);
         }
-        Ok(self.pending.pop_front())
+        Ok(match self.pending.pop_front() { Some(r) => Step::Region(r), None => Step::End })
     }
 
-    /// The branch's kept reads overlapping [ps, pe], in order (regions come in start order).
-    pub fn reads(&mut self, ps: i64, pe: i64, kept: &[u32], store: &[u8], store_off: &dyn Fn(u32) -> usize) -> Vec<u32> {
-        while self.next_read < kept.len() {
-            let i = kept[self.next_read];
-            let (r, _) = Rec::at(&store[store_off(i)..]);
-            let s = r.start();
-            if s > pe { break; }
-            self.live.push((i, s, s + ref_len(&r) - 1));
-            self.next_read += 1;
-        }
-        self.live.retain(|x| x.2 >= ps);
-        self.live.iter().filter(|x| x.1 <= pe).map(|x| x.0).collect()
-    }
 }

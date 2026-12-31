@@ -1355,10 +1355,22 @@ public final class ScantkHC extends AssemblyRegionWalker {
                 }
                 rustShard(rr, ivs, features);
             }
-            final ReadTee tee = new ReadTee(raw, branches.size() + (lowMmq >= 0 ? 1 : 0));
+            // lean mode (scantk.rustLean, tests): Rust reads, builds the regions and computes inactive regions'
+            // records; Java gets active regions with their reads (LeanRegions)
+            final boolean lean = rr != null && RustReads.LEAN;
+            if (lean) {
+                if (activityRegions || assemblyRegionArgs.forceActive || iWriter != null || assemblyScreen != null
+                        || debugRegion != null || regionLog != null || activityOnly || !refCheck) {
+                    throw new UserException("scantk.rustLean: an option or setup lean mode does not support");
+                }
+                if (u != null) {
+                    rr.setReach(u.padStart, u.next != null ? u.next.padStart : 0);
+                }
+            }
+            final ReadTee tee = lean ? null : new ReadTee(raw, branches.size() + (lowMmq >= 0 ? 1 : 0));
             unit = u;
             unitTee = tee;
-            if (lowMmq >= 0) {
+            if (lowMmq >= 0 && !lean) {
                 // GATK's order as for the engines, on the reads between the two thresholds only
                 final int lo = lowMmq;
                 final int hi = callMmq;
@@ -1387,6 +1399,13 @@ public final class ScantkHC extends AssemblyRegionWalker {
 
             for (int k = 0; k < branches.size(); k++) {
                 final Branch b = branches.get(k);
+                if (lean) {
+                    b.rr = rr;
+                    if (swapRandom) {
+                        b.random.restore();
+                    }
+                    b.regions = new LeanRegions(rr, k, lowMmq >= 0 ? branches.size() : -1, header, ivs.get(0).getContig(), u);
+                } else {
                 // GATK's order (MultiIntervalLocalReadShard.iterator): pre-transform,
                 // filter, post-transform, downsample.
                 Iterator<GATKRead> reads = tee.branch(k);
@@ -1449,6 +1468,7 @@ public final class ScantkHC extends AssemblyRegionWalker {
                 if (rr != null && b.activity == null) {
                     b.regions = new RustRegionCheck(b.regions, rr, k);
                 }
+                }
                 if (swapRandom) {
                     b.random = RandomState.capture();
                 }
@@ -1485,7 +1505,9 @@ public final class ScantkHC extends AssemblyRegionWalker {
             if (b.verifying) {
                 if (q >= b.cutTo + UNIT_VERIFY) {
                     b.done = true;
-                    unitTee.drop(branches.indexOf(b));
+                    if (unitTee != null) {
+                        unitTee.drop(branches.indexOf(b));
+                    }
                     return false;
                 }
                 b.tail.add(bounds);
@@ -1619,6 +1641,38 @@ public final class ScantkHC extends AssemblyRegionWalker {
             RustReads.REF_RECORDS.addAndGet(n);
         }
 
+        /**
+         * Lean mode: an inactive region's reference records from Rust's numbers, as GATK's
+         * makeReferenceConfidenceVariantContext and ScantkLowMq.addRef build them.
+         */
+        private List<VariantContext> leanRecords(final AssemblyRegion region, final int[] x) {
+            final int n = region.getSpan().size();
+            final List<VariantContext> out = new ArrayList<>(n);
+            final String contig = region.getContig();
+            final String sample = getHeaderForReads().getReadGroups().get(0).getSample();
+            final String adKey = lowMmq >= 0 ? org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkLowMq.adKey(lowMmq) : null;
+            final String dpKey = lowMmq >= 0 ? org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkLowMq.dpKey(lowMmq) : null;
+            for (int i = 0; i < n; i++) {
+                final int j = 8 + 10 * i;
+                final int pos = region.getStart() + i;
+                final htsjdk.variant.variantcontext.Allele ref = htsjdk.variant.variantcontext.Allele.create((byte) x[j + 9], true);
+                final htsjdk.variant.variantcontext.VariantContextBuilder vcb = new htsjdk.variant.variantcontext.VariantContextBuilder(
+                        "HC", contig, pos, pos, java.util.Arrays.asList(ref, htsjdk.variant.variantcontext.Allele.NON_REF_ALLELE));
+                final htsjdk.variant.variantcontext.GenotypeBuilder gb = new htsjdk.variant.variantcontext.GenotypeBuilder(sample,
+                        org.broadinstitute.hellbender.utils.variant.GATKVariantContextUtils.homozygousAlleleList(ref, 2));
+                gb.AD(new int[] {x[j], x[j + 1]});
+                gb.DP(x[j + 2]);
+                gb.PL(new int[] {x[j + 4], x[j + 5], x[j + 6]});
+                gb.GQ(x[j + 3]);
+                if (adKey != null) {
+                    gb.attribute(adKey, java.util.Arrays.asList(x[j] + x[j + 7], x[j + 1] + x[j + 8]));
+                    gb.attribute(dpKey, x[j + 2] + x[j + 7] + x[j + 8]);
+                }
+                out.add(vcb.genotypes(gb.make()).make());
+            }
+            return out;
+        }
+
         /** Calls one assembly region for one engine, with that engine's random state in place. */
         private void step(final Branch b, final ReferenceDataSource reference) {
             if (swapRandom) {
@@ -1671,7 +1725,9 @@ public final class ScantkHC extends AssemblyRegionWalker {
                     org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkIReads.begin(b.ctx);
                 }
                 // piece D: the region's reads (and lower-MAPQ reads) as Rust's query indices, before the engine clips them
-                final boolean dCheck = refCheck && b.rr != null && !region.isActive() && !activityOnly && assemblyScreen == null;
+                final LeanRegions leanRegions = b.regions instanceof LeanRegions ? (LeanRegions) b.regions : null;
+                final boolean dCheck = refCheck && b.rr != null && !region.isActive() && !activityOnly && assemblyScreen == null
+                        && leanRegions == null;
                 int[] dHi = null;
                 int[] dLo = null;
                 if (dCheck) {
@@ -1696,10 +1752,16 @@ public final class ScantkHC extends AssemblyRegionWalker {
                         dLo = indices(lowReads);
                     }
                 }
+                final boolean leanLow = leanRegions != null && region.isActive() && lowConfig != null;
+                if (leanLow) {
+                    org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkLowMq.begin(b.ctx, lowConfig,
+                            leanRegions.lastLow, region);
+                }
                 try {
                     calls = activityOnly ? java.util.Collections.emptyList()
+                            : leanRegions != null && !region.isActive() ? leanRecords(region, leanRegions.lastRecs)
                             : b.engine.callRegion(region, featureContext, referenceContext);
-                    if (low != null) {
+                    if (low != null || leanLow) {
                         calls = org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkLowMq.finish(b.ctx, calls);
                     }
                 } finally {
