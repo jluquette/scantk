@@ -436,3 +436,40 @@ active regions too:
   switches are still for tests only). --java-options come after these, so =check or =off there wins.
   rustTrim stays off (no gain while Java decodes reads). Check with no Rust flags given: all five modes
   on, GVCFs identical on PTA/MDA/Lodato 10 Mb, 0 fallbacks; CPU 182.1 / 145.6 / 115.8 s, RSS 0.66-0.75 GB.
+
+## Stage 4 plan (2026-12-31, Joe away; order is my call, logged)
+
+Where Java's time goes after stage 3 (PTA C2 10 Mb, launcher defaults; native profile 158 s sampled):
+JIT-compiled Java 24.4% and libjvm 8.0%, about a third of the CPU. Within Java (JFR, 1,043 samples):
+genotyping 34.5% (annotations 16% of that), assembly glue around Rust 10%, decoding lean regions'
+reads 9.5%, AssemblyRegion.trim 9.4%, leanRecords 7.2%, dbSNP rsID 6.6% (each FeatureCache refill
+parses whole dbSNP VCF lines), ScantkLowMq.finish 6.2%, ScantkPanel.call 4.4%, reference model 4%.
+No single piece dominates, so stage 4 moves the whole active-region flow after assembly, in GATK's
+order, each piece checked against GATK in the running JVM before it is used:
+
+- 4a. Haplotype event maps (EventMap.fromHaplotype: SNPs/MNPs, indels, compound events at one start).
+- 4b. Region trimming: variation events + forced alleles (splitVariantContextToEvents), then
+  AssemblyRegionTrimmer, AssemblyResultSet.trimTo and addGivenAlleles (haplotypes with injected alleles).
+- 4c. Read selection for genotyping: read stubs, filterNonPassingReads; then Rust's trim, likelihoods and
+  realignment run on Rust's own data instead of data marshalled from Java.
+- 4d. Genotyping: per-start merged alleles and allele mapping, likelihood marginalization (with the
+  overlap filter), genotype likelihoods, AlleleFrequencyCalculator, QUAL/GQ/PL/GT, MLEAC/MLEAF,
+  <NON_REF>, physical phasing (PGT/PID/PS).
+- 4e. Annotations: DP, AD, SB, RAW_MQandDP, the rank-sum tests (our exact MannWhitneyU), ExcessHet,
+  DB (dbSNP through htslib's tabix, reading only position, ID and alleles), SCANTK_HC_NHAP.
+- 4f. The lower-MAPQ branch (ScantkLowMq: AD_MMQ1/DP_MMQ1) and the active region's reference records.
+- 4g. VCF text, BGZF and index from Rust (the leanRecords path joins here); then the JVM goes.
+  Panel, pairs and I-read modes stay Java-only until each is ported or retired (Joe to decide).
+
+Check method throughout: Java computes GATK's value as now, Rust computes its own from the same inputs,
+and any difference is printed and GATK's value used (check), or Rust's value is used (use).
+
+### 4a: haplotype event maps (2026-12-31)
+
+- rust/hc/src/geno.rs: EventMap.getEvents (insertions not at the contig start and resolved inside the
+  haplotype, deletions with Arrays.copyOfRange's zero padding past the reference end, SNPs/MNPs within
+  maxMnpDistance, BaseUtils.isRegularBase including '*'), addEvent and makeCompoundEvents, with GATK's
+  errors. -Dscantk.rustEvents=check (ScantkRustGeno, hooked after buildEventMapsForHaplotypes in the
+  shadowed HaplotypeCallerGenotypingEngine): PTA 70,987 haplotypes / 117,906 events, MDA 43,596 /
+  56,454, Lodato 36,850 / 38,328 equal to GATK's (start, ref, alt), 0 mismatches; GVCFs identical.
+  No use mode: the maps feed the later Rust pieces.

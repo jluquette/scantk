@@ -50,6 +50,13 @@ public final class RustReads implements ReadsDataSource {
     }
 
     private static native int[] nRealign(int[] ints, byte[] bytes);
+    private static native int[] nEvents(int[] ints, byte[] bytes);
+
+    /** Stage 4a: haplotype event maps (rust/hc/src/geno.rs). */
+    public static int[] events(final int[] ints, final byte[] bytes) {
+        return nEvents(ints, bytes);
+    }
+
 
     /** Stage 3, piece C: reads realigned to their best haplotypes (rust/hc/src/realign.rs). */
     public static int[] realign(final int[] ints, final byte[] bytes) {

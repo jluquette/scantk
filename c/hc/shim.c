@@ -273,6 +273,7 @@ extern int rs_lean_trim(rs_source *s, int64_t token, int64_t pad_s, int64_t pad_
 extern void rs_reach(rs_source *s, int set, int64_t a, int64_t b, int64_t *out);
 extern void rs_set_rc_consts(rs_source *s, const double *d, int nd, const int *b, const uint8_t *t);
 extern int rs_lik_init(const int32_t *ints, const uint8_t *cache, int ncache);
+extern int rs_events(const int32_t *ints, int nints, const uint8_t *bytes, int nbytes, const int32_t **out, size_t *len);
 extern int rs_realign(const int32_t *ints, int nints, const uint8_t *bytes, int nbytes, const int32_t **out, size_t *len);
 extern int rs_lik(const int32_t *ints, int nints, const uint8_t *bases, const uint8_t *quals, int nb, const uint8_t *bi,
                   int nbi, const uint8_t *bd, int nbd, const int32_t *hlens, int nh, const uint8_t *haps, int nhb,
@@ -645,6 +646,23 @@ static jintArray JNICALL rr_realign(JNIEnv *env, jclass c, jintArray ints, jbyte
     return a;
 }
 
+/* Stage 4a: haplotype event maps (rust/hc/src/geno.rs). */
+static jintArray JNICALL rr_events(JNIEnv *env, jclass c, jintArray ints, jbyteArray bytes) {
+    (void) c;
+    jsize ni = (*env)->GetArrayLength(env, ints), nb = (*env)->GetArrayLength(env, bytes);
+    jint *iv = (*env)->GetIntArrayElements(env, ints, NULL);
+    jbyte *bv = (*env)->GetByteArrayElements(env, bytes, NULL);
+    const int32_t *p = NULL;
+    size_t len = 0;
+    int r = rs_events((const int32_t *) iv, ni, (const uint8_t *) bv, nb, &p, &len);
+    (*env)->ReleaseByteArrayElements(env, bytes, bv, JNI_ABORT);
+    (*env)->ReleaseIntArrayElements(env, ints, iv, JNI_ABORT);
+    if (r != 0) { throw_ise(env, "rs_events failed (see stderr)"); return NULL; }
+    jintArray a = (*env)->NewIntArray(env, (jsize) len);
+    if (a && len) (*env)->SetIntArrayRegion(env, a, 0, (jsize) len, (const jint *) p);
+    return a;
+}
+
 static void JNICALL rr_close(JNIEnv *env, jclass c, jlong h) {
     (void) env; (void) c;
     rs_close((rs_source *) (intptr_t) h);
@@ -723,6 +741,7 @@ int sk_jvm_register_reads(void) {
         {"nLikInit", "([I[B)I", (void *) rr_lik_init},
         {"nLik", "([I[B[B[B[B[I[B[D[B)I", (void *) rr_lik},
         {"nRealign", "([I[B)[I", (void *) rr_realign},
+        {"nEvents", "([I[B)[I", (void *) rr_events},
         {"nAsmInit", "([I[D)I", (void *) rr_asm_init},
         {"nAsm", "([B[B[B[I[IZ)[B", (void *) rr_asm},
     };

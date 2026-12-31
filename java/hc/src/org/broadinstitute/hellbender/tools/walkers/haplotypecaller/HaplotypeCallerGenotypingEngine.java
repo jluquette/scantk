@@ -157,6 +157,10 @@ public class HaplotypeCallerGenotypingEngine extends GenotypingEngine<StandardCa
         // update the haplotypes so we're ready to call, getting the ordered list of positions on the reference
         // that carry events among the haplotypes
         EventMap.buildEventMapsForHaplotypes(haplotypes, ref, refLoc, hcArgs.assemblerArgs.debugAssembly, maxMnpDistance);
+        // SCANTK stage 4a: Rust's event maps against GATK's (-Dscantk.rustEvents=check; ScantkRustGeno)
+        if (ScantkRustGeno.EVENTS_CHECK) {
+            ScantkRustGeno.checkEvents(haplotypes, ref, refLoc, maxMnpDistance);
+        }
         final SortedSet<Integer> eventStarts = EventMap.getEventStartPositions(haplotypes);
         // SCANTK: the region's haplotypes, for SCANTK_HC_NHAP (per engine; ScantkEngineContext)
         if (scantk != null) {

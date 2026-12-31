@@ -17,6 +17,7 @@ mod store;
 mod asm;
 mod lik;
 mod realign;
+mod geno;
 mod prof;
 
 extern "C" {

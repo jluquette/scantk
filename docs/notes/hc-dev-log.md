@@ -2773,3 +2773,10 @@ region assembly (AssemblyRegionIterator's read cache) is a separate later step.
   SCANTK_RUST_LEAN=1 the launcher now turns on rustAsm, rustRefConf, rustLik, rustFinalize and
   rustRealign by default; --java-options can still set =check/=off. rustTrim stays off. Lean mode and
   SCANTK_RUST_READS themselves remain test switches; the Java hc's default path is unchanged.
+
+## 2026-12-31: stage 4 started (Joe away)
+
+- Profiled after stage 3: Java is ~1/3 of CPU, spread over the whole post-assembly flow, so stage 4
+  ports that flow in GATK's order (plan in rust-hc.md, "Stage 4 plan"; order is my call). Panel, pairs
+  and I-read modes stay Java-only for now: Joe to decide whether each is ported or retired.
+- 4a done: haplotype event maps in Rust, 151 k haplotypes equal to GATK's on PTA/MDA/Lodato 10 Mb.
