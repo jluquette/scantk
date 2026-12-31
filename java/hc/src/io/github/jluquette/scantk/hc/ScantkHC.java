@@ -525,6 +525,7 @@ public final class ScantkHC extends AssemblyRegionWalker {
 
     @Override
     public void onTraversalStart() {
+        org.broadinstitute.hellbender.engine.ScantkEngineAccess.setFeatureLookahead(this);
         makeBranches();
         if (unitSize < 0) {
             throw new UserException.BadInput("--unit-size must be 0 or more");
@@ -1829,11 +1830,17 @@ public final class ScantkHC extends AssemblyRegionWalker {
             for (int i = 0; i < n; i++) {
                 final int j = 8 + 10 * i;
                 final int pos = region.getStart() + i;
-                final htsjdk.variant.variantcontext.Allele ref = htsjdk.variant.variantcontext.Allele.create((byte) x[j + 9], true);
+                final int base = x[j + 9] & 0xff;
+                if (refAlleles[base] == null) {
+                    final htsjdk.variant.variantcontext.Allele ref = htsjdk.variant.variantcontext.Allele.create((byte) base, true);
+                    refAlleles[base] = java.util.Collections.unmodifiableList(
+                            java.util.Arrays.asList(ref, htsjdk.variant.variantcontext.Allele.NON_REF_ALLELE));
+                    refHoms[base] = java.util.Collections.unmodifiableList(
+                            org.broadinstitute.hellbender.utils.variant.GATKVariantContextUtils.homozygousAlleleList(ref, 2));
+                }
                 final htsjdk.variant.variantcontext.VariantContextBuilder vcb = new htsjdk.variant.variantcontext.VariantContextBuilder(
-                        "HC", contig, pos, pos, java.util.Arrays.asList(ref, htsjdk.variant.variantcontext.Allele.NON_REF_ALLELE));
-                final htsjdk.variant.variantcontext.GenotypeBuilder gb = new htsjdk.variant.variantcontext.GenotypeBuilder(sample,
-                        org.broadinstitute.hellbender.utils.variant.GATKVariantContextUtils.homozygousAlleleList(ref, 2));
+                        "HC", contig, pos, pos, refAlleles[base]);
+                final htsjdk.variant.variantcontext.GenotypeBuilder gb = new htsjdk.variant.variantcontext.GenotypeBuilder(sample, refHoms[base]);
                 gb.AD(new int[] {x[j], x[j + 1]});
                 gb.DP(x[j + 2]);
                 gb.PL(new int[] {x[j + 4], x[j + 5], x[j + 6]});
@@ -1842,9 +1849,19 @@ public final class ScantkHC extends AssemblyRegionWalker {
                     gb.attribute(adKey, java.util.Arrays.asList(x[j] + x[j + 7], x[j + 1] + x[j + 8]));
                     gb.attribute(dpKey, x[j + 2] + x[j + 7] + x[j + 8]);
                 }
-                out.add(vcb.genotypes(gb.make()).make());
+                // the genotype's alleles are the record's own, so htsjdk's genotype check has nothing to find
+                out.add(vcb.genotypesNoValidation(htsjdk.variant.variantcontext.GenotypesContext.create(gb.make()).immutable()).make());
             }
             return out;
+        }
+
+        /** leanRecords' per-base allele lists (ref + NON_REF, and the hom-ref genotype), built once per worker. */
+        private final List<htsjdk.variant.variantcontext.Allele>[] refAlleles = newAlleleLists();
+        private final List<htsjdk.variant.variantcontext.Allele>[] refHoms = newAlleleLists();
+
+        @SuppressWarnings("unchecked")
+        private List<htsjdk.variant.variantcontext.Allele>[] newAlleleLists() {
+            return (List<htsjdk.variant.variantcontext.Allele>[]) new List<?>[256];
         }
 
         /** Calls one assembly region for one engine, with that engine's random state in place. */

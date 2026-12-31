@@ -55,12 +55,31 @@ public final class ScantkEngineAccess {
         return ReferenceDataSource.of(tool.referenceArguments.getReferencePath());
     }
 
+    /**
+     * Bases each feature query reads ahead on a cache miss (-Dscantk.featureLookahead, for tests; GATK's own
+     * default is 1000). Queries return the same records either way. At 1 kb, 15% of dbSNP's rsID lookups
+     * missed the cache, and each miss re-inflated a BGZF block and decoded every line from the chunk start
+     * (~1 ms; ~3 s of CPU per 10 Mb of PTA); at 50 kb, under 1% miss. The cache then holds ~50 kb of
+     * records per feature input per worker (about 1 MB for dbSNP common). docs/notes/rust-hc.md.
+     */
+    public static final int FEATURE_LOOKAHEAD = Integer.getInteger("scantk.featureLookahead", 50_000);
+
+    /** The tool's own feature manager again, with FEATURE_LOOKAHEAD (nothing to do at GATK's default). */
+    public static void setFeatureLookahead(final GATKTool tool) {
+        if (tool.features == null || FEATURE_LOOKAHEAD == FeatureDataSource.DEFAULT_QUERY_LOOKAHEAD_BASES) {
+            return;
+        }
+        tool.features.close();
+        tool.features = new FeatureManager(tool, FEATURE_LOOKAHEAD, tool.cloudPrefetchBuffer,
+                tool.cloudIndexPrefetchBuffer, tool.getGenomicsDBOptions());
+    }
+
     /** A second feature manager over the tool's feature inputs (one per traversal thread); null if it has none. */
     public static FeatureManager newFeatures(final GATKTool tool) {
         if (tool.features == null) {
             return null;
         }
-        return new FeatureManager(tool, FeatureDataSource.DEFAULT_QUERY_LOOKAHEAD_BASES, tool.cloudPrefetchBuffer,
+        return new FeatureManager(tool, FEATURE_LOOKAHEAD, tool.cloudPrefetchBuffer,
                 tool.cloudIndexPrefetchBuffer, tool.getGenomicsDBOptions());
     }
 

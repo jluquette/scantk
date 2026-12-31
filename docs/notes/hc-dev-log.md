@@ -2755,3 +2755,12 @@ region assembly (AssemblyRegionIterator's read cache) is a separate later step.
 - Rust trim (-Dscantk.rustTrim): verified equal to GATK's, but no CPU gain while Java decodes reads; off,
   kept for stage 4.
 - Corrected rust-hc.md piece B counts: MDA and Lodato had been swapped.
+
+## 2026-12-31: feature lookahead, decode and message fixes (Joe away)
+
+- Decision (minor, logged): feature-query lookahead now 50 kb by default (-Dscantk.featureLookahead;
+  GATK uses 1 kb). JFR showed dbSNP cache misses re-decoding BGZF chunks; at 50 kb dbSNP hits rise
+  84.5% -> 99.3% and rsID lookup halves in the Java samples. Output identical; RSS unchanged.
+- RustReads loops no longer end on htsjdk's EOF exception; shadowed CalledHaplotypes builds its
+  validation message only on failure; leanRecords caches its allele lists. GVCFs identical; CPU within
+  noise (MDA alone varies ±7% run to run).

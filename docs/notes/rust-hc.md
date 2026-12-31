@@ -355,7 +355,8 @@ active regions too:
   126.4 -> 120.7 (-4.5%).
 - Tried and dropped: a longer feature-query lookahead for dbSNP (the rsID lookup showed as ~7% of Java
   samples, mostly tabix queries on cache misses). 10 kb and 50 kb vs GATK's 1 kb, output identical, CPU
-  unchanged within noise (PTA 180.7 / 186.5 / 181.8 s, Lodato 119.6 / 119.5 / 119.5 s). Not kept.
+  unchanged within noise (PTA 180.7 / 186.5 / 181.8 s, Lodato 119.6 / 119.5 / 119.5 s). Not kept then;
+  re-measured with JFR and kept at 50 kb (see the dbSNP item in the next section).
 
 ## After piece B: profiler, small exact fixes, trim in Rust (2026-12-31, Joe away)
 
@@ -385,5 +386,26 @@ active regions too:
   CPU unchanged (Rust ~1.8 s vs ~2.3 s of Java trim, plus decoding the clipped reads): off by default,
   kept for stage 4, where Java no longer takes the reads.
 - dbSNP: GATK's FeatureCache misses ~15% of rsID queries per Mb (354 of 2,290) with its 1 kb lookahead;
-  each miss re-inflates a BGZF block and decodes every dbSNP line from the chunk start (~1 ms). See the
-  lookahead note above; to re-measure with JFR rather than end-to-end CPU.
+  each miss re-inflates a BGZF block and decodes every dbSNP line from the chunk start (~1 ms).
+  -Dscantk.featureLookahead=N (default 50000) rebuilds the tool's FeatureManager with that lookahead
+  (ScantkEngineAccess.setFeatureLookahead, first thing in onTraversalStart; worker FeatureManagers use it
+  too). At 50 kb: dbSNP 99.3% hits (16 misses per Mb), forced-alleles VCF 98.8% (from 66%). JFR, PTA:
+  Java samples 1,236 -> 1,072, annotateRsID 13.6% -> 7.5%, cache refills 164 -> 52; CPU 182.95 -> 180.7 s
+  (within noise end to end, but the samples agree). Output identical on PTA (1 and 4 threads), MDA,
+  Lodato. Peak RSS unchanged (PTA 1 thread 0.60 GB at 1 kb, 0.54 GB at 50 kb; 4 threads 1.0 GB).
+- RustReads decoding: the record loops stopped at htsjdk's EOF exception (BinaryCodec builds a
+  String.format message and an exception per batch: 6.2% of Java samples, self); they now stop on
+  in.available() (decode(bytes, from) helper). The read iterator's INDEX transient attribute is set
+  in the same loop.
+- Shadowed CalledHaplotypes (GATK 4.7.0.0): the constructor's Utils.validateArg built its message
+  (calls.toString() over every VariantContext and genotype) on every call: ~2.2% of Java samples. The
+  message is now built only on failure.
+- Together (MDA, Lodato 1 thread; PTA 4 threads): CPU 158.4 / 118.2 / 185.3 -> 147.2 / 115.7 / 184.3 s;
+  GVCFs identical. The MDA step is larger than the fixes explain (node load varies ~3%).
+- leanRecords (inactive-region reference records, ~10% of Java samples, mostly htsjdk validation and
+  HashMaps): per-base allele lists cached per worker, genotypes attached without htsjdk's genotype
+  re-validation (the alleles are the record's own). GVCFs identical; CPU PTA(4 threads) / Lodato / MDA
+  184.3 / 115.7 / 147.2 -> 176.5 / 114.3 / 158.7 s: MDA's two runs differ by ±7% with nothing changed
+  on its path, so treat this as within noise. Writing these lines as text from Rust was considered and
+  left for stage 4: one record per position, ~1-3% of total CPU, and the encoder is shared with active
+  regions.

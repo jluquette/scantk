@@ -122,12 +122,9 @@ public final class RustReads implements ReadsDataSource {
                         end = true;
                         return;
                     }
-                    final BAMRecordCodec codec = new BAMRecordCodec(header);
-                    codec.setInputStream(new ByteArrayInputStream(b));
-                    for (SAMRecord r; (r = codec.decode()) != null; ) {
-                        r.setValidationStringency(ValidationStringency.SILENT);
+                    for (final GATKRead r : decode(b, 0)) {
                         r.setTransientAttribute(INDEX, index++);
-                        q.add(new SAMRecordToGATKReadAdapter(r));
+                        q.add(r);
                     }
                 }
             }
@@ -270,15 +267,7 @@ public final class RustReads implements ReadsDataSource {
         if (handle == 0) {
             throw new IllegalStateException("scantk.rustReads: leanReads after close");
         }
-        final byte[] b = nLeanReads(h());
-        final List<GATKRead> out = new java.util.ArrayList<>();
-        final BAMRecordCodec codec = new BAMRecordCodec(header);
-        codec.setInputStream(new ByteArrayInputStream(b));
-        for (SAMRecord r; (r = codec.decode()) != null; ) {
-            r.setValidationStringency(ValidationStringency.SILENT);
-            out.add(new SAMRecordToGATKReadAdapter(r));
-        }
-        return out;
+        return decode(nLeanReads(h()), 0);
     }
 
     /** rs_lean_final's result: the finalized reads and the token rs_lean_trim needs. */
@@ -291,11 +280,20 @@ public final class RustReads implements ReadsDataSource {
         }
     }
 
+    /**
+     * BAM records from b[from..]. Stops when the bytes run out rather than at decode()'s null: htsjdk reaches
+     * that through an EOF exception with a formatted message (~3% of Java samples, three lists a region).
+     */
     private List<GATKRead> decode(final byte[] b, final int from) {
         final List<GATKRead> out = new java.util.ArrayList<>();
         final BAMRecordCodec codec = new BAMRecordCodec(header);
-        codec.setInputStream(new ByteArrayInputStream(b, from, b.length - from));
-        for (SAMRecord r; (r = codec.decode()) != null; ) {
+        final ByteArrayInputStream in = new ByteArrayInputStream(b, from, b.length - from);
+        codec.setInputStream(in);
+        while (in.available() > 0) {
+            final SAMRecord r = codec.decode();
+            if (r == null) {
+                break;
+            }
             r.setValidationStringency(ValidationStringency.SILENT);
             out.add(new SAMRecordToGATKReadAdapter(r));
         }
