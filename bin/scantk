@@ -123,7 +123,14 @@ run_java() {  # run_java <main class> <tool> args...
     trace "java [JVM options${user_opts:+:$user_opts}; class path: $(q "$HC_JAR") + $(q "$gj")] $main $(q "$@")"
     # Same system properties as GATK's launcher for a local jar.
     # shellcheck disable=SC2086
-    exec "${JAVA:-java}" \
+    # SCANTK_RUST_READS=1 (tests only, docs/notes/rust-hc.md piece A): the Rust launcher, whose JVM reads
+    # the hc's input through htslib.
+    local launch=("${JAVA:-java}")
+    if [ "${SCANTK_RUST_READS:-}" = 1 ] && [ "$tool" = ScantkHC ]; then
+        [ -x "$ROOT/build/scantk-hc-rs" ] || die "SCANTK_RUST_READS=1: build/scantk-hc-rs not built (make build/scantk-hc-rs)"
+        launch=("$ROOT/build/scantk-hc-rs" java -Dscantk.rustReads=true)
+    fi
+    exec "${launch[@]}" \
         $native \
         -Dsamjdk.use_async_io_read_samtools=false \
         -Dsamjdk.use_async_io_write_samtools=true \

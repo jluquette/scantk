@@ -28,6 +28,21 @@ public final class ScantkEngineAccess {
         return tool.userIntervals;
     }
 
+    /** The tool's -I inputs as local paths (scantk.rustReads). */
+    public static List<String> readPathStrings(final GATKTool tool) {
+        final List<String> out = new java.util.ArrayList<>();
+        for (final java.nio.file.Path p : tool.readArguments.getReadPaths()) {
+            out.add(p.toString());
+        }
+        return out;
+    }
+
+    /** The tool's -R as a local path, or null (scantk.rustReads). */
+    public static String referencePathString(final GATKTool tool) {
+        return tool.referenceArguments.getReferencePath() == null ? null
+                : tool.referenceArguments.getReferenceSpecifier().toPath().toString();
+    }
+
     /** A second, independent reads source over the tool's inputs (one per traversal thread), as GATKTool makes its own. */
     public static ReadsDataSource newReads(final GATKTool tool) {
         return new ReadsPathDataSource(tool.readArguments.getReadPaths(), tool.readArguments.getReadIndexPaths(),

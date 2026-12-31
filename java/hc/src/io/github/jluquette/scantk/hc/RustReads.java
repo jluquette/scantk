@@ -1,0 +1,188 @@
+package io.github.jluquette.scantk.hc;
+
+import java.io.ByteArrayInputStream;
+import java.util.ArrayDeque;
+import java.util.Iterator;
+import java.util.List;
+import java.util.NoSuchElementException;
+
+import htsjdk.samtools.BAMRecordCodec;
+import htsjdk.samtools.SAMFileHeader;
+import htsjdk.samtools.SAMRecord;
+import htsjdk.samtools.ValidationStringency;
+import org.broadinstitute.hellbender.engine.ReadsDataSource;
+import org.broadinstitute.hellbender.utils.SimpleInterval;
+import org.broadinstitute.hellbender.utils.read.GATKRead;
+import org.broadinstitute.hellbender.utils.read.SAMRecordToGATKReadAdapter;
+
+/**
+ * Reads from native code (htslib, through the Rust launcher scantk-hc-rs) instead of htsjdk: piece A of
+ * the Rust hc (docs/notes/rust-hc.md). The launcher registers the natives; -Dscantk.rustReads=true makes
+ * every hc worker use this source. A test switch, not a user option.
+ */
+public final class RustReads implements ReadsDataSource {
+
+    public static final boolean ON = Boolean.getBoolean("scantk.rustReads");
+
+    private static native long nOpen(String path, String ref);
+    private static native void nConfigure(long h, int[] min, int[] max, int target);
+    private static native int[] nKept(long h, int branch, int from);
+    private static native int nQueryMulti(long h, String[] regions);
+    private static native byte[] nNext(long h);
+    private static native void nClose(long h);
+
+    private final SAMFileHeader header;
+    private long handle;
+    private long generation;   // the current query; an iterator of an earlier query is over (the native side moved on)
+
+    public RustReads(final List<String> paths, final String ref, final SAMFileHeader header) {
+        if (paths.size() != 1) {
+            throw new IllegalArgumentException("scantk.rustReads: exactly one -I, not " + paths.size());
+        }
+        this.header = header;
+        this.handle = nOpen(paths.get(0), ref);
+        if (handle == 0) {
+            throw new IllegalStateException("scantk.rustReads: htslib cannot open " + paths.get(0) + " (with its index)");
+        }
+    }
+
+    private List<SimpleInterval> bounds;   // setTraversalBounds, for iterator()
+
+    @Override
+    public Iterator<GATKRead> query(final SimpleInterval iv) {
+        return query(java.util.Collections.singletonList(iv));
+    }
+
+    /** Reads overlapping any of the intervals, each once, in coordinate order (as htsjdk's multi-interval query). */
+    private Iterator<GATKRead> query(final List<SimpleInterval> ivs) {
+        final String[] regs = new String[ivs.size()];
+        for (int i = 0; i < regs.length; i++) {
+            final SimpleInterval iv = ivs.get(i);
+            final String c = iv.getContig();
+            regs[i] = (c.indexOf(':') >= 0 ? "{" + c + "}" : c) + ":" + iv.getStart() + "-" + iv.getEnd();
+        }
+        final int rc = nQueryMulti(handle, regs);
+        if (rc != 0) {
+            throw new IllegalStateException("scantk.rustReads: query " + ivs + " failed (" + rc + ")");
+        }
+        final long gen = ++generation;
+        return new Iterator<GATKRead>() {
+            private final ArrayDeque<GATKRead> q = new ArrayDeque<>();
+            private boolean end;
+            private int index;
+
+            private void fill() {
+                while (q.isEmpty() && !end) {
+                    if (gen != generation) {
+                        throw new IllegalStateException("scantk.rustReads: an iterator used after a newer query");
+                    }
+                    final byte[] b = nNext(handle);
+                    if (b == null) {
+                        end = true;
+                        return;
+                    }
+                    final BAMRecordCodec codec = new BAMRecordCodec(header);
+                    codec.setInputStream(new ByteArrayInputStream(b));
+                    for (SAMRecord r; (r = codec.decode()) != null; ) {
+                        r.setValidationStringency(ValidationStringency.SILENT);
+                        r.setTransientAttribute(INDEX, index++);
+                        q.add(new SAMRecordToGATKReadAdapter(r));
+                    }
+                }
+            }
+
+            @Override public boolean hasNext() { fill(); return !q.isEmpty(); }
+
+            @Override public GATKRead next() {
+                fill();
+                if (q.isEmpty()) {
+                    throw new NoSuchElementException();
+                }
+                return q.poll();
+            }
+        };
+    }
+
+    /** The transient attribute holding a read's index in its query (for the branch checks). */
+    private static final String INDEX = "scantk.rustReads.index";
+
+    /** Branch k: reads with min[k] <= MAPQ < max[k] that pass HaplotypeCaller's standard filters; target: reads per start (0: all). */
+    public void configure(final int[] min, final int[] max, final int target) {
+        nConfigure(handle, min, max, target);
+    }
+
+    /** Piece B: checks that `it` (branch k after GATK's filters and downsampling) yields the reads Rust kept, in order. */
+    public Iterator<GATKRead> check(final Iterator<GATKRead> it, final int k, final String label) {
+        final long gen = generation;
+        return new Iterator<GATKRead>() {
+            private int pos;           // reads compared so far
+            private int[] have = new int[0];
+            private int haveFrom;      // have[0] is Rust's entry haveFrom
+
+            private int expected(final int i) {
+                if (i - haveFrom >= have.length) {
+                    haveFrom = i;
+                    have = nKept(handle, k, i);
+                }
+                return i - haveFrom < have.length ? have[i - haveFrom] : -1;
+            }
+
+            @Override public boolean hasNext() {
+                final boolean h = it.hasNext();
+                if (!h && gen == generation && expected(pos) >= 0) {
+                    throw new IllegalStateException("scantk.rustReads check, " + label + ": Rust kept more reads than GATK ("
+                            + pos + " compared; Rust's next is read " + expected(pos) + ")");
+                }
+                return h;
+            }
+
+            @Override public GATKRead next() {
+                final GATKRead r = it.next();
+                if (gen == generation) {
+                    final Object x = r.getTransientAttribute(INDEX);
+                    final int got = x == null ? -2 : (Integer) x;
+                    final int want = expected(pos);
+                    if (got != want) {
+                        throw new IllegalStateException("scantk.rustReads check, " + label + ": read " + pos + " of the branch is "
+                                + r.getName() + " " + r.getContig() + ":" + r.getStart() + " MAPQ " + r.getMappingQuality()
+                                + " (query index " + got + "), Rust's is query index " + want);
+                    }
+                    pos++;
+                    CHECKED.incrementAndGet();
+                }
+                return r;
+            }
+        };
+    }
+
+    /** Reads checked so far (all branches). */
+    public static final java.util.concurrent.atomic.AtomicLong CHECKED = new java.util.concurrent.atomic.AtomicLong();
+
+    @Override public Iterator<GATKRead> iterator() {
+        if (bounds == null || bounds.isEmpty()) {
+            throw new UnsupportedOperationException("scantk.rustReads: bounded traversals only");
+        }
+        return query(bounds);
+    }
+    @Override public void setTraversalBounds(final List<SimpleInterval> intervals, final boolean traverseUnmapped) {
+        if (traverseUnmapped) {
+            throw new UnsupportedOperationException("scantk.rustReads: no unmapped reads");
+        }
+        bounds = intervals == null ? null : new java.util.ArrayList<>(intervals);
+    }
+    @Override public boolean traversalIsBounded() { return bounds != null && !bounds.isEmpty(); }
+    @Override public boolean isQueryableByInterval() { return true; }
+    @Override public Iterator<GATKRead> queryUnmapped() {
+        throw new UnsupportedOperationException("scantk.rustReads: no unmapped reads");
+    }
+    @Override public SAMFileHeader getHeader() { return header; }
+    @Override public boolean supportsSerialIteration() { return false; }
+
+    @Override
+    public void close() {
+        if (handle != 0) {
+            nClose(handle);
+            handle = 0;
+        }
+    }
+}

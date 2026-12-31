@@ -20,6 +20,9 @@ typedef struct {
     bam1_t *b;
     uint8_t *buf;   /* the current record, BAM-encoded with its block_size prefix */
     size_t cap;
+    int pending;    /* the current record is not yet handed out (sk_reads_batch) */
+    uint8_t *batch; /* sk_reads_batch: records, concatenated */
+    size_t bcap;
 } sk_reads;
 
 sk_reads *sk_reads_open(const char *path, const char *ref, int threads) {
@@ -54,6 +57,27 @@ int sk_reads_query(sk_reads *r, const char *region) {
     r->itr = sam_itr_querys(r->idx, r->hdr, region);
     return r->itr ? 0 : -1;
 }
+
+/* Query by contig index and 0-based half-open [beg, end) (names may hold ':'). */
+int sk_reads_queryi(sk_reads *r, int tid, int64_t beg, int64_t end) {
+    if (r->itr) hts_itr_destroy(r->itr);
+    r->pending = 0;
+    r->itr = sam_itr_queryi(r->idx, tid, beg, end);
+    return r->itr ? 0 : -1;
+}
+
+/* Reads overlapping any of the regions (htslib region strings), each read once, in coordinate order. */
+int sk_reads_query_multi(sk_reads *r, char **regs, unsigned n) {
+    if (r->itr) hts_itr_destroy(r->itr);
+    r->pending = 0;
+    r->itr = sam_itr_regarray(r->idx, r->hdr, regs, n);
+    return r->itr ? 0 : -1;
+}
+
+int sk_reads_ncontigs(sk_reads *r) { return sam_hdr_nref(r->hdr); }
+int64_t sk_reads_contig_len(sk_reads *r, int tid) { return (int64_t) sam_hdr_tid2len(r->hdr, tid); }
+
+int sk_reads_tid(sk_reads *r, const char *name) { return sam_hdr_name2tid(r->hdr, name); }
 
 static int put32(uint8_t *p, int32_t v) { memcpy(p, &v, 4); return 4; }   /* x86 and arm64: little endian */
 
@@ -94,8 +118,44 @@ int sk_reads_next(sk_reads *r, const uint8_t **out, size_t *len) {
     return 1;
 }
 
+/* The query's next records (at least one, then up to about `want` bytes), concatenated BAM-encoded.
+ * Returns the count (0 = end, <0 = error); *out stays valid until the next call. */
+int sk_reads_batch(sk_reads *r, size_t want, const uint8_t **out, size_t *len) {
+    size_t used = 0;
+    int n = 0;
+    for (;;) {
+        const uint8_t *rec;
+        size_t rl;
+        if (r->pending) {
+            r->pending = 0;
+            rec = r->buf;
+            int32_t bs; memcpy(&bs, r->buf, 4); rl = (size_t) bs + 4;
+        } else {
+            int ret = sk_reads_next(r, &rec, &rl);
+            if (ret < 0) return ret;
+            if (ret == 0) break;
+        }
+        if (n > 0 && used + rl > want) { r->pending = 1; break; }
+        if (used + rl > r->bcap) {
+            size_t c = r->bcap ? r->bcap : 1 << 16;
+            while (c < used + rl) c *= 2;
+            uint8_t *q = realloc(r->batch, c);
+            if (!q) return -2;
+            r->batch = q;
+            r->bcap = c;
+        }
+        memcpy(r->batch + used, rec, rl);
+        used += rl;
+        n++;
+    }
+    *out = r->batch;
+    *len = used;
+    return n;
+}
+
 void sk_reads_close(sk_reads *r) {
     if (!r) return;
+    free(r->batch);
     if (r->itr) hts_itr_destroy(r->itr);
     bam_destroy1(r->b);
     hts_idx_destroy(r->idx);
@@ -176,4 +236,143 @@ long sk_jvm_region(const char *region, const uint8_t *recs, size_t len, int n) {
     (*env)->DeleteLocalRef(env, a);
     (*env)->DeleteLocalRef(env, jr);
     return check(env) ? -102 : (long) v;
+}
+
+/* ---- RustReads: native reads for the Java hc (pieces A and B, docs/notes/rust-hc.md) ----
+ * The natives call the Rust source (rust/hc/src/source.rs), which reads through sk_reads above. */
+
+typedef struct rs_source rs_source;
+extern rs_source *rs_open(const char *path, const char *ref);
+extern void rs_configure(rs_source *s, int n, const int *min, const int *max, int target);
+extern int rs_query_multi(rs_source *s, char **regs, unsigned n);
+extern int rs_batch(rs_source *s, size_t want, const uint8_t **out, size_t *len);
+extern int rs_kept(rs_source *s, int k, int from, const uint32_t **out);
+extern const char *rs_error(rs_source *s);
+extern void rs_close(rs_source *s);
+
+#define SK_BATCH_BYTES (4u << 20)
+
+static void throw_ise(JNIEnv *env, const char *m) {
+    jclass e = (*env)->FindClass(env, "java/lang/IllegalStateException");
+    (*env)->ThrowNew(env, e, m);
+}
+
+static jlong JNICALL rr_open(JNIEnv *env, jclass c, jstring path, jstring ref) {
+    (void) c;
+    const char *p = (*env)->GetStringUTFChars(env, path, NULL);
+    const char *f = ref ? (*env)->GetStringUTFChars(env, ref, NULL) : NULL;
+    rs_source *r = rs_open(p, f);
+    (*env)->ReleaseStringUTFChars(env, path, p);
+    if (f) (*env)->ReleaseStringUTFChars(env, ref, f);
+    return (jlong) (intptr_t) r;
+}
+
+static void JNICALL rr_configure(JNIEnv *env, jclass c, jlong h, jintArray min, jintArray max, jint target) {
+    (void) c;
+    jsize n = (*env)->GetArrayLength(env, min);
+    jint *a = (*env)->GetIntArrayElements(env, min, NULL), *b = (*env)->GetIntArrayElements(env, max, NULL);
+    int *ia = malloc(sizeof(int) * (size_t) (n ? n : 1)), *ib = malloc(sizeof(int) * (size_t) (n ? n : 1));
+    for (jsize i = 0; i < n; i++) { ia[i] = a[i]; ib[i] = b[i]; }
+    rs_configure((rs_source *) (intptr_t) h, n, ia, ib, target);
+    free(ia); free(ib);
+    (*env)->ReleaseIntArrayElements(env, min, a, JNI_ABORT);
+    (*env)->ReleaseIntArrayElements(env, max, b, JNI_ABORT);
+}
+
+/* Region strings (contig names holding ':' in braces, as htslib parses them); 0, or <0 if the query fails. */
+static jint JNICALL rr_query_multi(JNIEnv *env, jclass c, jlong h, jobjectArray regions) {
+    (void) c;
+    jsize n = (*env)->GetArrayLength(env, regions);
+    char **regs = calloc((size_t) n + 1, sizeof *regs);
+    if (!regs) return -3;
+    for (jsize i = 0; i < n; i++) {
+        jstring s = (jstring) (*env)->GetObjectArrayElement(env, regions, i);
+        const char *u = (*env)->GetStringUTFChars(env, s, NULL);
+        regs[i] = strdup(u);
+        (*env)->ReleaseStringUTFChars(env, s, u);
+        (*env)->DeleteLocalRef(env, s);
+    }
+    int rc = rs_query_multi((rs_source *) (intptr_t) h, regs, (unsigned) n);   /* parsed; the strings are ours */
+    for (jsize i = 0; i < n; i++) free(regs[i]);
+    free(regs);
+    return rc == 0 ? 0 : -2;
+}
+
+/* The query's next records as one byte[] (BAM-encoded, concatenated), or null at the end. */
+static jbyteArray JNICALL rr_next(JNIEnv *env, jclass c, jlong h) {
+    (void) c;
+    rs_source *r = (rs_source *) (intptr_t) h;
+    const uint8_t *p;
+    size_t len;
+    int n = rs_batch(r, SK_BATCH_BYTES, &p, &len);
+    if (n < 0) { throw_ise(env, "htslib read error"); return NULL; }
+    const char *e = rs_error(r);
+    if (e) { throw_ise(env, e); return NULL; }
+    if (n == 0) return NULL;
+    jbyteArray a = (*env)->NewByteArray(env, (jsize) len);
+    if (a) (*env)->SetByteArrayRegion(env, a, 0, (jsize) len, (const jbyte *) p);
+    return a;
+}
+
+/* Branch k's kept read indices from `from` on (what Rust has finalized so far). */
+static jintArray JNICALL rr_kept(JNIEnv *env, jclass c, jlong h, jint k, jint from) {
+    (void) c;
+    const uint32_t *p;
+    int n = rs_kept((rs_source *) (intptr_t) h, k, from, &p);
+    jintArray a = (*env)->NewIntArray(env, n);
+    if (a && n > 0) (*env)->SetIntArrayRegion(env, a, 0, n, (const jint *) p);
+    return a;
+}
+
+static void JNICALL rr_close(JNIEnv *env, jclass c, jlong h) {
+    (void) env; (void) c;
+    rs_close((rs_source *) (intptr_t) h);
+}
+
+/* Registers RustReads' natives (the class must be on the class path). */
+int sk_jvm_register_reads(void) {
+    JNIEnv *env = sk_jvm_env();
+    if (!env) return -1;
+    jclass c = (*env)->FindClass(env, "io/github/jluquette/scantk/hc/RustReads");
+    if (!c || check(env)) return -2;
+    JNINativeMethod m[] = {
+        {"nOpen", "(Ljava/lang/String;Ljava/lang/String;)J", (void *) rr_open},
+        {"nConfigure", "(J[I[II)V", (void *) rr_configure},
+        {"nQueryMulti", "(J[Ljava/lang/String;)I", (void *) rr_query_multi},
+        {"nNext", "(J)[B", (void *) rr_next},
+        {"nKept", "(JII)[I", (void *) rr_kept},
+        {"nClose", "(J)V", (void *) rr_close},
+    };
+    if ((*env)->RegisterNatives(env, c, m, sizeof m / sizeof m[0]) != 0 || check(env)) return -3;
+    return 0;
+}
+
+/* Calls MAINCLASS.main(args) (class name with dots or slashes); 0, or 1 on a Java exception.
+ * A tool that calls System.exit ends the process there, as with the java launcher. */
+int sk_jvm_run_main(const char *mainclass, const char **args, int nargs) {
+    JNIEnv *env = sk_jvm_env();
+    if (!env) return -1;
+    char *name = strdup(mainclass);
+    if (!name) return -1;
+    for (char *q = name; *q; q++) if (*q == '.') *q = '/';
+    jclass c = (*env)->FindClass(env, name);
+    free(name);
+    if (!c || check(env)) return -2;
+    jmethodID m = (*env)->GetStaticMethodID(env, c, "main", "([Ljava/lang/String;)V");
+    if (!m || check(env)) return -3;
+    jclass sc = (*env)->FindClass(env, "java/lang/String");
+    jobjectArray a = (*env)->NewObjectArray(env, nargs, sc, NULL);
+    for (int i = 0; i < nargs; i++) {
+        jstring s = (*env)->NewStringUTF(env, args[i]);
+        (*env)->SetObjectArrayElement(env, a, i, s);
+        (*env)->DeleteLocalRef(env, s);
+    }
+    (*env)->CallStaticVoidMethod(env, c, m, a);
+    return check(env) ? 1 : 0;
+}
+
+/* After main returns: waits for the JVM's non-daemon threads, as the java launcher does. */
+void sk_jvm_destroy(void) {
+    (*jvm)->DetachCurrentThread(jvm);
+    (*jvm)->DestroyJavaVM(jvm);
 }

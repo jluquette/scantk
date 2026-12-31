@@ -7,6 +7,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
 
+mod bam;
+mod downsample;
+mod source;
+
 extern "C" {
     fn sk_reads_open(path: *const c_char, refp: *const c_char, threads: c_int) -> *mut c_void;
     fn sk_reads_header(r: *mut c_void, len: *mut usize) -> *const c_char;
@@ -16,6 +20,36 @@ extern "C" {
     fn sk_jvm_start(opts: *const *const c_char, n: c_int) -> c_int;
     fn sk_jvm_server_init(h: *const c_char, hlen: usize, reads: *const c_char, refp: *const c_char) -> c_int;
     fn sk_jvm_region(region: *const c_char, recs: *const u8, len: usize, n: c_int) -> c_long;
+    fn sk_jvm_register_reads() -> c_int;
+    fn sk_jvm_run_main(main: *const c_char, args: *const *const c_char, n: c_int) -> c_int;
+    fn sk_jvm_destroy();
+}
+
+/// `scantk-hc-rs java [JVM options] MAINCLASS [args]`: a java launcher (as bin/scantk runs java) whose JVM
+/// has RustReads' natives (piece A: the Java hc reads through htslib). -cp/-classpath set the class path.
+fn java_mode(a: &[String]) -> ! {
+    let mut opts: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < a.len() && a[i].starts_with('-') {
+        match a[i].as_str() {
+            "-cp" | "-classpath" | "--class-path" => {
+                opts.push(format!("-Djava.class.path={}", a.get(i + 1).unwrap_or_else(|| die("-cp needs a value"))));
+                i += 2;
+            }
+            _ => { opts.push(a[i].clone()); i += 1; }
+        }
+    }
+    let main = a.get(i).unwrap_or_else(|| die("java: no main class"));
+    let co: Vec<CString> = opts.iter().map(|o| CString::new(o.as_str()).unwrap()).collect();
+    let op: Vec<*const c_char> = co.iter().map(|c| c.as_ptr()).collect();
+    if unsafe { sk_jvm_start(op.as_ptr(), op.len() as c_int) } != 0 { die("cannot start the JVM (bad option?)"); }
+    if unsafe { sk_jvm_register_reads() } != 0 { die("cannot register RustReads' natives (class path?)"); }
+    let ca: Vec<CString> = a[i + 1..].iter().map(|x| CString::new(x.as_str()).unwrap()).collect();
+    let ap: Vec<*const c_char> = ca.iter().map(|c| c.as_ptr()).collect();
+    let m = CString::new(main.as_str()).unwrap();
+    let rc = unsafe { sk_jvm_run_main(m.as_ptr(), ap.as_ptr(), ap.len() as c_int) };
+    unsafe { sk_jvm_destroy() };
+    std::process::exit(if rc == 0 { 0 } else { 1 })
 }
 
 struct Reads(*mut c_void);
@@ -55,6 +89,7 @@ fn rss_kb() -> u64 {
 
 fn main() {
     let a: Vec<String> = std::env::args().collect();
+    if a.get(1).map(|x| x.as_str()) == Some("java") { java_mode(&a[2..]); }
     let get = |k: &str| a.iter().position(|x| x == k).and_then(|i| a.get(i + 1)).cloned();
     let reads = get("--reads").unwrap_or_else(|| die("--reads"));
     let refp = get("--ref").unwrap_or_else(|| die("--ref"));

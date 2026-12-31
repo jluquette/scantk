@@ -36,3 +36,23 @@ htsjdk SamReader on the same CRAM and compares every record's SAM text.
   The rise at 16-32 threads is JVM-side (GC of the decoded records, 1 GC thread per 4 workers).
   RSS at 1 thread is mostly the JVM's baseline; the 1 GB target at 1 thread leaves little room for
   the Java side, so the JVM's own share must be watched in stage 1.
+
+## Stage 1 in pieces (decided 2026-12-31, Joe away; each piece must leave the GVCF identical)
+
+- A. Java stays the driver; `scantk-hc-rs java ...` is a java launcher whose JVM has native reads.
+  With SCANTK_RUST_READS=1 (bin/scantk; tests only) every hc worker reads through htslib
+  (RustReads, a ReadsDataSource: GATK's shard sets the unit's padded intervals and iterates; htslib's
+  multi-region iterator gives each read once, as htsjdk's query does).
+- B. Rust runs HaplotypeCaller's standard read filters (bam.rs) and GATK's non-random positional
+  downsampling (downsample.rs) for each branch (MAPQ >= call MMQ; MAPQ 1 to call MMQ - 1), on the
+  same reads, alongside Java ("shadow mode"). Java checks each branch's stream after its own filters
+  and downsampler against Rust's kept reads, in order, and stops at the first difference. Chosen over
+  rewiring Java's per-branch pipelines, which would be thrown away in C/D.
+- C. Activity in Rust, checked the same way against Java's activity profile.
+- D. Inactive-region records (reference confidence, AD_MMQ1/DP_MMQ1, dbSNP IDs) in Rust, checked
+  against Java's lines; then Java's copies of B-D are switched off and only active regions cross.
+
+Results:
+- A (2026-12-31), 22:20-30 Mb, all identical: PTA C2 1 and 16 threads; 4643_neuron1 ds3, 8 threads,
+  50 kb random cuts; MDA C1, 1 Mb units. 1 thread: 308 vs 304 user CPU s (Java reading), peak RSS
+  1.53 vs 1.69 GB (Java still builds every read).

@@ -610,7 +610,7 @@ public final class ScantkHC extends AssemblyRegionWalker {
             b.startRandom = b.random;
             logger.info("scantk hc: calling at minimum mapping quality " + b.mmq + " -> " + b.path);
         }
-        main = new Worker(branches, ScantkEngineAccess.reads(this), ScantkEngineAccess.reference(this), features);
+        main = new Worker(branches, RustReads.ON ? rustReads() : ScantkEngineAccess.reads(this), ScantkEngineAccess.reference(this), features);
         workers.add(main);
         if (lowMmq >= 0) {
             main.lowRandom = RandomState.capture();
@@ -634,6 +634,12 @@ public final class ScantkHC extends AssemblyRegionWalker {
     }
 
     /** A further traversal thread's worker: its own engines and sources. */
+    /** scantk.rustReads (tests): a worker's reads from htslib through the Rust launcher (see RustReads). */
+    private RustReads rustReads() {
+        return new RustReads(ScantkEngineAccess.readPathStrings(this), ScantkEngineAccess.referencePathString(this),
+                getHeaderForReads());
+    }
+
     private Worker newWorker(final SAMFileHeader header) {
         final List<Branch> bs = new ArrayList<>();
         for (final Branch t : branches) {
@@ -641,7 +647,7 @@ public final class ScantkHC extends AssemblyRegionWalker {
             buildEngine(b, header);
             bs.add(b);
         }
-        final Worker w = new Worker(bs, ScantkEngineAccess.newReads(this), ScantkEngineAccess.newReference(this),
+        final Worker w = new Worker(bs, RustReads.ON ? rustReads() : ScantkEngineAccess.newReads(this), ScantkEngineAccess.newReference(this),
                 ScantkEngineAccess.newFeatures(this));
         w.swapRandom = false;
         return w;
@@ -682,6 +688,10 @@ public final class ScantkHC extends AssemblyRegionWalker {
     }
 
     private void logSummaries() {
+        if (RustReads.ON) {
+            logger.info("scantk.rustReads: reads from htslib; " + RustReads.CHECKED.get()
+                    + " branch reads checked against Rust's filters and downsampling, all equal");
+        }
         for (int k = 0; k < branches.size(); k++) {
             if (workers.size() == 1) {
                 logger.info("MAPQ " + branches.get(k).mmq + ": " + branches.get(k).readFilter.getSummaryLine());
@@ -1152,6 +1162,21 @@ public final class ScantkHC extends AssemblyRegionWalker {
                     }
                 };
             }
+            final RustReads rr = reads instanceof RustReads ? (RustReads) reads : null;
+            if (rr != null) {
+                // piece B: the same branches in Rust (docs/notes/rust-hc.md), checked against GATK's below
+                final int nb = branches.size() + (lowMmq >= 0 ? 1 : 0);
+                final int[] mins = new int[nb], maxs = new int[nb];
+                for (int k = 0; k < branches.size(); k++) {
+                    mins[k] = branches.get(k).mmq;
+                    maxs[k] = 256;
+                }
+                if (lowMmq >= 0) {
+                    mins[nb - 1] = lowMmq;
+                    maxs[nb - 1] = callMmq;
+                }
+                rr.configure(mins, maxs, Math.max(0, assemblyRegionArgs.maxReadsPerAlignmentStart));
+            }
             final ReadTee tee = new ReadTee(raw, branches.size() + (lowMmq >= 0 ? 1 : 0));
             unit = u;
             unitTee = tee;
@@ -1175,6 +1200,9 @@ public final class ScantkHC extends AssemblyRegionWalker {
                 final ReadsDownsampler downsampler = createDownsampler();
                 if (downsampler != null) {
                     reads = new ReadsDownsamplingIterator(reads, downsampler);
+                }
+                if (rr != null) {
+                    reads = rr.check(reads, k, "MAPQ " + lo + "-" + (hi - 1));
                 }
                 low = new LowReads(reads);
             }
@@ -1203,6 +1231,9 @@ public final class ScantkHC extends AssemblyRegionWalker {
                 final ReadsDownsampler downsampler = createDownsampler();
                 if (downsampler != null) {
                     reads = new ReadsDownsamplingIterator(reads, downsampler);
+                }
+                if (rr != null) {
+                    reads = rr.check(reads, k, "MAPQ " + mmq + "+");
                 }
                 if (regionLog != null) {
                     final Iterator<GATKRead> inner = reads;
