@@ -755,7 +755,7 @@ public final class ScantkHC extends AssemblyRegionWalker {
                     }
                 }
                 if (screenAssemblyOnly) {
-                    org.broadinstitute.hellbender.tools.walkers.haplotypecaller.readthreading.ScantkAssemblyScreen.set(
+                    org.broadinstitute.hellbender.tools.walkers.haplotypecaller.readthreading.ScantkAssemblyScreen.set(b.ctx,
                             r -> keep.contains(org.broadinstitute.hellbender.utils.read.ReadUtils.getSampleName(r, h)));
                 } else {
                     region.removeAll(drop);
@@ -795,7 +795,7 @@ public final class ScantkHC extends AssemblyRegionWalker {
                     iEvents = org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkIReads.events();
                     iFlags = org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkIReads.finish();
                 }
-                org.broadinstitute.hellbender.tools.walkers.haplotypecaller.readthreading.ScantkAssemblyScreen.clear();
+                org.broadinstitute.hellbender.tools.walkers.haplotypecaller.readthreading.ScantkAssemblyScreen.clear(b.ctx);
                 org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkLowMq.clear();
             }
             if (iReads) {

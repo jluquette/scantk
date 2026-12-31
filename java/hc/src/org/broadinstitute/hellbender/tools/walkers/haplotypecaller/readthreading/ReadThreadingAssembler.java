@@ -42,6 +42,9 @@ import java.util.*;
 import java.util.stream.Collectors;
 
 public final class ReadThreadingAssembler {
+    /** SCANTK: the engine's scantk state (ScantkEngineContext.attach); null outside scantk. */
+    public org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkEngineContext scantk = null;
+
     private static final Logger logger = LogManager.getLogger(ReadThreadingAssembler.class);
 
     static final int DEFAULT_NUM_PATHS_PER_GRAPH = 128;
@@ -154,7 +157,7 @@ public final class ReadThreadingAssembler {
         ParamUtils.isPositiveOrZero(pruneFactor, "Pruning factor cannot be negative");
 
         // SCANTK: genotype against haplotypes assembled earlier from pooled reads (scantk combine)
-        final ScantkHaplotypeReuse.Region reuse = ScantkHaplotypeReuse.replayFor(refLoc);
+        final ScantkHaplotypeReuse.Region reuse = ScantkHaplotypeReuse.replayFor(scantk, refLoc);
         if (reuse != null) {
             final AssemblyResultSet replayed = new AssemblyResultSet();
             replayed.setRegionForGenotyping(assemblyRegion);
@@ -168,7 +171,7 @@ public final class ReadThreadingAssembler {
         }
         // Note that error correction does not modify the original reads, which are used for genotyping TODO this might come before error correction /
         // SCANTK: assemble only the reads ScantkAssemblyScreen keeps (all of them unless scantk hc set a screen)
-        final List<GATKRead> assemblyReads = ScantkAssemblyScreen.filter(assemblyRegion.getReads());
+        final List<GATKRead> assemblyReads = ScantkAssemblyScreen.filter(scantk, assemblyRegion.getReads());
         List<GATKRead> correctedReads = readErrorCorrector == null ? assemblyReads : readErrorCorrector.correctReads(assemblyReads);
 
         // Revert clipped bases if necessary (since we do not want to assemble them)
@@ -211,15 +214,15 @@ public final class ReadThreadingAssembler {
             }
         }
         if ( graphHaplotypeHistogramPath != null ) { haplotypeHistogram.add((double)resultSet.getHaplotypeCount()); }
-        ScantkHaplotypeReuse.observed(assemblyRegion, refLoc, fullReferenceWithPadding, resultSet.getHaplotypeList());
+        ScantkHaplotypeReuse.observed(scantk, assemblyRegion, refLoc, fullReferenceWithPadding, resultSet.getHaplotypeList());
         // SCANTK: cells screened out of genotyping fed assembly; leave their reads out from here on
-        if (ScantkAssemblyScreen.genotypingDrop() != null) {
-            assemblyRegion.removeAll(assemblyRegion.getReads().stream().filter(ScantkAssemblyScreen.genotypingDrop())
+        if (ScantkAssemblyScreen.genotypingDrop(scantk) != null) {
+            assemblyRegion.removeAll(assemblyRegion.getReads().stream().filter(ScantkAssemblyScreen.genotypingDrop(scantk))
                     .collect(Collectors.toList()));
         }
         // SCANTK: record the pooled haplotypes; the engine sees only the reference and skips genotyping
-        if (ScantkHaplotypeReuse.recording()) {
-            ScantkHaplotypeReuse.store(assemblyRegion, refLoc, resultSet.getHaplotypeList());
+        if (ScantkHaplotypeReuse.recording(scantk)) {
+            ScantkHaplotypeReuse.store(scantk, assemblyRegion, refLoc, resultSet.getHaplotypeList());
             final AssemblyResultSet refOnly = new AssemblyResultSet();
             refOnly.setRegionForGenotyping(assemblyRegion);
             refOnly.setFullReferenceWithPadding(fullReferenceWithPadding);

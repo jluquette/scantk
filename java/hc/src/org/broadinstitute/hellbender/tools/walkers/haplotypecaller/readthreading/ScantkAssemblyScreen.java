@@ -3,39 +3,39 @@ package org.broadinstitute.hellbender.tools.walkers.haplotypecaller.readthreadin
 import java.util.List;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
+import org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkEngineContext;
 import org.broadinstitute.hellbender.utils.read.GATKRead;
 
 /**
- * scantk hc (E4b): which reads local assembly may use. scantk hc sets a screen
- * around each engine call; genotyping still sees every read of the region.
+ * scantk hc (E4b): which reads local assembly may use. scantk sets a screen on the engine's
+ * ScantkEngineContext around each engine call; genotyping still sees every read of the region.
+ * A null context (an engine scantk did not attach to) means no screen.
  */
 public final class ScantkAssemblyScreen {
-    private static final ThreadLocal<Predicate<GATKRead>> KEEP = new ThreadLocal<>();
-    private static final ThreadLocal<Predicate<GATKRead>> DROP = new ThreadLocal<>();
-
-    /** Reads to leave out of genotyping (after they have fed assembly). */
-    public static void setGenotypingDrop(final Predicate<GATKRead> drop) {
-        DROP.set(drop);
-    }
-
-    static Predicate<GATKRead> genotypingDrop() {
-        return DROP.get();
-    }
 
     private ScantkAssemblyScreen() {
     }
 
-    public static void set(final Predicate<GATKRead> keep) {
-        KEEP.set(keep);
+    /** Reads to leave out of genotyping (after they have fed assembly). */
+    public static void setGenotypingDrop(final ScantkEngineContext c, final Predicate<GATKRead> drop) {
+        c.screenDrop = drop;
     }
 
-    public static void clear() {
-        KEEP.remove();
-        DROP.remove();
+    static Predicate<GATKRead> genotypingDrop(final ScantkEngineContext c) {
+        return c == null ? null : c.screenDrop;
     }
 
-    static List<GATKRead> filter(final List<GATKRead> reads) {
-        final Predicate<GATKRead> keep = KEEP.get();
+    public static void set(final ScantkEngineContext c, final Predicate<GATKRead> keep) {
+        c.screenKeep = keep;
+    }
+
+    public static void clear(final ScantkEngineContext c) {
+        c.screenKeep = null;
+        c.screenDrop = null;
+    }
+
+    static List<GATKRead> filter(final ScantkEngineContext c, final List<GATKRead> reads) {
+        final Predicate<GATKRead> keep = c == null ? null : c.screenKeep;
         return keep == null ? reads : reads.stream().filter(keep).collect(Collectors.toList());
     }
 }
