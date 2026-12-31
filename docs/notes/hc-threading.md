@@ -234,6 +234,20 @@ extends LoglessPairHMM, so it may add to them) are log statistics only; `ReadCon
 
 Test: N engines in one process, sequential, then concurrent, byte-identical to one engine.
 
+**Step 2 progress.**
+- 02bea43: `ScantkEngineContext` (package ...haplotypecaller), attached by ScantkHC to every genotyping
+  engine of each Branch's HaplotypeCallerEngine. First member: the region's haplotype count and
+  fingerprint, recorded by the shadowed genotyping engine from the read likelihoods it receives. This
+  also fixed a bug: the count was a NativePairHMM static, and NativePairHMM is installed only where GATK
+  picks its Java PairHMM (Apple silicon); on x86 GATK keeps its AVX PairHMM, so `SCANTK_HC_NHAP` was 0 on
+  every Linux run. Now the per-record values equal those scantk's PairHMM gives (checked on the e2e
+  slice with GATK forced to LOGLESS_CACHING, old vs new build, and new build AVX vs Java PairHMM).
+- Found on the way (Linux x86): GATK's AVX PairHMM is the OpenMP one, 4 threads per engine by default
+  (`--native-pair-hmm-threads`). With N engines that is up to 4N threads: threaded hc must set it to 1
+  per engine (and CPU-time comparisons must note it). And combine's `--skip-identical-haplotypes`
+  (collate's default preset) works only inside NativePairHMM, so on Linux it is silently not applied:
+  O2 collate runs score every pair (more exact, slower than intended). Reported to Joe; not changed.
+
 ### 6.2 Work units, overlaps and stitching (removes edge effects)
 The scheduler deals in numbered work units, not "10 Mb pieces": a unit is a piece now and an assembly
 region (or activity chunk) in option 4.
