@@ -54,7 +54,7 @@ public final class RustReads implements ReadsDataSource {
     }
 
     private final SAMFileHeader header;
-    private long handle;
+    private volatile long handle;
     private long generation;   // the current query; an iterator of an earlier query is over (the native side moved on)
 
     public RustReads(final List<String> paths, final String ref, final SAMFileHeader header) {
@@ -83,7 +83,7 @@ public final class RustReads implements ReadsDataSource {
             final String c = iv.getContig();
             regs[i] = (c.indexOf(':') >= 0 ? "{" + c + "}" : c) + ":" + iv.getStart() + "-" + iv.getEnd();
         }
-        final int rc = nQueryMulti(handle, regs);
+        final int rc = nQueryMulti(h(), regs);
         if (rc != 0) {
             throw new IllegalStateException("scantk.rustReads: query " + ivs + " failed (" + rc + ")");
         }
@@ -130,7 +130,7 @@ public final class RustReads implements ReadsDataSource {
 
     /** Branch k: reads with min[k] <= MAPQ < max[k] that pass HaplotypeCaller's standard filters; target: reads per start (0: all). */
     public void configure(final int[] min, final int[] max, final int target) {
-        nConfigure(handle, min, max, target);
+        nConfigure(h(), min, max, target);
     }
 
     /** Piece B: checks that `it` (branch k after GATK's filters and downsampling) yields the reads Rust kept, in order. */
@@ -181,19 +181,19 @@ public final class RustReads implements ReadsDataSource {
         if (handle == 0) {
             throw new IllegalStateException("scantk.rustReads: read after close");
         }
-        return nNext(handle);
+        return nNext(h());
     }
 
     private synchronized int[] kept(final int k, final int from) {
         if (handle == 0) {
             throw new IllegalStateException("scantk.rustReads: check after close");
         }
-        return nKept(handle, k, from);
+        return nKept(h(), k, from);
     }
 
     /** isActive's constants, from GATK (see rust/hc/src/activity.rs Consts). */
     public void setConsts(final double[] d, final int nj, final int[] b) {
-        nSetConsts(handle, d, nj, b);
+        nSetConsts(h(), d, nj, b);
     }
 
     private final double[] act = new double[3];
@@ -203,7 +203,7 @@ public final class RustReads implements ReadsDataSource {
         if (handle == 0) {
             throw new IllegalStateException("scantk.rustReads: activity after close (thread " + Thread.currentThread().getName() + ")");
         }
-        if (nActivity(handle, k, pos, ref, act) != 0) {
+        if (nActivity(h(), k, pos, ref, act) != 0) {
             throw new IllegalStateException("scantk.rustReads: activity without constants");
         }
         return act;
@@ -214,7 +214,7 @@ public final class RustReads implements ReadsDataSource {
         if (handle == 0) {
             throw new IllegalStateException("scantk.rustReads: setRegionArgs after close");
         }
-        nSetRegionArgs(handle, b, threshold, kernel);
+        nSetRegionArgs(h(), b, threshold, kernel);
     }
 
     /** Piece E: the current query's traversal intervals and forced-allele spans (start, end pairs; one contig). */
@@ -222,7 +222,7 @@ public final class RustReads implements ReadsDataSource {
         if (handle == 0) {
             throw new IllegalStateException("scantk.rustReads: shard after close");
         }
-        if (nShard(handle, contig, ivs, forced) != 0) {
+        if (nShard(h(), contig, ivs, forced) != 0) {
             throw new IllegalStateException("scantk.rustReads: shard on " + contig + " failed (unknown contig or no reference index)");
         }
     }
@@ -232,7 +232,7 @@ public final class RustReads implements ReadsDataSource {
         if (handle == 0) {
             throw new IllegalStateException("scantk.rustReads: nextRegion after close");
         }
-        return nNextRegion(handle, k);
+        return nNextRegion(h(), k);
     }
 
     /** Lean mode (scantk.rustLean, tests): Rust reads, builds regions and computes inactive regions' records. */
@@ -243,7 +243,7 @@ public final class RustReads implements ReadsDataSource {
         if (handle == 0) {
             throw new IllegalStateException("scantk.rustReads: leanNext after close");
         }
-        return nLeanNext(handle, k, low);
+        return nLeanNext(h(), k, low);
     }
 
     /** Lean mode: the last active region's reads then its lower-MAPQ reads (nHi + nLo records). */
@@ -251,7 +251,7 @@ public final class RustReads implements ReadsDataSource {
         if (handle == 0) {
             throw new IllegalStateException("scantk.rustReads: leanReads after close");
         }
-        final byte[] b = nLeanReads(handle);
+        final byte[] b = nLeanReads(h());
         final List<GATKRead> out = new java.util.ArrayList<>();
         final BAMRecordCodec codec = new BAMRecordCodec(header);
         codec.setInputStream(new ByteArrayInputStream(b));
@@ -264,12 +264,12 @@ public final class RustReads implements ReadsDataSource {
 
     /** Unit cut bookkeeping in Rust: set the unit's and the next unit's padStart (0: none). */
     public synchronized void setReach(final int padStart, final int nextPadStart) {
-        nReach(handle, true, padStart, nextPadStart);
+        nReach(h(), true, padStart, nextPadStart);
     }
 
     /** [reach, next reach] over the raw reads Rust has read so far. */
     public synchronized long[] reach() {
-        return nReach(handle, false, 0, 0);
+        return nReach(h(), false, 0, 0);
     }
 
     /** Piece E checks: regions compared (all equal, or the run stops). */
@@ -280,7 +280,7 @@ public final class RustReads implements ReadsDataSource {
         if (handle == 0) {
             throw new IllegalStateException("scantk.rustReads: setRcConsts after close");
         }
-        nSetRcConsts(handle, d, b, t);
+        nSetRcConsts(h(), d, b, t);
     }
 
     /**
@@ -293,7 +293,7 @@ public final class RustReads implements ReadsDataSource {
             throw new IllegalStateException("scantk.rustReads: refConf after close");
         }
         final int[] out = new int[9 * (spanEnd - spanStart + 1)];
-        final int rc = nRefConf(handle, hi, lo, spanStart, spanEnd, padStart, padEnd, ref, out);
+        final int rc = nRefConf(h(), hi, lo, spanStart, spanEnd, padStart, padEnd, ref, out);
         if (rc != 0) {
             throw new IllegalStateException("scantk.rustReads: refConf failed (" + rc + ")");
         }
@@ -337,6 +337,15 @@ public final class RustReads implements ReadsDataSource {
     }
     @Override public SAMFileHeader getHeader() { return header; }
     @Override public boolean supportsSerialIteration() { return false; }
+
+    /** The native handle; an error (not a crash in native code) once closed, e.g. by a failing run's cleanup. */
+    private long h() {
+        final long x = handle;
+        if (x == 0) {
+            throw new IllegalStateException("scantk.rustReads: the native reader is closed");
+        }
+        return x;
+    }
 
     @Override
     public synchronized void close() {

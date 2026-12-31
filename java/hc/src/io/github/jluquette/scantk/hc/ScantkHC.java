@@ -1304,6 +1304,15 @@ public final class ScantkHC extends AssemblyRegionWalker {
             }
         } finally {
             pool.shutdownNow();
+            // let workers leave native code before closeTool closes their readers (a failing run's
+            // cleanup must not pull a Rust reader from under a worker)
+            try {
+                if (!pool.awaitTermination(120, java.util.concurrent.TimeUnit.SECONDS)) {
+                    logger.warn("scantk hc: workers still running 120 s after the traversal stopped");
+                }
+            } catch (final InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
         }
     }
 
