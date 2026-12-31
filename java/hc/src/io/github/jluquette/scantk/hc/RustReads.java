@@ -38,6 +38,21 @@ public final class RustReads implements ReadsDataSource {
     private static native byte[] nLeanReads(long h);
     private static native long[] nReach(long h, boolean set, long a, long b);
     private static native void nSetRcConsts(long h, double[] d, int[] b, byte[] t);
+    private static native int nLikInit(int[] ints, byte[] cache);
+    private static native int nLik(int[] ints, byte[] bases, byte[] quals, byte[] bi, byte[] bd, int[] hlens, byte[] haps,
+                                   double[] out, byte[] qualsOut);
+
+    /** Stage 3: read likelihoods' settings (rust/hc/src/lik.rs rs_lik_init); the kernel (2 AVX-512, 1 AVX) or < 0. */
+    public static int likInit(final int[] ints, final byte[] cache) {
+        return nLikInit(ints, cache);
+    }
+
+    /** Stage 3: one sample's read likelihoods (rust/hc/src/lik.rs likelihoods). */
+    public static void lik(final int[] ints, final byte[] bases, final byte[] quals, final byte[] bi, final byte[] bd,
+                           final int[] hlens, final byte[] haps, final double[] out, final byte[] qualsOut) {
+        nLik(ints, bases, quals, bi, bd, hlens, haps, out, qualsOut);
+    }
+
     private static native int nRefConfGiven(long h, int[] ints, int[] cig, byte[] bases, byte[] quals, int spanStart,
                                             int spanEnd, int padStart, byte[] ref, int[] out);
     private static native int nRefConf(long h, int[] hi, int[] lo, int spanStart, int spanEnd, int padStart, int padEnd,

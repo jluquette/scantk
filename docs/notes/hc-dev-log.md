@@ -2732,3 +2732,9 @@ region assembly (AssemblyRegionIterator's read cache) is a separate later step.
   size); -Dscantk.hc.workerBgzf=false for the old layout. Launcher heap default left unchanged.
 - Found: chr22-extract test CRAMs make htslib load all of chr22 per worker (multi-reference slices);
   1.4-1.6 GB of their RSS at 32 threads. Test-data artifact; WGS CRAMs do not.
+
+## 2026-12-31: stage 3 piece A, read likelihoods in Rust (Joe away)
+
+- Vendored GKL 0.9.1's PairHMM (c/gkl_pairhmm) and ported modifyReadQualities to Rust (lik.rs);
+  -Dscantk.rustLik=check|use. 14.4 M likelihoods bit-identical on PTA/MDA/Lodato 10 Mb, GVCFs identical,
+  CPU -4%. Off by default, like rustAsm and rustRefConf (flip all three together once stage 3 is done).

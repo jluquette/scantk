@@ -306,3 +306,24 @@ CPU at 32 threads is now 572-600 s against 506 s at 1 thread (+13-18%; target <=
 less GC. RSS meets the <= 4 GB target with the WGS CRAM at -Xmx2g. The launcher's default heap for
 --threads N (1 GB + 0.5 GB per thread) is unchanged: it also serves the Java path, and whole genomes
 may have deeper stretches than chr22; -Xmx2g suffices for lean chr22 at 32 threads.
+
+## Stage 3, piece A: read likelihoods in Rust (2026-12-31, Joe away)
+
+Before stage 3, where PTA C2's 10 Mb use-mode CPU went (197 s with -XX:+CITime): JIT compilation 21.8 s
+(a per-JVM cost), GC 0.6 s, PairHMM 60.4 s, Rust assembly 30.6 s, Rust lean path 21.4 s, so roughly
+55 s of Java work (genotyping and annotations, read preparation, ScantkLowMq pileups, trimming, dbSNP).
+PairHMM's own cost cannot shrink without changing its arithmetic (GKL's AVX-512 kernel defines the
+numbers), so stage 3 removes the Java around it.
+- c/gkl_pairhmm: GKL 0.9.1's PairHMM sources, unmodified, plus sk_gkl_pairhmm.cc doing what
+  IntelPairHmm.cc does (float first, double below MIN_ACCEPTED). Built with GKL's flags; the entry file
+  (no AVX flags) links first, as IntelPairHmm.cc does in GKL's library, so the tables come from the
+  same non-FMA code. The calling Java worker thread's MXCSR (FTZ) applies, as for GKL.
+- rust/hc/src/lik.rs: modifyReadQualities (BI/BD or 45, the PCR indel model over ScantkStr's
+  run-length repeat counts, MAPQ cap, minimum qualities), the constant GCP, GKL testcases read-major.
+- Shadowed PairHMMLikelihoodCalculationEngine: -Dscantk.rustLik=check|use (ScantkRustLik). Rust fills
+  the sample matrix and the HMM quality attributes; normalization and the poorly-modeled filter stay
+  in Java.
+- Check, 22:20-30 Mb: PTA C2 6,552,982, MDA C2 6,101,828, 4643_neuron1 1,768,567 likelihoods, all equal
+  to GATK's bit for bit (and the HMM qualities); every GVCF identical.
+- CPU side by side (rustAsm=use, rustRefConf=use in both): PTA 191.5 -> 182.8 (-4.5%), Lodato
+  128.4 -> 123.7 (-3.6%).

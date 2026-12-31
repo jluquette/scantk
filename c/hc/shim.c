@@ -270,6 +270,10 @@ extern int rs_lean_next(rs_source *s, int k, int low, const int32_t **out);
 extern void rs_lean_reads(rs_source *s, const uint8_t **out, size_t *len);
 extern void rs_reach(rs_source *s, int set, int64_t a, int64_t b, int64_t *out);
 extern void rs_set_rc_consts(rs_source *s, const double *d, int nd, const int *b, const uint8_t *t);
+extern int rs_lik_init(const int32_t *ints, const uint8_t *cache, int ncache);
+extern int rs_lik(const int32_t *ints, int nints, const uint8_t *bases, const uint8_t *quals, int nb, const uint8_t *bi,
+                  int nbi, const uint8_t *bd, int nbd, const int32_t *hlens, int nh, const uint8_t *haps, int nhb,
+                  double *out, uint8_t *quals_out);
 extern int rs_refconf_given(rs_source *s, const int32_t *ints, int nreads, const int32_t *cig, int ncig,
                             const uint8_t *bases, const uint8_t *quals, int nbases, int64_t span_s, int64_t span_e,
                             int64_t pad_s, const uint8_t *refb, int nref, int32_t *out);
@@ -536,6 +540,55 @@ static jint JNICALL rr_refconf_given(JNIEnv *env, jclass c, jlong h, jintArray i
     return rc;
 }
 
+/* Stage 3: read likelihoods' settings (once per process); the kernel (2 AVX-512, 1 AVX) or <0. */
+static jint JNICALL rr_lik_init(JNIEnv *env, jclass c, jintArray ints, jbyteArray cache) {
+    (void) c;
+    if ((*env)->GetArrayLength(env, ints) < 4) { throw_ise(env, "rs_lik_init: bad arguments"); return -3; }
+    jsize nc = (*env)->GetArrayLength(env, cache);
+    jint *iv = (*env)->GetIntArrayElements(env, ints, NULL);
+    jbyte *cv = (*env)->GetByteArrayElements(env, cache, NULL);
+    int r = rs_lik_init((const int32_t *) iv, (const uint8_t *) cv, nc);
+    (*env)->ReleaseByteArrayElements(env, cache, cv, JNI_ABORT);
+    (*env)->ReleaseIntArrayElements(env, ints, iv, JNI_ABORT);
+    return r;
+}
+
+/* Stage 3: one sample's read likelihoods (rust/hc/src/lik.rs); 0, or throws. */
+static jint JNICALL rr_lik(JNIEnv *env, jclass c, jintArray ints, jbyteArray bases, jbyteArray quals, jbyteArray bi,
+                           jbyteArray bd, jintArray hlens, jbyteArray haps, jdoubleArray out, jbyteArray qout) {
+    (void) c;
+    jsize ni = (*env)->GetArrayLength(env, ints), nb = (*env)->GetArrayLength(env, bases);
+    jsize nbi = (*env)->GetArrayLength(env, bi), nbd = (*env)->GetArrayLength(env, bd);
+    jsize nh = (*env)->GetArrayLength(env, hlens), nhb = (*env)->GetArrayLength(env, haps);
+    if (ni % 4 != 0 || (*env)->GetArrayLength(env, quals) != nb || (*env)->GetArrayLength(env, qout) != nb
+            || (*env)->GetArrayLength(env, out) != (ni / 4) * nh) {
+        throw_ise(env, "rs_lik: bad arguments");
+        return -3;
+    }
+    jint *iv = (*env)->GetIntArrayElements(env, ints, NULL);
+    jbyte *bv = (*env)->GetByteArrayElements(env, bases, NULL);
+    jbyte *qv = (*env)->GetByteArrayElements(env, quals, NULL);
+    jbyte *biv = (*env)->GetByteArrayElements(env, bi, NULL);
+    jbyte *bdv = (*env)->GetByteArrayElements(env, bd, NULL);
+    jint *hv = (*env)->GetIntArrayElements(env, hlens, NULL);
+    jbyte *hb = (*env)->GetByteArrayElements(env, haps, NULL);
+    jdouble *ov = (*env)->GetDoubleArrayElements(env, out, NULL);
+    jbyte *qo = (*env)->GetByteArrayElements(env, qout, NULL);
+    int r = rs_lik((const int32_t *) iv, ni, (const uint8_t *) bv, (const uint8_t *) qv, nb, (const uint8_t *) biv, nbi,
+                   (const uint8_t *) bdv, nbd, (const int32_t *) hv, nh, (const uint8_t *) hb, nhb, ov, (uint8_t *) qo);
+    (*env)->ReleaseByteArrayElements(env, qout, qo, r == 0 ? 0 : JNI_ABORT);
+    (*env)->ReleaseDoubleArrayElements(env, out, ov, r == 0 ? 0 : JNI_ABORT);
+    (*env)->ReleaseByteArrayElements(env, haps, hb, JNI_ABORT);
+    (*env)->ReleaseIntArrayElements(env, hlens, hv, JNI_ABORT);
+    (*env)->ReleaseByteArrayElements(env, bd, bdv, JNI_ABORT);
+    (*env)->ReleaseByteArrayElements(env, bi, biv, JNI_ABORT);
+    (*env)->ReleaseByteArrayElements(env, quals, qv, JNI_ABORT);
+    (*env)->ReleaseByteArrayElements(env, bases, bv, JNI_ABORT);
+    (*env)->ReleaseIntArrayElements(env, ints, iv, JNI_ABORT);
+    if (r != 0) throw_ise(env, "rs_lik failed (see stderr)");
+    return r;
+}
+
 static void JNICALL rr_close(JNIEnv *env, jclass c, jlong h) {
     (void) env; (void) c;
     rs_close((rs_source *) (intptr_t) h);
@@ -609,6 +662,8 @@ int sk_jvm_register_reads(void) {
         {"nRefConf", "(J[I[IIIII[B[I)I", (void *) rr_refconf},
         {"nRefConfGiven", "(J[I[I[B[BIII[B[I)I", (void *) rr_refconf_given},
         {"nClose", "(J)V", (void *) rr_close},
+        {"nLikInit", "([I[B)I", (void *) rr_lik_init},
+        {"nLik", "([I[B[B[B[B[I[B[D[B)I", (void *) rr_lik},
         {"nAsmInit", "([I[D)I", (void *) rr_asm_init},
         {"nAsm", "([B[B[B[I[IZ)[B", (void *) rr_asm},
     };
