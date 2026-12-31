@@ -141,3 +141,20 @@ Results:
   O2 without -Werror). Without it the workers do not get flush-to-zero and GKL's PairHMM costs about
   7x (hc-threading.md, FTZ fix): PairHMM 410 s summed at 4 threads vs 54 s at 1. ScantkHC now warns
   when the library is missing at more than one thread. Rerun with the library: below.
+- Thread scaling with the library (PTA C2 22:20-30 Mb; t4/t8 runs side by side, t32 alone; all
+  identical to the reference GVCF; user CPU s, peak RSS, wall s):
+
+  | run | CPU s | peak RSS | wall s |
+  |---|---|---|---|
+  | lean t1, -Xmx3g | 262 | 1.41 GB | 227 |
+  | lean t4, -Xmx2g | 255 | 2.56 GB | 62 |
+  | lean t8, -Xmx2g | 291 | 2.78 GB | 35 |
+  | lean t32, -Xmx3g | 410 | 4.57 GB | 23 |
+  | Java t1, -Xmx3g | 300 | 1.77 GB | 261 |
+  | Java t4, -Xmx3g | 309 | 3.56 GB | 80 |
+  | Java t32, -Xmx8g | 474 | 9.28 GB | 23 |
+
+  Lean is 82-87% of Java's CPU at every thread count. Both rise about 1.6x from 1 to 32 threads; the
+  node is a 96-core Xeon 8468 shared with other users (clock 0.8-3.8 GHz), so part of the rise is the
+  clock dropping with all 32 of our cores busy, which CPU seconds cannot separate (no perf on O2).
+  At 32 threads 10 Mb is only 200 units, about 6 per worker, so the tail also costs.
