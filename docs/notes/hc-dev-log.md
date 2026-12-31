@@ -2687,3 +2687,15 @@ region assembly (AssemblyRegionIterator's read cache) is a separate later step.
   ScantkHC now warns when it is missing at >1 thread. Thread scaling is being re-measured.
 - The stage 1 CPU target (70% of Java) cannot be reached in stage 1: Rust is ~21 s of ~240 s; the rest is
   GATK's active-region work, which stages 2-3 move.
+
+## 2026-12-31: Rust hc stage 2 (assembly) (Joe away; decisions logged)
+
+- rust/hc/src/asm: GATK's local assembly (sequence-graph path) in Rust. Shadow check over 3 sets of
+  22:20-30 Mb: 47,440 regions, all haplotype lists identical (bases, cigar, score bits, kmer, order).
+  Use mode (Rust's haplotypes feed GATK's genotyping): GVCFs identical; CPU -8 to -14% vs lean.
+- Decision: the assembler's Smith-Waterman calls GKL 0.9.1's own AVX-512 kernel (vendored in
+  c/gkl_sw, MIT license, unmodified) instead of a scalar port: it is what GATK runs on x86, so cigars
+  match by construction, and the scalar port cost 6x more. Built with g++ into libscantkhcrs.a.
+- Whole-chr22 lean: identical at 1 and 32 threads; 74% of the Java hc's CPU at 1 thread. 32 threads
+  needs a big Java heap (OOM at -Xmx3g, as for the Java hc); RSS target at 32 threads not met.
+- Details: rust-hc.md, "Stage 2".

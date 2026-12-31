@@ -15,12 +15,13 @@ use std::time::Instant;
 
 /// SCANTK_RS_TIMES: nanoseconds per stage (build, prune, cycle/complexity tests, dangling ends, seq graph,
 /// k-best paths, haplotype cigars, all of rs_asm, Smith-Waterman), then SW calls and matrix cells.
-pub static TIMES: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
+pub static TIMES: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
 pub fn add_time(i: usize, t0: Instant) { TIMES[i].fetch_add(t0.elapsed().as_nanos() as u64, Relaxed); }
 pub fn times_string() -> String {
     let t: Vec<f64> = TIMES.iter().take(9).map(|x| x.load(Relaxed) as f64 / 1e9).collect();
-    format!("SCANTK_RS_ASM_TIMES build {:.2} prune {:.2} tests {:.2} dangling {:.2} seq {:.2} kbest {:.2} cigar {:.2} total {:.2} sw {:.2} sw_calls {} sw_cells {}",
-            t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7], t[8], TIMES[9].load(Relaxed), TIMES[10].load(Relaxed))
+    format!("SCANTK_RS_ASM_TIMES build {:.2} prune {:.2} tests {:.2} dangling {:.2} seq {:.2} kbest {:.2} cigar {:.2} total {:.2} sw {:.2} sw_calls {} sw_cells {} (build: nonunique {:.2})",
+            t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7], t[8], TIMES[9].load(Relaxed), TIMES[10].load(Relaxed),
+            TIMES[11].load(Relaxed) as f64 / 1e9)
 }
 use rt::{RtGraph, SeqForKmers};
 use sw::{Cig, Overhang, SwParams};

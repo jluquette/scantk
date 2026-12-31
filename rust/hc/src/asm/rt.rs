@@ -23,31 +23,36 @@ pub struct RtGraph {
     pub min_matching_dangling: i32,
 }
 
-fn non_unique_kmers(s: &SeqForKmers, k: usize) -> Vec<Vec<u8>> {
-    // determineNonUniqueKmers: kmers from position 0 (not start) to stop - k
-    let mut all: HashSet<&[u8]> = HashSet::default();
-    let mut out = Vec::new();
-    if s.stop < k { return out; }
+fn non_unique_kmers<'a>(s: &SeqForKmers<'a>, k: usize, all: &mut HashSet<&'a [u8]>, out: &mut Vec<&'a [u8]>) {
+    // determineNonUniqueKmers: kmers from position 0 (not start) to stop - k; `all` is scratch (cleared here)
+    all.clear();
+    if s.stop < k { return; }
     for i in 0..=(s.stop - k) {
         let km = &s.seq[i..i + k];
-        if !all.insert(km) { out.push(km.to_vec()); }
+        if !all.insert(km) { out.push(km); }
     }
-    out
 }
 
 /// ReadThreadingGraph.determineNonUniqueKmers(ref) is non-empty
 pub fn ref_has_non_unique_kmers(refb: &[u8], k: usize) -> bool {
-    !non_unique_kmers(&SeqForKmers { seq: refb, start: 0, stop: refb.len(), count: 1, is_ref: true }, k).is_empty()
+    let (mut all, mut out) = (HashSet::default(), Vec::new());
+    non_unique_kmers(&SeqForKmers { seq: refb, start: 0, stop: refb.len(), count: 1, is_ref: true }, k, &mut all, &mut out);
+    !out.is_empty()
 }
 
 impl RtGraph {
     /// Builds the graph from the pending sequences, grouped by sample in first-seen order (the reference
     /// is its own sample, first): buildGraphIfNecessary.
     pub fn build(k: usize, samples: &[Vec<SeqForKmers>], min_matching_dangling: i32) -> Result<RtGraph, String> {
-        let mut non_unique = HashSet::default();
+        let t0 = std::time::Instant::now();
+        let mut non_unique: HashSet<Vec<u8>> = HashSet::default();
+        let (mut all, mut dup) = (HashSet::default(), Vec::new());
         for s in samples.iter().flatten() {
-            for km in non_unique_kmers(s, k) { non_unique.insert(km); }
+            dup.clear();
+            non_unique_kmers(s, k, &mut all, &mut dup);
+            for &km in &dup { if !non_unique.contains(km) { non_unique.insert(km.to_vec()); } }
         }
+        super::add_time(11, t0);
         let mut rt = RtGraph { g: Graph::new(k), k, kmer_map: HashMap::default(), non_unique, ref_source: None,
                                min_matching_dangling };
         for sample in samples {

@@ -158,3 +158,51 @@ Results:
   node is a 96-core Xeon 8468 shared with other users (clock 0.8-3.8 GHz), so part of the rise is the
   clock dropping with all 32 of our cores busy, which CPU seconds cannot separate (no perf on O2).
   At 32 threads 10 Mb is only 200 units, about 6 per worker, so the tail also costs.
+- Whole chr22 (Lodato 4643_neuron1 with --bulk 4643_liver.crev; lean; both identical to the Java hc's
+  GVCF, 51,304,566 records): 1 thread -Xmx2g serial GC 506 CPU s, 1.81 GB peak RSS (Java hc: 686 s,
+  1.93 GB; 74%); 32 threads -Xmx16g 815 CPU s, 20.4 GB, 79 s wall (Java hc at 32 threads, -Xmx16g:
+  1539 s, 18 GB). A first try at 32 threads with -Xmx3g ran out of Java heap (the Java hc needs a
+  large heap there too), so the 4 GB at 32 threads target is not met on a whole chromosome; the Java
+  side holds each worker's active region (reads, haplotypes, likelihoods) and some regions near the
+  centromere are large.
+
+## Stage 2: assembly in Rust (2026-12-31, Joe away)
+
+rust/hc/src/asm ports ReadThreadingAssembler.runLocalAssembly for HaplotypeCaller's default path
+(sequence graphs, GATK 4.7.0.0): graph.rs (jgrapht's DirectedSpecifics semantics: insertion-ordered
+vertices and edges, per-vertex edge lists, no multi-edges), rt.rs (ReadThreadingGraph: non-unique
+k-mers, threading per sample with MultiSampleEdge's pruning counts, LowWeightChainPruner, dangling
+head/tail recovery with its Smith-Waterman, seq graph conversion), seq.rs (SeqGraph.simplifyGraph:
+zip linear chains, merge diamonds/tails, split/merge common suffixes, to a fixed point), kbest.rs
+(GraphBasedKBestHaplotypeFinder: cycle removal, the Java PriorityQueue's exact sift order, scores from
+the JVM's Math.log10 table), sw.rs (CigarUtils.calculateCigar and its left-alignment; the aligner is
+GKL 0.9.1's AVX-512/AVX2 kernel, vendored in c/gkl_sw, which GATK's SmithWatermanIntelAligner calls;
+a scalar port of SmithWatermanJavaAligner remains for machines without AVX2), mod.rs (kmer sizes,
+the up-to-6 larger-k retries, findBestPaths' LinkedHashSet of haplotypes and its handling of the
+reference haplotype). Not ported (Rust declines and Java assembles): adaptive pruning, more than one
+pruning sample, junction trees (linked de Bruijn graphs), error correction of reads.
+
+- Interface: RustReads.nAsmInit (settings, once) and nAsm (one region: reference haplotype; reads after
+  hardClipSoftClippedBases as bases, qualities, lengths, sample ids). -Dscantk.rustAsm=check repeats
+  every region's assembly in Rust and compares the haplotype lists (bases, reference flag, cigar, score
+  bit for bit, kmer size, order); -Dscantk.rustAsm=use takes Rust's haplotypes (AssemblyResultSet as
+  findBestPaths leaves it: replaceAllHaplotypes in Rust's order, the reference haplotype object where
+  it was). Both need scantk-hc-rs; tests only for now.
+- Check (22:20-30 Mb, 4 threads each): PTA C2 18,744 regions, MDA C2 13,920, 4643_neuron1 14,776, all
+  identical (282,644 haplotypes), on the first run of the port.
+- Cost: with a scalar Smith-Waterman the port was slower than GATK's assembly (SW 8.2 of 11.7 s per
+  2 Mb: 1.7 G matrix cells). GKL's kernel, an FxHash-style hasher and reused k-mer sets bring it to 3.6 s
+  (SW 0.9, graph building 1.3, seq graphs 0.5). Use mode, 22:20-30 Mb, 1 thread, -Xmx512m serial GC,
+  six runs side by side, all GVCFs identical (PTA also to the Java hc's):
+
+  | set | lean CPU s | lean + Rust assembly CPU s |
+  |---|---|---|
+  | PTA C2 | 238.2 | 204.4 (-14%) |
+  | MDA C2 | 192.1 | 177.2 (-8%) |
+  | 4643_neuron1 | 158.2 | 136.1 (-14%) |
+
+  PTA C2 at 204 s is 68-73% of the Java hc (279-300 s), about the stage 1 CPU target.
+- Profile of use mode (JFR, 2 Mb PTA C2, 1 thread): native samples: GKL PairHMM 45%, Rust assembly 28%,
+  Rust region making 22%. Java samples: MannWhitneyU's exact permutation test (RankSum annotations)
+  12%, active-region pileups for the reference model (LocusIteratorByState) 11%, the PCR indel error
+  model's tandem repeat search 10%, PairHMM's Java side 9%.
