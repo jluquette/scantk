@@ -426,6 +426,16 @@ public final class ScantkHC extends AssemblyRegionWalker {
         }
     }
 
+    /**
+     * GATK's non-random positional downsampling (read-name hash), unless -Dscantk.downsampling=random
+     * (tests against stock GATK only): see {@link Downsampling}. GATK reads this from a field
+     * initializer, before this class's fields exist, so it must not depend on arguments.
+     */
+    @Override
+    public boolean nonRandomDownsamplingMode() {
+        return Downsampling.NON_RANDOM;
+    }
+
     @Override
     public void onTraversalStart() {
         makeBranches();

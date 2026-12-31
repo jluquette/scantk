@@ -309,7 +309,7 @@ final class ReadTape {
                 }
             };
             it = new ReadFilteringIterator(it, filter);
-            downsampler = new PositionalDownsampler(maxPerStart, h);
+            downsampler = Downsampling.positional(maxPerStart, h);
             return new ReadsDownsamplingIterator(it, downsampler);
         }
 

@@ -1,14 +1,17 @@
 #!/usr/bin/env bash
-# A contig's scantk hc output must not depend on which other contigs the run covers
-# (--per-contig-random-state, the default):
+# A contig's scantk hc output must not depend on which other contigs the run covers:
 #
 #   tests/hc/per_contig_random.sh [OUTDIR]
 #
-# GATK's downsampler draws from one process-wide random generator whose state carries from
-# contig to contig. On the bundled slice copied to a second contig (22b, before 22 in the
-# dictionary), with --max-reads-per-alignment-start 2 so the downsampler draws often:
-#   - contig 22 from a 22b+22 run must equal a 22-only run (per-contig state);
-#   - with --per-contig-random-state false it must differ (the test can see the problem).
+# On the bundled slice copied to a second contig (22b, before 22 in the dictionary), with
+# --max-reads-per-alignment-start 2 so the downsampler works hard:
+#   - default (GATK's non-random, read-name-hash downsampling; docs/notes/hc-threading.md): contig 22
+#     is the same from a 22-only run, a 22b+22 run and a 22b+22 run with the random state carried
+#     (no random draws left to carry);
+#   - -Dscantk.downsampling=random (GATK's random draws; only for comparisons with stock GATK): the
+#     22-only and 22b+22 runs agree (--per-contig-random-state), and carrying the state changes
+#     contig 22 (the test can see the problem);
+#   - the two modes give different contig 22 (the downsampler really drops reads here).
 # Needs samtools on PATH, and `make` run first. Exits 1 on failure.
 set -euo pipefail
 
@@ -33,25 +36,32 @@ samtools index two.bam
 
 L=(-L 22b:25300001-25325000 -L 22:25300001-25325000)
 run() {
-    local o=$1; shift
-    "$ROOT/bin/scantk" hc --java-options "-Xmx1g -XX:ParallelGCThreads=1" -R ref.fa -I two.bam \
+    local o=$1 mode=$2; shift 2
+    "$ROOT/bin/scantk" hc --java-options "-Xmx1g -XX:ParallelGCThreads=1 -Dscantk.downsampling=$mode" -R ref.fa -I two.bam \
         --dont-use-soft-clipped-bases --minimum-mapping-quality 1 --call-mmq 60 --min-base-quality-score 10 \
         --emit-ref-confidence BP_RESOLUTION --max-reads-per-alignment-start 2 "$@" -O "$o.g.vcf.gz" > "$o.log" 2>&1 \
         || { tail -20 "$o.log" >&2; echo "per-contig-random: scantk hc failed ($o)" >&2; exit 1; }
 }
-run solo -L 22:25300001-25325000 &
-run both "${L[@]}" &
-run carry "${L[@]}" --per-contig-random-state false &
+for mode in nonrandom random; do
+    run solo.$mode $mode -L 22:25300001-25325000 &
+    run both.$mode $mode "${L[@]}" &
+    run carry.$mode $mode "${L[@]}" --per-contig-random-state false &
+done
 wait
-for o in solo both carry; do gzip -dc "$o.g.vcf.gz" | awk -F'\t' '$1 == "22"' | cut -f1-2,4,5,8,10 > "$o.22.txt"; done
-[ -s solo.22.txt ] || { echo "per-contig-random: FAIL (no output)"; exit 1; }
-if ! cmp -s solo.22.txt both.22.txt; then
-    echo "per-contig-random: FAIL: contig 22 differs between a 22-only run and a 22b+22 run"
-    diff solo.22.txt both.22.txt | head -5
-    exit 1
-fi
-if cmp -s solo.22.txt carry.22.txt; then
-    echo "per-contig-random: FAIL: with the random state carried, contig 22 did not change (test not sensitive)"
-    exit 1
-fi
-echo "per-contig-random: PASS ($(wc -l < solo.22.txt | tr -d ' ') records identical; $(diff solo.22.txt carry.22.txt | grep -c '^<') differ when the state is carried)"
+for o in solo both carry; do for mode in nonrandom random; do
+    gzip -dc "$o.$mode.g.vcf.gz" | awk -F'\t' '$1 == "22"' | cut -f1-2,4,5,8,10 > "$o.$mode.22.txt"
+done; done
+fail() { echo "per-contig-random: FAIL: $*"; exit 1; }
+[ -s solo.nonrandom.22.txt ] && [ -s solo.random.22.txt ] || fail "no output"
+for o in both carry; do
+    cmp -s solo.nonrandom.22.txt $o.nonrandom.22.txt \
+        || { diff solo.nonrandom.22.txt $o.nonrandom.22.txt | head -5; fail "non-random mode: contig 22 differs between the 22-only run and '$o'"; }
+done
+cmp -s solo.random.22.txt both.random.22.txt \
+    || { diff solo.random.22.txt both.random.22.txt | head -5; fail "random mode: contig 22 differs between a 22-only run and a 22b+22 run"; }
+cmp -s solo.random.22.txt carry.random.22.txt && fail "random mode: with the random state carried, contig 22 did not change (test not sensitive)"
+cmp -s solo.nonrandom.22.txt solo.random.22.txt && fail "the two downsampling modes gave the same contig 22 (downsampling not exercised)"
+n=$(wc -l < solo.nonrandom.22.txt | tr -d ' ')
+echo "per-contig-random: PASS (non-random: $n records identical in all three runs; random: identical per contig," \
+     "$(diff solo.random.22.txt carry.random.22.txt | grep -c '^<') differ when the state is carried;" \
+     "$(diff solo.nonrandom.22.txt solo.random.22.txt | grep -c '^<') differ between the modes)"

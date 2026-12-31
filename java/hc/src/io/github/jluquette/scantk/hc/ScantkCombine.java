@@ -1002,7 +1002,7 @@ public final class ScantkCombine extends GATKTool {
                 it = new ReadTransformingIterator(it, loadTransformer());
                 it = new ReadFilteringIterator(it, hcReadFilter(h));
                 if (a.region.maxReadsPerAlignmentStart > 0) {
-                    it = new ReadsDownsamplingIterator(it, new PositionalDownsampler(a.region.maxReadsPerAlignmentStart, h));
+                    it = new ReadsDownsamplingIterator(it, Downsampling.positional(a.region.maxReadsPerAlignmentStart, h));
                 }
                 reads = it;
                 held.clear();
@@ -1116,7 +1116,7 @@ public final class ScantkCombine extends GATKTool {
         reads = new ReadTransformingIterator(reads, loadTransformer());
         reads = new ReadFilteringIterator(reads, hcReadFilter(h));
         if (a.region.maxReadsPerAlignmentStart > 0) {
-            reads = new ReadsDownsamplingIterator(reads, new PositionalDownsampler(a.region.maxReadsPerAlignmentStart, h));
+            reads = new ReadsDownsamplingIterator(reads, Downsampling.positional(a.region.maxReadsPerAlignmentStart, h));
         }
         return new AssemblyRegionIterator(new BranchShard(shard.getIntervals(), shard.getPaddedIntervals(), reads),
                 h, ScantkEngineAccess.reference(this), features, e, a.region, false);
@@ -1130,7 +1130,7 @@ public final class ScantkCombine extends GATKTool {
         reads = new ReadTransformingIterator(reads, loadTransformer());
         reads = new ReadFilteringIterator(reads, hcReadFilter(h));
         if (a.region.maxReadsPerAlignmentStart > 0) {
-            reads = new ReadsDownsamplingIterator(reads, new PositionalDownsampler(a.region.maxReadsPerAlignmentStart, h));
+            reads = new ReadsDownsamplingIterator(reads, Downsampling.positional(a.region.maxReadsPerAlignmentStart, h));
         }
         return reads;
     }
@@ -1712,7 +1712,7 @@ public final class ScantkCombine extends GATKTool {
         reads = new ReadTransformingIterator(reads, loadTransformer());
         reads = new ReadFilteringIterator(reads, hcReadFilter(h));
         if (a.region.maxReadsPerAlignmentStart > 0) {
-            reads = new ReadsDownsamplingIterator(reads, new PositionalDownsampler(a.region.maxReadsPerAlignmentStart, h));
+            reads = new ReadsDownsamplingIterator(reads, Downsampling.positional(a.region.maxReadsPerAlignmentStart, h));
         }
         final List<GATKRead> out = new ArrayList<>();
         reads.forEachRemaining(out::add);
@@ -2164,7 +2164,7 @@ public final class ScantkCombine extends GATKTool {
         Iterator<GATKRead> reads = tap;
         reads = new ReadFilteringIterator(reads, hcReadFilter(h));
         if (a.region.maxReadsPerAlignmentStart > 0) {
-            final PositionalDownsampler d = new PositionalDownsampler(a.region.maxReadsPerAlignmentStart, h);
+            final PositionalDownsampler d = Downsampling.positional(a.region.maxReadsPerAlignmentStart, h);
             ds.add(d);
             reads = new ReadsDownsamplingIterator(reads, d);
         }
