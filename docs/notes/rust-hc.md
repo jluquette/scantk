@@ -206,3 +206,21 @@ pruning sample, junction trees (linked de Bruijn graphs), error correction of re
   Rust region making 22%. Java samples: MannWhitneyU's exact permutation test (RankSum annotations)
   12%, active-region pileups for the reference model (LocusIteratorByState) 11%, the PCR indel error
   model's tandem repeat search 10%, PairHMM's Java side 9%.
+
+## Java heap at 32 threads (2026-12-31)
+
+- Class histograms (-Dscantk.histoEvery=SECONDS, from inside the JVM: jcmd cannot attach to the embedded
+  JVM) of whole chr22 at 32 threads showed 4.8 GB of live heap from the start: 1.84 M VariantContexts =
+  57,551 forced bulk sites x 32 workers. A unit's intervals run to the contig's end (units stop at the
+  next unit's cut), so lean mode's forced-span query (rustShard) decoded every --alleles record from the
+  unit to the end of chr22 and the worker's FeatureCache kept them through the unit, since every later
+  region query fell inside the cached span. Fix: the passing records' (start, end) are read once into
+  shared int arrays and rustShard takes the records overlapping each interval from them, in file order.
+  Identical GVCF; live heap at start 0.75 GB (0.5 GB of it 32 copies of dbSNP's tabix index, 19 MB per
+  worker); -Xmx6g suffices (no full GCs): 795 CPU s, 59 s wall (was 950 s with GC thrashing at -Xmx8g).
+- What remains is the high-depth stretch near 22:17.3 Mb: in-flight active regions (read bytes and
+  int arrays) need about 4-5 GB of heap at 32 threads. At -Xmx4g the run died there; the failure then
+  showed as a segfault in rs_reach (a worker calling into a closed Rust source while the run was
+  failing), which hid the Java error. Error-path bug, to fix: workers must stop before sources close.
+  The 4 GB at 32 threads target needs a cap on concurrent large regions (or stage 3's smaller
+  per-region state).

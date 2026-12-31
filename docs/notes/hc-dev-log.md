@@ -2699,3 +2699,12 @@ region assembly (AssemblyRegionIterator's read cache) is a separate later step.
 - Whole-chr22 lean: identical at 1 and 32 threads; 74% of the Java hc's CPU at 1 thread. 32 threads
   needs a big Java heap (OOM at -Xmx3g, as for the Java hc); RSS target at 32 threads not met.
 - Details: rust-hc.md, "Stage 2".
+
+## 2026-12-31: lean hc heap at 32 threads (Joe away)
+
+- Found and fixed: lean mode kept every forced bulk site from the unit to the contig's end as decoded
+  VCF records in each worker (4 GB at 32 threads on chr22). Now shared int spans; identical output.
+- Bug (rust-hc, error path): when a worker fails (e.g. Java OOM), another worker can call rs_reach on
+  a closed source and segfault, hiding the real error. Not fixed yet.
+- A 7.2 GB core from that crash is in runs/rusthc/junk/core.1739834 (with the older core.1477647);
+  not deleted (ask Joe).
