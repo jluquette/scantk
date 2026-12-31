@@ -222,6 +222,9 @@ public final class ReadThreadingAssembler {
 
         // either follow the old method for building graphs and then assembling or assemble and haplotype call before expanding kmers
         if (generateSeqGraph) {
+            // SCANTK: -Dscantk.rustAsm=use: the Rust assembler (stage 2 of the Rust hc, docs/notes/rust-hc.md)
+            if (!(ScantkRustAsm.USE && ScantkRustAsm.assemble(this, correctedReads, refHaplotype, header, danglingEndSWParameters,
+                    haplotypeToReferenceSWParameters, resultSet, activeRegionExtendedLocation)))
             assembleKmerGraphsAndHaplotypeCall(refHaplotype, refLoc, header, aligner, danglingEndSWParameters,
                     haplotypeToReferenceSWParameters, correctedReads, nonRefSeqGraphs, resultSet, activeRegionExtendedLocation);
         } else {

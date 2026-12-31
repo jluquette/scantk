@@ -3,7 +3,7 @@
 //! edges are lists in insertion order (ArrayUnenforcedSet), and removal keeps the others' order; at
 //! most one edge per (source, target); loops allowed. Vertices and edges are identified by their ids
 //! (GATK's vertices compare by identity), never reused.
-use std::collections::HashMap;
+use super::fx::FxMap as HashMap;
 
 pub type V = u32;
 pub type E = u32;
@@ -48,7 +48,7 @@ pub struct Graph {
 impl Graph {
     pub fn new(kmer: usize) -> Graph {
         Graph { seq: Vec::new(), alive_v: Vec::new(), order_v: Vec::new(), n_v: 0, ins: Vec::new(), outs: Vec::new(),
-                e: Vec::new(), alive_e: Vec::new(), order_e: Vec::new(), n_e: 0, pair: HashMap::new(), kmer }
+                e: Vec::new(), alive_e: Vec::new(), order_e: Vec::new(), n_e: 0, pair: HashMap::default(), kmer }
     }
 
     pub fn add_vertex(&mut self, seq: Vec<u8>) -> V {
@@ -271,7 +271,7 @@ impl Graph {
     /// (source and target as positions in the vertex order, multiplicity, ref flag, pruning multiplicity).
     pub fn dump(&self, with_prune: bool) -> String {
         let vs = self.vertices();
-        let mut pos = HashMap::new();
+        let mut pos = HashMap::default();
         let mut s = String::new();
         for (i, &v) in vs.iter().enumerate() {
             pos.insert(v, i);

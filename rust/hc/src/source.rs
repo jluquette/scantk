@@ -590,6 +590,7 @@ pub extern "C" fn rs_error(s: *mut Source) -> *const c_char {
 pub extern "C" fn rs_close(s: *mut Source) {
     if s.is_null() { return; }
     let s = unsafe { Box::from_raw(s) };
+    if std::env::var_os("SCANTK_RS_TIMES").is_some() { eprintln!("{}", crate::asm::times_string()); }
     if std::env::var_os("SCANTK_RS_TIMES").is_some() {
         eprintln!("SCANTK_RS_TIMES pull {:.2} regions {:.2} refconf {:.2} (finalize {:.2} model {:.2}) handoff {:.2} store_capacity {} peak_held {} compacted {} offs_bytes {}",
                   s.times[0], s.times[1], s.times[2], s.times[4], s.times[5], s.times[3], s.store.capacity(), s.peak_held, s.compacted, s.store_off.bytes());

@@ -1,8 +1,10 @@
 package org.broadinstitute.hellbender.tools.walkers.haplotypecaller.readthreading;
 
 import htsjdk.samtools.SAMFileHeader;
+import htsjdk.samtools.TextCigarCodec;
 import io.github.jluquette.scantk.hc.RustReads;
 import org.broadinstitute.gatk.nativebindings.smithwaterman.SWParameters;
+import org.broadinstitute.hellbender.tools.walkers.haplotypecaller.AssemblyResultSet;
 import org.broadinstitute.hellbender.utils.SimpleInterval;
 import org.broadinstitute.hellbender.utils.haplotype.Haplotype;
 import org.broadinstitute.hellbender.utils.read.GATKRead;
@@ -16,6 +18,8 @@ import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
+import java.util.Set;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicLong;
@@ -28,6 +32,8 @@ import java.util.concurrent.atomic.AtomicLong;
  */
 public final class ScantkRustAsm {
     public static final boolean CHECK = "check".equals(System.getProperty("scantk.rustAsm", ""));
+    /** -Dscantk.rustAsm=use: the Rust assembler's haplotypes replace Java's assembly (lean mode). */
+    public static final boolean USE = "use".equals(System.getProperty("scantk.rustAsm", ""));
     private static final String DUMP = System.getProperty("scantk.rustAsmDump");
     private static final int LOG10_TABLE = 1 << 17;
     private static volatile boolean inited = false;
@@ -66,29 +72,15 @@ public final class ScantkRustAsm {
         if (params == null) { skipped.incrementAndGet(); return; }
         init(params);
         regions.incrementAndGet();
-        int tot = 0;
-        for (final GATKRead r : reads) tot += r.getLength();
-        final byte[] bases = new byte[tot], quals = new byte[tot];
-        final int[] lens = new int[reads.size()], samples = new int[reads.size()];
-        final Map<String, Integer> ids = new HashMap<>();
-        int off = 0;
-        for (int i = 0; i < reads.size(); i++) {
-            final GATKRead r = reads.get(i);
-            final byte[] b = r.getBasesNoCopy(), q = r.getBaseQualitiesNoCopy();
-            System.arraycopy(b, 0, bases, off, b.length);
-            System.arraycopy(q, 0, quals, off, q.length);
-            lens[i] = b.length;
-            final String s = ReadUtils.getSampleName(r, header);
-            samples[i] = ids.computeIfAbsent(s == null ? "" : s, x -> ids.size());
-            off += b.length;
-        }
+        final Packed pk = new Packed(reads, header);
+        final byte[] bases = pk.bases, quals = pk.quals;
+        final int[] lens = pk.lens, samples = pk.samples;
         final List<String> java = new ArrayList<>();
         for (final Haplotype h : javaHaps) {
             java.add(hapString(h.isReference(), h.getKmerSize(), h.getScore(), h.getBases(), h.getCigar().toString()));
         }
         final byte[] ref = refHaplotype.getBases();
         List<String> rust;
-        String dumps = "";
         try {
             final long t0 = System.nanoTime();
             final byte[] out = RustReads.asm(ref, bases, quals, lens, samples, false);
@@ -121,6 +113,73 @@ public final class ScantkRustAsm {
                 }
             }
         }
+    }
+
+    /** The reads as rs_asm takes them: bases and quals concatenated; lengths and sample ids (in order of appearance). */
+    private static final class Packed {
+        final byte[] bases, quals;
+        final int[] lens, samples;
+        Packed(final List<GATKRead> reads, final SAMFileHeader header) {
+            int tot = 0;
+            for (final GATKRead r : reads) tot += r.getLength();
+            bases = new byte[tot];
+            quals = new byte[tot];
+            lens = new int[reads.size()];
+            samples = new int[reads.size()];
+            final Map<String, Integer> ids = new HashMap<>();
+            int off = 0;
+            for (int i = 0; i < reads.size(); i++) {
+                final GATKRead r = reads.get(i);
+                final byte[] b = r.getBasesNoCopy(), q = r.getBaseQualitiesNoCopy();
+                System.arraycopy(b, 0, bases, off, b.length);
+                System.arraycopy(q, 0, quals, off, q.length);
+                lens[i] = b.length;
+                final String s = ReadUtils.getSampleName(r, header);
+                samples[i] = ids.computeIfAbsent(s == null ? "" : s, x -> ids.size());
+                off += b.length;
+            }
+        }
+    }
+
+    /**
+     * USE mode: the haplotypes of findBestPaths from the Rust assembler, into resultSet (which holds refHaplotype).
+     * False where the Rust assembler does not cover these settings (Java assembles instead).
+     */
+    static boolean assemble(final ReadThreadingAssembler a, final List<GATKRead> reads, final Haplotype refHaplotype,
+                            final SAMFileHeader header, final SWParameters dangling, final SWParameters hap,
+                            final AssemblyResultSet resultSet, final SimpleInterval activeRegionWindow) {
+        final int[] params = a.scantkRustAsmParams(dangling, hap);
+        if (params == null) { skipped.incrementAndGet(); return false; }
+        init(params);
+        regions.incrementAndGet();
+        final Packed pk = new Packed(reads, header);
+        final long t0 = System.nanoTime();
+        final byte[] out = RustReads.asm(refHaplotype.getBases(), pk.bases, pk.quals, pk.lens, pk.samples, false);
+        nanos.addAndGet(System.nanoTime() - t0);
+        final ByteBuffer b = ByteBuffer.wrap(out).order(ByteOrder.LITTLE_ENDIAN);
+        final int n = b.getInt();
+        haps.addAndGet(n);
+        if (n == 1) return true;   // the reference haplotype only: resultSet as it is
+        multi.incrementAndGet();
+        final int start = refHaplotype.getAlignmentStartHapwrtRef();
+        final Set<Haplotype> list = new LinkedHashSet<>();
+        for (int i = 0; i < n; i++) {
+            final boolean isRef = b.get() != 0;
+            final int kmer = b.getInt();
+            final double score = b.getDouble();
+            final byte[] bases = bytes(b);
+            final String cigar = new String(bytes(b), StandardCharsets.US_ASCII);
+            if (isRef) { list.add(refHaplotype); continue; }
+            final Haplotype h = new Haplotype(bases, false);
+            h.setScore(score);
+            h.setKmerSize(kmer);
+            h.setCigar(TextCigarCodec.decode(cigar));
+            h.setAlignmentStartHapwrtRef(start);
+            h.setGenomeLocation(activeRegionWindow);
+            list.add(h);
+        }
+        resultSet.replaceAllHaplotypes(list);
+        return true;
     }
 
     private static byte[] bytes(final ByteBuffer b) {

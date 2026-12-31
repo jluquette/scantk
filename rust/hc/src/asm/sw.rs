@@ -32,11 +32,65 @@ fn last_index_of(r: &[u8], q: &[u8]) -> i32 {
 
 /// SmithWatermanAligner.align (SWNativeAlignerWrapper / SmithWatermanJavaAligner)
 pub fn align(r: &[u8], a: &[u8], p: &SwParams, oh: Overhang) -> Alignment {
+    let t0 = std::time::Instant::now();
+    let x = align_(r, a, p, oh);
+    super::add_time(8, t0);
+    super::TIMES[9].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    super::TIMES[10].fetch_add((r.len() * a.len()) as u64, std::sync::atomic::Ordering::Relaxed);
+    x
+}
+
+extern "C" {
+    fn sk_gkl_sw_avx512(m: i32, mm: i32, o: i32, e: i32, s1: *const u8, s2: *const u8, l1: i16, l2: i16, strategy: i8,
+                        cigar: *mut u8, cigar_len: i32, count: *mut u32, offset: *mut i32) -> i32;
+    fn sk_gkl_sw_avx2(m: i32, mm: i32, o: i32, e: i32, s1: *const u8, s2: *const u8, l1: i16, l2: i16, strategy: i8,
+                      cigar: *mut u8, cigar_len: i32, count: *mut u32, offset: *mut i32) -> i32;
+}
+
+/// The kernel GATK's SmithWatermanAligner.FASTEST_AVAILABLE picks: GKL's AVX-512 kernel, else its AVX2 kernel
+/// (2, 1); 0 (the scalar port of SmithWatermanJavaAligner below) without AVX2 or with SCANTK_ASM_SW=scalar.
+fn kernel() -> u8 {
+    static K: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *K.get_or_init(|| {
+        if std::env::var("SCANTK_ASM_SW").map(|v| v == "scalar").unwrap_or(false) { return 0; }
+        #[cfg(target_arch = "x86_64")]
+        {
+            if is_x86_feature_detected!("avx512f") && is_x86_feature_detected!("avx512dq") && is_x86_feature_detected!("avx512bw")
+                && is_x86_feature_detected!("avx512vl") { return 2; }
+            if is_x86_feature_detected!("avx2") { return 1; }
+        }
+        0
+    })
+}
+
+/// IntelSmithWaterman.align: the GKL kernel's cigar text (decoded as TextCigarCodec does) and offset.
+fn align_gkl(k: u8, r: &[u8], a: &[u8], p: &SwParams, oh: Overhang) -> Alignment {
+    let strategy: i8 = match oh { Overhang::SoftClip => 9, Overhang::Indel => 10, Overhang::LeadingIndel => 11, Overhang::Ignore => 12 };
+    let mut cig = vec![0u8; 2 * r.len().max(a.len())];
+    let (mut count, mut offset) = (0u32, 0i32);
+    let f = if k == 2 { sk_gkl_sw_avx512 } else { sk_gkl_sw_avx2 };
+    let rc = unsafe {
+        f(p.w_match, p.w_mismatch, p.w_open, p.w_extend, r.as_ptr(), a.as_ptr(), r.len() as i16, a.len() as i16, strategy,
+          cig.as_mut_ptr(), cig.len() as i32, &mut count, &mut offset)
+    };
+    assert!(rc == 0, "Smith-Waterman: memory allocation failed");
+    let mut out: Cig = Vec::new();
+    let mut n: u32 = 0;
+    for &c in cig.iter().take_while(|&&c| c != 0) {
+        if c.is_ascii_digit() { n = n * 10 + (c - b'0') as u32; } else if c > b' ' { out.push((c, n)); n = 0; }
+    }
+    Alignment { cigar: out, offset }
+}
+
+fn align_(r: &[u8], a: &[u8], p: &SwParams, oh: Overhang) -> Alignment {
     assert!(!r.is_empty() && !a.is_empty(), "Non-null, non-empty sequences are required for the Smith-Waterman calculation");
     if oh == Overhang::SoftClip || oh == Overhang::Ignore {
         let m = last_index_of(r, a);
         if m != -1 { return Alignment { cigar: vec![(b'M', a.len() as u32)], offset: m }; }
     }
+    // GKL takes sequences up to 32767 bases (GATK would stop there; the scalar port carries on)
+    let k = kernel();
+    if k != 0 && r.len() < 32768 && a.len() < 32768 { return align_gkl(k, r, a, p, oh); }
     let n = r.len() + 1;
     let m = a.len() + 1;
     let mut sw = vec![0i32; n * m];

@@ -2,7 +2,7 @@
 //! SplitCommonSuffices / CommonSuffixSplitter, MergeCommonSuffices / SharedSequenceMerger,
 //! SharedVertexSequenceSplitter), 4.7.0.0.
 use super::graph::{EdgeData, Graph, E, V};
-use std::collections::HashSet;
+use super::fx::FxSet as HashSet;
 
 /// BaseGraph.cleanNonRefPaths
 pub fn clean_non_ref_paths(g: &mut Graph) {
@@ -340,7 +340,7 @@ pub fn simplify(g: &mut Graph) -> Result<(), String> {
         let mut did = false;
         did |= transform_until_complete(g, merge_diamond);
         did |= transform_until_complete(g, merge_tails);
-        let mut already: HashSet<V> = HashSet::new();
+        let mut already: HashSet<V> = HashSet::default();
         did |= transform_until_complete(g, |g, v| if already.insert(v) { split_common_suffix(g, v) } else { false });
         did |= transform_until_complete(g, merge_common_suffix);
         did |= zip_linear_chains(g);

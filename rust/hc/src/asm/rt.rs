@@ -3,7 +3,7 @@
 //! a sequence graph. Port of AbstractReadThreadingGraph / ReadThreadingGraph / ChainPruner (4.7.0.0).
 use super::graph::{EdgeData, Graph, E, V};
 use super::sw::{self, Cig, Overhang, SwParams};
-use std::collections::{HashMap, HashSet};
+use super::fx::{FxMap as HashMap, FxSet as HashSet};
 
 /// One sequence to thread (SequenceForKmers): a slice [start, stop) of `seq`.
 pub struct SeqForKmers<'a> {
@@ -18,7 +18,6 @@ pub struct RtGraph {
     pub g: Graph,
     pub k: usize,
     kmer_map: HashMap<Vec<u8>, V>,   // kmerToVertexMap (unique kmers)
-    kmer_order: Vec<Vec<u8>>,        // its insertion order (for size only; LinkedHashMap)
     pub non_unique: HashSet<Vec<u8>>,
     ref_source: Option<Vec<u8>>,
     pub min_matching_dangling: i32,
@@ -26,7 +25,7 @@ pub struct RtGraph {
 
 fn non_unique_kmers(s: &SeqForKmers, k: usize) -> Vec<Vec<u8>> {
     // determineNonUniqueKmers: kmers from position 0 (not start) to stop - k
-    let mut all: HashSet<&[u8]> = HashSet::new();
+    let mut all: HashSet<&[u8]> = HashSet::default();
     let mut out = Vec::new();
     if s.stop < k { return out; }
     for i in 0..=(s.stop - k) {
@@ -45,11 +44,11 @@ impl RtGraph {
     /// Builds the graph from the pending sequences, grouped by sample in first-seen order (the reference
     /// is its own sample, first): buildGraphIfNecessary.
     pub fn build(k: usize, samples: &[Vec<SeqForKmers>], min_matching_dangling: i32) -> Result<RtGraph, String> {
-        let mut non_unique = HashSet::new();
+        let mut non_unique = HashSet::default();
         for s in samples.iter().flatten() {
             for km in non_unique_kmers(s, k) { non_unique.insert(km); }
         }
-        let mut rt = RtGraph { g: Graph::new(k), k, kmer_map: HashMap::new(), kmer_order: Vec::new(), non_unique, ref_source: None,
+        let mut rt = RtGraph { g: Graph::new(k), k, kmer_map: HashMap::default(), non_unique, ref_source: None,
                                min_matching_dangling };
         for sample in samples {
             for s in sample { rt.thread(s)?; }
@@ -63,7 +62,6 @@ impl RtGraph {
         // trackKmer
         if !self.non_unique.contains(km) && !self.kmer_map.contains_key(km) {
             self.kmer_map.insert(km.to_vec(), v);
-            self.kmer_order.push(km.to_vec());
         }
         v
     }
@@ -191,7 +189,7 @@ impl RtGraph {
     pub fn to_seq_graph(&self) -> Graph {
         let g = &self.g;
         let mut s = Graph::new(self.k);
-        let mut map: HashMap<V, V> = HashMap::new();
+        let mut map: HashMap<V, V> = HashMap::default();
         for v in g.vertices() {
             let seq = if g.is_source(v) { g.seq[v as usize].clone() } else { vec![self.suffix(v)] };
             map.insert(v, s.add_vertex(seq));
@@ -234,7 +232,7 @@ impl RtGraph {
             } else { g.is_reference_node(v) }
         };
         let mut path: std::collections::VecDeque<V> = std::collections::VecDeque::new();
-        let mut visited: HashSet<V> = HashSet::new();
+        let mut visited: HashSet<V> = HashSet::default();
         let mut v = start;
         while !done(v) {
             let e = if up {

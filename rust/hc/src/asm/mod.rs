@@ -2,6 +2,7 @@
 //! sequence-graph path, GATK 4.7.0.0) in Rust. Input: the region's reads after hardClipSoftClippedBases
 //! and the padded reference haplotype; output: the haplotypes GATK's findBestPaths leaves in the
 //! AssemblyResultSet, in order. docs/notes/rust-hc.md, stage 2.
+pub mod fx;
 pub mod graph;
 pub mod kbest;
 pub mod rt;
@@ -9,6 +10,18 @@ pub mod seq;
 pub mod sw;
 
 use graph::Graph;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::time::Instant;
+
+/// SCANTK_RS_TIMES: nanoseconds per stage (build, prune, cycle/complexity tests, dangling ends, seq graph,
+/// k-best paths, haplotype cigars, all of rs_asm, Smith-Waterman), then SW calls and matrix cells.
+pub static TIMES: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
+pub fn add_time(i: usize, t0: Instant) { TIMES[i].fetch_add(t0.elapsed().as_nanos() as u64, Relaxed); }
+pub fn times_string() -> String {
+    let t: Vec<f64> = TIMES.iter().take(9).map(|x| x.load(Relaxed) as f64 / 1e9).collect();
+    format!("SCANTK_RS_ASM_TIMES build {:.2} prune {:.2} tests {:.2} dangling {:.2} seq {:.2} kbest {:.2} cigar {:.2} total {:.2} sw {:.2} sw_calls {} sw_cells {}",
+            t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7], t[8], TIMES[9].load(Relaxed), TIMES[10].load(Relaxed))
+}
 use rt::{RtGraph, SeqForKmers};
 use sw::{Cig, Overhang, SwParams};
 
@@ -74,23 +87,33 @@ fn create_graph(reads: &[Read], refb: &[u8], k: usize, allow_low_complexity: boo
         }
     }
     let groups: Vec<Vec<SeqForKmers>> = samples.into_iter().map(|x| x.1).collect();
+    let t0 = Instant::now();
     let mut g = RtGraph::build(k, &groups, p.min_matching_dangling)?;
+    add_time(0, t0);
     tr.add(k, "built", || g.g.dump(true));
+    let t0 = Instant::now();
     if p.prune_before_cycle_counting { g.prune_low_weight_chains(p.prune_factor); }
-    if g.g.has_cycles() { tr.add(k, "cycles", String::new); return Ok(None); }
-    if !allow_low_complexity && g.is_low_quality() { tr.add(k, "lowq", String::new); return Ok(None); }
+    add_time(1, t0);
+    let t0 = Instant::now();
+    if g.g.has_cycles() { tr.add(k, "cycles", String::new); add_time(2, t0); return Ok(None); }
+    if !allow_low_complexity && g.is_low_quality() { tr.add(k, "lowq", String::new); add_time(2, t0); return Ok(None); }
+    add_time(2, t0);
     // getAssemblyResult
     if !p.prune_before_cycle_counting { g.prune_low_weight_chains(p.prune_factor); }
     tr.add(k, "pruned", || g.g.dump(true));
     if p.recover_dangling {
+        let t0 = Instant::now();
         g.recover_dangling_ends(p.prune_factor, p.min_dangling_branch_length, p.recover_all_dangling, &p.dangling_sw)?;
+        add_time(3, t0);
         tr.add(k, "dangling", || g.g.dump(true));
     }
     if p.remove_paths_not_connected_to_ref { g.remove_paths_not_connected_to_ref()?; }
+    let t0 = Instant::now();
     let mut sg = g.to_seq_graph();
     tr.add(k, "seq", || sg.dump(false));
     seq::clean_non_ref_paths(&mut sg);
     let var = seq::cleanup(&mut sg)?;
+    add_time(4, t0);
     tr.add(k, "clean", || sg.dump(false));
     if p.recover_all_dangling && g.g.has_cycles() { return Ok(None); }
     Ok(Some(if var { Status::Variation(sg) } else { Status::Reference }))
@@ -138,7 +161,10 @@ pub fn assemble(reads: &[Read], refb: &[u8], p: &Params, tr: &mut Trace) -> Resu
         if reference_bytes(g, src, sink) != refb {
             return Err("Mismatch between the reference haplotype and the reference assembly graph path".into());
         }
+        let t0 = Instant::now();
         let (gs, best) = kbest::find_best(g, src, sink, p.max_haplotypes_per_graph, &|x| p.log10(x))?;
+        add_time(5, t0);
+        let t0 = Instant::now();
         for kb in &best {
             let bases = kb.bases(&gs).clone();
             if out.iter().any(|h| !h.is_ref && h.bases == bases) { continue; }
@@ -152,6 +178,7 @@ pub fn assemble(reads: &[Read], refb: &[u8], p: &Params, tr: &mut Trace) -> Resu
             }
             out.push(Hap { bases, is_ref: false, cigar: cig, score: kb.score, kmer: g.kmer as i32 });
         }
+        add_time(6, t0);
         if !out.is_empty() {
             // remove the assembled copy of the reference (non-ref flag), then add the reference haplotype
             if let Some(i) = out.iter().position(|h| !h.is_ref && h.bases == refb) { out.remove(i); }
@@ -231,7 +258,9 @@ pub extern "C" fn rs_asm(refb: *const u8, nref: i32, bases: *const u8, quals: *c
         off += l;
     }
     let mut tr = Trace { on: trace != 0, dumps: Vec::new() };
+    let t0 = Instant::now();
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| assemble(&reads, refb, p, &mut tr)));
+    add_time(7, t0);
     OUT.with(|o| {
         let mut o = o.borrow_mut();
         o.clear();

@@ -1,7 +1,7 @@
 //! GraphBasedKBestHaplotypeFinder (GATK 4.7.0.0), with java.util.PriorityQueue's exact heap order.
 use super::graph::{Graph, E, V};
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use super::fx::{FxMap as HashMap, FxSet as HashSet};
 
 pub struct KBest {
     pub edges: Vec<E>,
@@ -81,8 +81,8 @@ impl Pq {
 
 /// KBestHaplotypeFinder.removeCyclesAndVerticesThatDontLeadToSinks (when the graph has cycles)
 fn remove_cycles(g: &Graph, sources: &[V], sinks: &HashSet<V>) -> Result<Graph, String> {
-    let mut e_rm: HashSet<E> = HashSet::new();
-    let mut v_rm: HashSet<V> = HashSet::new();
+    let mut e_rm: HashSet<E> = HashSet::default();
+    let mut v_rm: HashSet<V> = HashSet::default();
     let mut found = false;
     fn guilty(g: &Graph, v: V, sinks: &HashSet<V>, e_rm: &mut HashSet<E>, v_rm: &mut HashSet<V>, parents: &mut HashSet<V>) -> bool {
         if sinks.contains(&v) { return true; }
@@ -99,7 +99,7 @@ fn remove_cycles(g: &Graph, sources: &[V], sinks: &HashSet<V>) -> Result<Graph, 
         reaches
     }
     for &s in sources {
-        let mut parents = HashSet::new();
+        let mut parents = HashSet::default();
         found = guilty(g, s, sinks, &mut e_rm, &mut v_rm, &mut parents) || found;
     }
     if !found { return Err("could not find any path from the source vertex to the sink vertex after removing cycles".into()); }
@@ -119,7 +119,7 @@ pub fn find_best(g0: &Graph, source: V, sink: V, max: usize, log10: &dyn Fn(i32)
     let mut result = Vec::new();
     let mut pq = Pq { q: Vec::new() };
     pq.offer(&g, KBest { edges: Vec::new(), first: source, last: source, score: 0.0, bases: Default::default() });
-    let mut counts: HashMap<V, usize> = HashMap::new();
+    let mut counts: HashMap<V, usize> = HashMap::default();
     while result.len() < max {
         let Some(p) = pq.poll(&g) else { break };
         let v = p.last;
