@@ -48,6 +48,7 @@ pub struct Source {
     lean_lo: Vec<u32>,
     lean_bytes: Vec<u8>,
     reach_at: [i64; 2],           // unit cut bookkeeping: padStart of the unit and of the next (0: none)
+    times: [f64; 4],              // SCANTK_RS_TIMES: seconds in pull, regions (activity), reference model, read handoff
     reach: [i64; 2],              // max end of raw reads starting before reach_at[0]; of those also reaching reach_at[1]
     store: Vec<u8>,         // records kept by some branch's filters in this query (BAM-encoded)
     store_off: Vec<u32>,    // per query index: offset in store (u32::MAX: not stored)
@@ -123,6 +124,14 @@ impl Source {
     /// Lean mode: the next batch of the query into the branches (false at the end).
     fn pull(&mut self) -> Result<bool, String> {
         if self.ended { return Ok(false); }
+        let t0 = std::time::Instant::now();
+        let r = self.pull_inner();
+        self.times[0] += t0.elapsed().as_secs_f64();
+        self.times[1] -= t0.elapsed().as_secs_f64();   // (pulls happen inside region making)
+        r
+    }
+
+    fn pull_inner(&mut self) -> Result<bool, String> {
         let mut p: *const u8 = std::ptr::null();
         let mut len = 0usize;
         let n = unsafe { sk_reads_batch(self.c, 4 << 20, &mut p, &mut len) };
@@ -176,7 +185,7 @@ pub extern "C" fn rs_open(path: *const c_char, refp: *const c_char) -> *mut Sour
     let fai = unsafe { sk_fai_load(refp) };
     Box::into_raw(Box::new(Source { c, contig_len, branches: Vec::new(), pileups: Vec::new(), consts: None, rc: None,
         fai, rargs: None, makers: Vec::new(), ended: false, region_out: Vec::new(),
-        lean_hi: Vec::new(), lean_lo: Vec::new(), lean_bytes: Vec::new(), reach_at: [0, 0], reach: [0, 0],
+        lean_hi: Vec::new(), lean_lo: Vec::new(), lean_bytes: Vec::new(), reach_at: [0, 0], reach: [0, 0], times: [0.0; 4],
         store: Vec::new(), store_off: Vec::new(), n: 0, error: None }))
 }
 
@@ -381,7 +390,11 @@ pub extern "C" fn rs_lean_next(s: *mut Source, k: c_int, low: c_int, out: *mut *
     let s = unsafe { &mut *s };
     let run = |s: &mut Source| -> Result<(), String> {
         s.region_out.clear();
-        let Some((r, hi)) = s.next_region(k as usize, true)? else { s.region_out.push(0); return Ok(()) };
+        let t0 = std::time::Instant::now();
+        let nr = s.next_region(k as usize, true);
+        s.times[1] += t0.elapsed().as_secs_f64();
+        let Some((r, hi)) = nr? else { s.region_out.push(0); return Ok(()) };
+        let t1 = std::time::Instant::now();
         let lo: Option<Vec<u32>> = if low >= 0 {
             // the lower-MAPQ branch must be settled through the padded end too (as LowReads.overlapping pulls)
             loop {
@@ -401,6 +414,7 @@ pub extern "C" fn rs_lean_next(s: *mut Source, k: c_int, low: c_int, out: *mut *
         if r.active {
             s.lean_hi = hi;
             s.lean_lo = lo.unwrap_or_default();
+            s.times[1] += t1.elapsed().as_secs_f64();
             return Ok(());
         }
         let (Some(c), Some(kc)) = (&s.consts, &s.rc) else { return Err("no reference-model constants".into()) };
@@ -423,6 +437,7 @@ pub extern "C" fn rs_lean_next(s: *mut Source, k: c_int, low: c_int, out: *mut *
             s.region_out.extend_from_slice(&[x.ad[0], x.ad[1], x.dp, x.gq, x.pl[0], x.pl[1], x.pl[2], la, lb,
                 refb[(r.s - r.ps) as usize + i] as i32]);
         }
+        s.times[2] += t1.elapsed().as_secs_f64();
         Ok(())
     };
     if let Err(e) = run(s) { s.error.get_or_insert(e); return -2; }
@@ -434,6 +449,7 @@ pub extern "C" fn rs_lean_next(s: *mut Source, k: c_int, low: c_int, out: *mut *
 #[no_mangle]
 pub extern "C" fn rs_lean_reads(s: *mut Source, out: *mut *const u8, len: *mut usize) {
     let s = unsafe { &mut *s };
+    let t0 = std::time::Instant::now();
     s.lean_bytes.clear();
     for &i in s.lean_hi.iter().chain(s.lean_lo.iter()) {
         let o = s.store_off[i as usize] as usize;
@@ -441,6 +457,7 @@ pub extern "C" fn rs_lean_reads(s: *mut Source, out: *mut *const u8, len: *mut u
         s.lean_bytes.extend_from_slice(r.b);
     }
     unsafe { *out = s.lean_bytes.as_ptr(); *len = s.lean_bytes.len(); }
+    s.times[3] += t0.elapsed().as_secs_f64();
 }
 
 /// Unit cut bookkeeping: the unit's padStart and the next unit's (0: none); reach -> [reach, next reach].
@@ -501,6 +518,10 @@ pub extern "C" fn rs_error(s: *mut Source) -> *const c_char {
 pub extern "C" fn rs_close(s: *mut Source) {
     if s.is_null() { return; }
     let s = unsafe { Box::from_raw(s) };
+    if std::env::var_os("SCANTK_RS_TIMES").is_some() {
+        eprintln!("SCANTK_RS_TIMES pull {:.2} regions {:.2} refconf {:.2} handoff {:.2} store_bytes {}",
+                  s.times[0], s.times[1], s.times[2], s.times[3], s.store.capacity());
+    }
     unsafe { sk_reads_close(s.c) };
     if !s.fai.is_null() { unsafe { sk_fai_destroy(s.fai) }; }
 }

@@ -1859,6 +1859,9 @@ public final class ScantkHC extends AssemblyRegionWalker {
 
     @Override
     public void closeTool() {
+        if (main != null && main.reads instanceof RustReads) {
+            main.reads.close();   // the engine does not own it
+        }
         for (final Worker w : workers) {
             if (w == main) {
                 continue;
