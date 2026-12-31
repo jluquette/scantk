@@ -1507,6 +1507,7 @@ public final class ScantkHC extends AssemblyRegionWalker {
                 final Branch b = branches.get(k);
                 if (lean) {
                     b.rr = rr;
+                    org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkEngineContext.setRefConfReads(b.engine, rr);
                     if (swapRandom) {
                         b.random.restore();
                     }

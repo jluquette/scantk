@@ -245,3 +245,26 @@ combine paths get it too.
   difference on PTA C2 or MDA C2 10 Mb). PTA C2 use mode: 191.3 -> 187.3 CPU s; GVCFs identical. Then
   per read: runs of b[j] == b[j + L] for L = 1..8 give every repeat count in O(1) (same check passes;
   JFR share 10.8 -> 7.6% of Java samples; end-to-end CPU within run-to-run noise).
+
+## Active-region reference confidence in Rust (2026-12-31; an early stage 4 piece)
+
+Reordered ahead of stage 3: PairHMM is already native (GKL), and GATK's reference model inside active
+regions (calculateRefConfidence: the variant window's realigned reads, the flanks' and no-variation
+regions' finalized reads) looked like ~20% of Java samples (LocusIteratorByState pileups plus the
+per-base model). The shadowed ReferenceConfidenceModel hands the reads it would pile up (its
+readLikelihoods' reads, sorted with ReadCoordinateComparator as getPileupsOverReference does) to the
+Rust model the lean inactive path already uses (refconf.rs ref_confidence; new FFI rs_refconf_given,
+reads packed as 6 ints + cigar + bases + quals) and builds the records as makeReferenceConfidenceVariantContext
+does, keeping the variant calls at their start positions. -Dscantk.rustRefConf=check|use (ScantkRefConf;
+lean mode only, diploid, no priors).
+- Check, 22:20-30 Mb, 1 thread: PTA C2 1,734,203 / MDA C2 1,363,409 / 4643_neuron1 1,235,322 reference
+  records, all equal to GATK's; every GVCF identical.
+- CPU, base vs use side by side (rustAsm=use both): PTA 188.4 -> 185.6, MDA 159.7 -> 160.0, Lodato
+  128.4 -> 127.0 CPU s. Rust's side costs 2.3-3.3 s per 10 Mb. The gain is within noise: the JFR share
+  overstated it (Java samples are a minority of CPU), and the flanks' trimming and ScantkLowMq's own
+  lower-MAPQ pileups stay in Java. Kept (off by default) because stage 4 needs it anyway.
+- Where PTA C2's 10 Mb use-mode CPU goes now (~188 s): PairHMM 54.6 s (GKL, 29%); Rust assembly 29.9 s
+  (graph build 10.4 of it, haplotype cigars/SW 10.3); Rust lean path 21.6 s (reference model 13.1:
+  finalize 6.2, model 5.3; regions 6.0; pull 2.5); the rest is Java (genotyping, read preparation for
+  PairHMM, ScantkLowMq, dbSNP, GVCF writing) and ~20 s of JIT compiler threads (a fixed cost that whole-
+  chromosome runs amortize). Against the stage 1 target (<= 70% of Java hc's 279 s): ~67%.

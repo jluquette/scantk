@@ -47,6 +47,13 @@ public final class ScantkEngineContext {
         return engine.defaultGenotypingEngine == null ? null : engine.defaultGenotypingEngine.scantk;
     }
 
+    /** ScantkRefConf: the Rust reads source `engine`'s reference model may use (null: GATK's model only). */
+    public static void setRefConfReads(final HaplotypeCallerEngine engine, final io.github.jluquette.scantk.hc.RustReads rr) {
+        if (engine.referenceConfidenceModel != null) {
+            engine.referenceConfidenceModel.scantkRr = rr;
+        }
+    }
+
     /** Attach to every genotyping engine of `engine` (call after the engine is built). */
     public static ScantkEngineContext attach(final HaplotypeCallerEngine engine) {
         final ScantkEngineContext c = new ScantkEngineContext();

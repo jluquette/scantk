@@ -38,6 +38,8 @@ public final class RustReads implements ReadsDataSource {
     private static native byte[] nLeanReads(long h);
     private static native long[] nReach(long h, boolean set, long a, long b);
     private static native void nSetRcConsts(long h, double[] d, int[] b, byte[] t);
+    private static native int nRefConfGiven(long h, int[] ints, int[] cig, byte[] bases, byte[] quals, int spanStart,
+                                            int spanEnd, int padStart, byte[] ref, int[] out);
     private static native int nRefConf(long h, int[] hi, int[] lo, int spanStart, int spanEnd, int padStart, int padEnd,
                                        byte[] ref, int[] out);
     private static native void nClose(long h);
@@ -296,6 +298,21 @@ public final class RustReads implements ReadsDataSource {
         final int rc = nRefConf(h(), hi, lo, spanStart, spanEnd, padStart, padEnd, ref, out);
         if (rc != 0) {
             throw new IllegalStateException("scantk.rustReads: refConf failed (" + rc + ")");
+        }
+        return out;
+    }
+
+    /**
+     * ScantkRefConf: Rust's reference records for given reads (in GATK's pileup order), 7 ints per span position
+     * (AD ref, AD non-ref, DP, GQ, PL x3). ints: 6 per read (start, flags, MAPQ, mate start, fragment length,
+     * cigar elements); cig: length << 4 | BAM op; bases and quals concatenated; ref: the padded span's.
+     */
+    public synchronized int[] refConfGiven(final int[] ints, final int[] cig, final byte[] bases, final byte[] quals,
+                                           final int spanStart, final int spanEnd, final int padStart, final byte[] ref) {
+        final int[] out = new int[7 * (spanEnd - spanStart + 1)];
+        final int rc = nRefConfGiven(h(), ints, cig, bases, quals, spanStart, spanEnd, padStart, ref, out);
+        if (rc != 0) {
+            throw new IllegalStateException("scantk.rustRefConf: refConfGiven failed (" + rc + ")");
         }
         return out;
     }

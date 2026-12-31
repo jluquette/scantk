@@ -2705,7 +2705,7 @@ region assembly (AssemblyRegionIterator's read cache) is a separate later step.
 - Found and fixed: lean mode kept every forced bulk site from the unit to the contig's end as decoded
   VCF records in each worker (4 GB at 32 threads on chr22). Now shared int spans; identical output.
 - Bug (rust-hc, error path): when a worker fails (e.g. Java OOM), another worker can call rs_reach on
-  a closed source and segfault, hiding the real error. Not fixed yet.
+  a closed source and segfault, hiding the real error. Fixed later the same day (commit 1af8c53): workers are awaited before readers close, and RustReads refuses calls on a closed handle; the 4 GB rerun completed with identical output.
 - A 7.2 GB core from that crash is in runs/rusthc/junk/core.1739834 (with the older core.1477647);
   not deleted (ask Joe).
 
@@ -2715,3 +2715,10 @@ region assembly (AssemblyRegionIterator's read cache) is a separate later step.
   every permutation). Shadowed MannWhitneyU now counts instead of enumerating: identical output, -6.4%
   CPU, -0.23 GB RSS. Remaining annotation cost ~1.4%: decided not to drop any annotation (output stays
   identical). Details: rust-hc.md, "Annotation cost".
+
+## 2026-12-31: active-region reference confidence in Rust (Joe away)
+
+- Decision (reordering, logged): ported GATK's active-region reference model to Rust before stage 3,
+  since PairHMM is already native. Shadowed ReferenceConfidenceModel + ScantkRefConf + rs_refconf_given;
+  -Dscantk.rustRefConf=check|use. 4.33 M reference records equal to GATK's on PTA/MDA/Lodato 10 Mb;
+  GVCFs identical. CPU gain ~1% (within noise), so it stays off by default until stage 4 needs it.

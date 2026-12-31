@@ -270,6 +270,9 @@ extern int rs_lean_next(rs_source *s, int k, int low, const int32_t **out);
 extern void rs_lean_reads(rs_source *s, const uint8_t **out, size_t *len);
 extern void rs_reach(rs_source *s, int set, int64_t a, int64_t b, int64_t *out);
 extern void rs_set_rc_consts(rs_source *s, const double *d, int nd, const int *b, const uint8_t *t);
+extern int rs_refconf_given(rs_source *s, const int32_t *ints, int nreads, const int32_t *cig, int ncig,
+                            const uint8_t *bases, const uint8_t *quals, int nbases, int64_t span_s, int64_t span_e,
+                            int64_t pad_s, const uint8_t *refb, int nref, int32_t *out);
 extern int rs_refconf(rs_source *s, const int32_t *hi, int nh, const int32_t *lo, int nl, int64_t span_s, int64_t span_e,
                       int64_t pad_s, int64_t pad_e, const uint8_t *ref, int nref, int32_t *out);
 extern void rs_close(rs_source *s);
@@ -501,6 +504,38 @@ static jint JNICALL rr_refconf(JNIEnv *env, jclass c, jlong h, jintArray hi, jin
     return rc;
 }
 
+static jint JNICALL rr_refconf_given(JNIEnv *env, jclass c, jlong h, jintArray ints, jintArray cig, jbyteArray bases,
+                                     jbyteArray quals, jint ss, jint se, jint ps, jbyteArray ref, jintArray out) {
+    (void) c;
+    rs_source *r = (rs_source *) (intptr_t) h;
+    jsize ni = (*env)->GetArrayLength(env, ints), nc = (*env)->GetArrayLength(env, cig);
+    jsize nb = (*env)->GetArrayLength(env, bases), nq = (*env)->GetArrayLength(env, quals);
+    jsize nref = (*env)->GetArrayLength(env, ref), nout = (*env)->GetArrayLength(env, out);
+    if (se < ss || ss < ps || ni % 6 != 0 || nb != nq || nout < 7 * (se - ss + 1) || (int64_t) se - ps >= nref) {
+        throw_ise(env, "rs_refconf_given: bad arguments");
+        return -3;
+    }
+    jint *iv = (*env)->GetIntArrayElements(env, ints, NULL);
+    jint *cv = (*env)->GetIntArrayElements(env, cig, NULL);
+    jbyte *bv = (*env)->GetByteArrayElements(env, bases, NULL);
+    jbyte *qv = (*env)->GetByteArrayElements(env, quals, NULL);
+    jbyte *rv = (*env)->GetByteArrayElements(env, ref, NULL);
+    jint *ov = (*env)->GetIntArrayElements(env, out, NULL);
+    int rc = rs_refconf_given(r, (const int32_t *) iv, ni / 6, (const int32_t *) cv, nc, (const uint8_t *) bv,
+                              (const uint8_t *) qv, nb, ss, se, ps, (const uint8_t *) rv, nref, (int32_t *) ov);
+    (*env)->ReleaseIntArrayElements(env, out, ov, rc == 0 ? 0 : JNI_ABORT);
+    (*env)->ReleaseByteArrayElements(env, ref, rv, JNI_ABORT);
+    (*env)->ReleaseByteArrayElements(env, quals, qv, JNI_ABORT);
+    (*env)->ReleaseByteArrayElements(env, bases, bv, JNI_ABORT);
+    (*env)->ReleaseIntArrayElements(env, cig, cv, JNI_ABORT);
+    (*env)->ReleaseIntArrayElements(env, ints, iv, JNI_ABORT);
+    if (rc == -2) {
+        const char *e = rs_error(r);
+        throw_ise(env, e ? e : "rs_refconf_given failed");
+    }
+    return rc;
+}
+
 static void JNICALL rr_close(JNIEnv *env, jclass c, jlong h) {
     (void) env; (void) c;
     rs_close((rs_source *) (intptr_t) h);
@@ -572,6 +607,7 @@ int sk_jvm_register_reads(void) {
         {"nReach", "(JZJJ)[J", (void *) rr_reach},
         {"nSetRcConsts", "(J[D[I[B)V", (void *) rr_set_rc_consts},
         {"nRefConf", "(J[I[IIIII[B[I)I", (void *) rr_refconf},
+        {"nRefConfGiven", "(J[I[I[B[BIII[B[I)I", (void *) rr_refconf_given},
         {"nClose", "(J)V", (void *) rr_close},
         {"nAsmInit", "([I[D)I", (void *) rr_asm_init},
         {"nAsm", "([B[B[B[I[IZ)[B", (void *) rr_asm},

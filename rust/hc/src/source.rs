@@ -2,7 +2,7 @@
 //! BAM-encoded batches, with each branch's filters and downsampling run in Rust alongside, so Java
 //! can check them (piece B, docs/notes/rust-hc.md).
 use crate::activity::{Consts, Pileup};
-use crate::bam::{hc_standard_filters, java_hash, Rec};
+use crate::bam::{hc_standard_filters, java_hash, Rec, EQ, I, M, S, X};
 use crate::downsample::Positional;
 use crate::refconf::{finalize, ref_confidence, RcConsts, RefRec, WRead};
 use crate::regions::{Maker, Region, RegionArgs, Step};
@@ -379,6 +379,59 @@ pub extern "C" fn rs_refconf(s: *mut Source, hi: *const i32, nh: c_int, lo: *con
         }
         Err(e) => { s.error.get_or_insert(e); -2 }
     }
+}
+
+/// ScantkRefConf: calculateRefConfidence's reference numbers for reads given by Java, already in GATK's pileup
+/// order (ReadCoordinateComparator) and already finalized/filtered/realigned as GATK's pileups use them. ints: 6
+/// per read (start, flags, MAPQ, mate start, fragment length, cigar elements); cig: length << 4 | op; bases and
+/// quals concatenated. out: 7 ints per span position (AD ref, AD non-ref, DP, GQ, PL x3). 0, -1 without
+/// constants, -2 on an error (rs_error).
+#[no_mangle]
+pub extern "C" fn rs_refconf_given(s: *mut Source, ints: *const i32, nreads: c_int, cig: *const i32, ncig: c_int,
+                                   bases: *const u8, quals: *const u8, nbases: c_int, span_s: i64, span_e: i64,
+                                   pad_s: i64, refb: *const u8, nref: c_int, out: *mut i32) -> c_int {
+    let s = unsafe { &mut *s };
+    let (Some(c), Some(k)) = (&s.consts, &s.rc) else { return -1 };
+    let t0 = std::time::Instant::now();
+    let refb = unsafe { std::slice::from_raw_parts(refb, nref as usize) };
+    let ints = unsafe { std::slice::from_raw_parts(ints, 6 * nreads as usize) };
+    let cig = unsafe { std::slice::from_raw_parts(cig, ncig as usize) };
+    let bases = unsafe { std::slice::from_raw_parts(bases, nbases as usize) };
+    let quals = unsafe { std::slice::from_raw_parts(quals, nbases as usize) };
+    let n = (span_e - span_s + 1) as usize;
+    let out = unsafe { std::slice::from_raw_parts_mut(out, 7 * n) };
+    let run = || -> Result<Vec<RefRec>, String> {
+        let mut reads = Vec::with_capacity(nreads as usize);
+        let (mut ci, mut bi) = (0usize, 0usize);
+        for r in ints.chunks(6) {
+            let nc = r[5] as usize;
+            if ci + nc > cig.len() { return Err("rs_refconf_given: cigar overrun".into()); }
+            let cigar: Vec<(u8, u32)> = cig[ci..ci + nc].iter().map(|&e| ((e & 0xf) as u8, (e as u32) >> 4)).collect();
+            ci += nc;
+            let len: usize = cigar.iter().filter(|e| matches!(e.0, M | I | S | EQ | X)).map(|e| e.1 as usize).sum();
+            if bi + len > bases.len() { return Err("rs_refconf_given: bases overrun".into()); }
+            reads.push(WRead::from_parts(r[0] as i64, r[1] as u16, r[2] as u8, r[3] as i64, r[4], cigar,
+                                         bases[bi..bi + len].to_vec(), quals[bi..bi + len].to_vec()));
+            bi += len;
+        }
+        if ci != cig.len() || bi != bases.len() { return Err("rs_refconf_given: arrays not used up".into()); }
+        let mut recs = Vec::with_capacity(n);
+        ref_confidence(&mut reads, span_s, span_e, pad_s, refb, c, k, true, &mut recs)?;
+        Ok(recs)
+    };
+    let rc = match run() {
+        Ok(recs) => {
+            for (i, r) in recs.iter().enumerate() {
+                let o = &mut out[7 * i..7 * i + 7];
+                o[0] = r.ad[0]; o[1] = r.ad[1]; o[2] = r.dp; o[3] = r.gq;
+                o[4] = r.pl[0]; o[5] = r.pl[1]; o[6] = r.pl[2];
+            }
+            0
+        }
+        Err(e) => { s.error.get_or_insert(e); -2 }
+    };
+    crate::asm::TIMES[12].fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+    rc
 }
 
 /// Region settings (regions::RegionArgs): b = padding, min size, max size, max propagation distance,

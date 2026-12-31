@@ -65,6 +65,14 @@ impl WRead {
             bases: (0..n).map(|i| r.base(i)).collect(), quals: r.qual().to_vec(), indel_cache: None,
         }
     }
+    /// A read as Java hands it over (ScantkRefConf): no name, mate on the same contig (only its start is used).
+    pub fn from_parts(start: i64, flag: u16, mapq: u8, mpos1: i64, isize: i32, cigar: Vec<(u8, u32)>, bases: Vec<u8>,
+                      quals: Vec<u8>) -> WRead {
+        WRead {
+            name: Vec::new(), flag, mapq, tid: 0, mtid: if mpos1 > 0 { 0 } else { -1 }, mpos1, isize,
+            unmapped: flag & 0x4 != 0, start, cigar, bases, quals, indel_cache: None,
+        }
+    }
     pub fn len(&self) -> usize { self.bases.len() }
     fn paired(&self) -> bool { self.flag & PAIRED != 0 }
     fn reverse(&self) -> bool { self.flag & REVERSE != 0 }
