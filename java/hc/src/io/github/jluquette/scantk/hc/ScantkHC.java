@@ -771,13 +771,22 @@ public final class ScantkHC extends AssemblyRegionWalker {
             iv[2 * i] = ivs.get(i).getStart();
             iv[2 * i + 1] = ivs.get(i).getEnd();
         }
+        // A unit's intervals reach the contig's end (units stop at the next unit's cut), so a query through
+        // the FeatureManager decoded every forced site from here on and its cache kept them all for the unit
+        // (about 130 MB per worker for a whole-chromosome bulk). The spans come from forcedSpans() instead.
         final List<Long> f = new ArrayList<>();
         if (hcArgs.alleles != null) {
-            for (final SimpleInterval x : ivs) {
-                for (final VariantContext vc : features.getFeatures(hcArgs.alleles, x)) {
-                    if (hcArgs.forceCallFiltered || vc.isNotFiltered()) {
-                        f.add((long) vc.getStart());
-                        f.add((long) vc.getEnd());
+            final int[][] fs = forcedSpans().get(contig);
+            if (fs != null) {
+                final int[] sp = fs[0];
+                final int n = sp.length / 2;
+                for (final SimpleInterval x : ivs) {
+                    // records overlapping x, in file order (as the FeatureManager's query returns them)
+                    for (int i = firstEndingAtOrAfter(fs[1], x.getStart()); i < n && sp[2 * i] <= x.getEnd(); i++) {
+                        if (sp[2 * i + 1] >= x.getStart()) {
+                            f.add((long) sp[2 * i]);
+                            f.add((long) sp[2 * i + 1]);
+                        }
                     }
                 }
             }
@@ -787,6 +796,63 @@ public final class ScantkHC extends AssemblyRegionWalker {
             fa[i] = f.get(i);
         }
         rr.shard(contig, iv, fa);
+    }
+
+    /** forcedSpans(): per contig, {start0, end0, start1, end1, ...} in file order, and the running maximum of ends. */
+    private volatile java.util.Map<String, int[][]> forcedSpans;
+
+    /**
+     * The forced-allele records' (start, end) by contig, in file order, read once and shared by the workers:
+     * the records rustShard passes on (not filtered, unless --force-call-filtered-alleles).
+     */
+    private java.util.Map<String, int[][]> forcedSpans() {
+        final java.util.Map<String, int[][]> m = forcedSpans;
+        if (m != null) {
+            return m;
+        }
+        synchronized (this) {
+            if (forcedSpans == null) {
+                final java.util.Map<String, List<Integer>> acc = new java.util.LinkedHashMap<>();
+                try (org.broadinstitute.hellbender.engine.FeatureDataSource<VariantContext> src =
+                             new org.broadinstitute.hellbender.engine.FeatureDataSource<>(hcArgs.alleles, 0, VariantContext.class)) {
+                    for (final VariantContext vc : src) {
+                        if (hcArgs.forceCallFiltered || vc.isNotFiltered()) {
+                            final List<Integer> l = acc.computeIfAbsent(vc.getContig(), c -> new ArrayList<>());
+                            l.add(vc.getStart());
+                            l.add(vc.getEnd());
+                        }
+                    }
+                }
+                final java.util.Map<String, int[][]> out = new java.util.HashMap<>();
+                for (final java.util.Map.Entry<String, List<Integer>> e : acc.entrySet()) {
+                    final int[] a = new int[e.getValue().size()];
+                    final int[] pm = new int[a.length / 2];
+                    for (int i = 0; i < a.length; i++) {
+                        a[i] = e.getValue().get(i);
+                    }
+                    for (int i = 0; i < pm.length; i++) {
+                        if (i > 0 && a[2 * i] < a[2 * i - 2]) {
+                            throw new UserException("--alleles " + hcArgs.alleles.getFeaturePath() + " is not sorted at "
+                                    + e.getKey() + ":" + a[2 * i]);
+                        }
+                        pm[i] = Math.max(i > 0 ? pm[i - 1] : Integer.MIN_VALUE, a[2 * i + 1]);
+                    }
+                    out.put(e.getKey(), new int[][] {a, pm});
+                }
+                forcedSpans = out;
+            }
+            return forcedSpans;
+        }
+    }
+
+    /** The first record whose end (or an earlier record's) reaches pos: no record before it overlaps pos or later. */
+    private static int firstEndingAtOrAfter(final int[] pm, final int pos) {
+        int lo = 0, hi = pm.length;
+        while (lo < hi) {
+            final int mid = (lo + hi) >>> 1;
+            if (pm[mid] < pos) lo = mid + 1; else hi = mid;
+        }
+        return lo;
     }
 
     private static Object field(final Object o, final Class<?> c, final String name) throws ReflectiveOperationException {
@@ -1110,6 +1176,33 @@ public final class ScantkHC extends AssemblyRegionWalker {
             contigEnd.add(all.size() - 1);
         }
         logger.info("scantk hc: " + threads + " threads, " + all.size() + " units over " + contigs.size() + " contig(s)");
+        // -Dscantk.histoEvery=SECONDS (tests): the live heap's largest classes on stderr every SECONDS
+        final long histoEvery = Long.getLong("scantk.histoEvery", 0L);
+        if (histoEvery > 0) {
+            final Thread h = new Thread(() -> {
+                try {
+                    final javax.management.ObjectName dc = new javax.management.ObjectName("com.sun.management:type=DiagnosticCommand");
+                    final javax.management.MBeanServer ms = java.lang.management.ManagementFactory.getPlatformMBeanServer();
+                    final long t0 = System.nanoTime();
+                    while (true) {
+                        Thread.sleep(histoEvery * 1000L);
+                        final String out = (String) ms.invoke(dc, "gcClassHistogram", new Object[] {new String[0]},
+                                new String[] {String[].class.getName()});
+                        final String[] lines = out.split("\n");
+                        final StringBuilder sb = new StringBuilder(String.format("SCANTK_HISTO %.0f s%n", (System.nanoTime() - t0) / 1e9));
+                        for (int i = 0; i < Math.min(lines.length, 22); i++) sb.append(lines[i]).append('\n');
+                        sb.append(lines[lines.length - 1]).append('\n');
+                        System.err.print(sb);
+                    }
+                } catch (final InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                } catch (final Exception e) {
+                    System.err.println("SCANTK_HISTO failed: " + e);
+                }
+            }, "scantk-histo");
+            h.setDaemon(true);
+            h.start();
+        }
         // GKL's initNative set flush-to-zero on this thread only (MXCSR is per thread): give the
         // workers the same state, else GKL's AVX PairHMM is several times slower on them.
         final int ftz = Fpu.threadFtz();
