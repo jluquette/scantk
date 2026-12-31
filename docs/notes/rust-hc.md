@@ -80,3 +80,18 @@ Results:
   reference record of every inactive region (AD, DP, GQ, PL, AD_MMQ1, DP_MMQ1) and stops at the first
   difference. Same 4 runs as C: 148,908 inactive regions, 34.2 M reference records, all equal on the
   first try; GVCFs identical.
+- E1 (2026-12-31): regions.rs, Rust's own assembly regions: every position of the shard's intervals
+  (covered or not), isActive from activity.rs (forced-allele spans from Java's feature query: 1.0),
+  BandPassActivityProfile (kernel from the JVM; GATK spreads a HIGH_QUALITY_SOFT_CLIPS state to +-n
+  copies but band-passes every copy around the original position, which Rust repeats),
+  popReadyAssemblyRegions (forced conversion at interval breaks, best cut site), padding trimmed to
+  the contig, and the region's reads = the branch's kept reads overlapping the padded span in branch
+  order (what AssemblyRegionIterator's read cache yields, since a region is released only after the
+  locus iterator passes its padded end). The reference comes from htslib's faidx (upper case, IUPAC
+  to N, as CachingIndexedFastaSequenceFile). Java compares each GATK region with Rust's: same 4 runs,
+  219,052 regions equal (span, activity, padded span, reads), GVCFs identical.
+- Profile of the Java hc (1 Mb of PTA C2, 1 thread, JFR samples): active regions about 70% of sampled
+  CPU (PairHMM 34%, assembly 27%, annotation 4%); what stage 1 moves to Rust about 27% (inactive
+  reference model 13%, region pileups 5%, isActive 5%, MMQ1 reference records 3%, read decoding 2%).
+  So stage 1 alone is near the "70% of Java's CPU" target at best; assembly and PairHMM (stages 2-3)
+  are where most of the CPU is.

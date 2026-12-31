@@ -31,6 +31,9 @@ public final class RustReads implements ReadsDataSource {
     private static native int nActivity(long h, int branch, int pos, byte ref, double[] out);
     private static native int nQueryMulti(long h, String[] regions);
     private static native byte[] nNext(long h);
+    private static native void nSetRegionArgs(long h, int[] b, double threshold, double[] kernel);
+    private static native int nShard(long h, String contig, long[] ivs, long[] forced);
+    private static native int[] nNextRegion(long h, int k);
     private static native void nSetRcConsts(long h, double[] d, int[] b, byte[] t);
     private static native int nRefConf(long h, int[] hi, int[] lo, int spanStart, int spanEnd, int padStart, int padEnd,
                                        byte[] ref, int[] out);
@@ -191,6 +194,35 @@ public final class RustReads implements ReadsDataSource {
         }
         return act;
     }
+
+    /** Piece E: region settings (padding, min, max, max propagation, filter size), threshold, band-pass kernel. */
+    public synchronized void setRegionArgs(final int[] b, final double threshold, final double[] kernel) {
+        if (handle == 0) {
+            throw new IllegalStateException("scantk.rustReads: setRegionArgs after close");
+        }
+        nSetRegionArgs(handle, b, threshold, kernel);
+    }
+
+    /** Piece E: the current query's traversal intervals and forced-allele spans (start, end pairs; one contig). */
+    public synchronized void shard(final String contig, final long[] ivs, final long[] forced) {
+        if (handle == 0) {
+            throw new IllegalStateException("scantk.rustReads: shard after close");
+        }
+        if (nShard(handle, contig, ivs, forced) != 0) {
+            throw new IllegalStateException("scantk.rustReads: shard on " + contig + " failed (unknown contig or no reference index)");
+        }
+    }
+
+    /** Piece E: branch k's next region: [1, start, end, active, padded start, padded end, n, read indices...] or [0]. */
+    public synchronized int[] nextRegion(final int k) {
+        if (handle == 0) {
+            throw new IllegalStateException("scantk.rustReads: nextRegion after close");
+        }
+        return nNextRegion(handle, k);
+    }
+
+    /** Piece E checks: regions compared (all equal, or the run stops). */
+    public static final java.util.concurrent.atomic.AtomicLong REGIONS = new java.util.concurrent.atomic.AtomicLong();
 
     /** Piece D: the reference model's constants (see rust/hc/src/source.rs rs_set_rc_consts). */
     public synchronized void setRcConsts(final double[] d, final int[] b, final byte[] t) {

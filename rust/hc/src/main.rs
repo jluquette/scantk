@@ -11,6 +11,7 @@ mod activity;
 mod bam;
 mod downsample;
 mod refconf;
+mod regions;
 mod source;
 
 extern "C" {

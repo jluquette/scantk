@@ -9,6 +9,7 @@
 #include <string.h>
 #include <htslib/sam.h>
 #include <htslib/hts.h>
+#include <htslib/faidx.h>
 
 /* ---- reads ---- */
 
@@ -153,6 +154,18 @@ int sk_reads_batch(sk_reads *r, size_t want, const uint8_t **out, size_t *len) {
     return n;
 }
 
+/* ---- Reference (faidx), for the Rust region maker ---- */
+void *sk_fai_load(const char *path) { return fai_load(path); }
+void sk_fai_destroy(void *f) { if (f) fai_destroy((faidx_t *) f); }
+/* Bases [beg, end] (0-based, inclusive) of contig, malloc'd (free with free()); NULL on error. */
+char *sk_fai_fetch(void *f, const char *contig, int64_t beg, int64_t end, int64_t *len) {
+    hts_pos_t l = 0;
+    char *b = faidx_fetch_seq64((faidx_t *) f, contig, beg, end, &l);
+    *len = l;
+    return b;
+}
+void sk_free(void *p) { free(p); }
+
 void sk_reads_close(sk_reads *r) {
     if (!r) return;
     free(r->batch);
@@ -250,6 +263,9 @@ extern int rs_kept(rs_source *s, int k, int from, const uint32_t **out);
 extern const char *rs_error(rs_source *s);
 extern void rs_set_consts(rs_source *s, const double *d, int nd, int nj, const int *b);
 extern int rs_activity(rs_source *s, int k, int64_t p, uint8_t ref, double *out);
+extern void rs_set_region_args(rs_source *s, const int *b, double threshold, const double *kernel, int nk);
+extern int rs_shard(rs_source *s, const char *contig, const int64_t *ivs, int niv, const int64_t *forced, int nf);
+extern int rs_next_region(rs_source *s, int k, const int32_t **out);
 extern void rs_set_rc_consts(rs_source *s, const double *d, int nd, const int *b, const uint8_t *t);
 extern int rs_refconf(rs_source *s, const int32_t *hi, int nh, const int32_t *lo, int nl, int64_t span_s, int64_t span_e,
                       int64_t pad_s, int64_t pad_e, const uint8_t *ref, int nref, int32_t *out);
@@ -349,6 +365,50 @@ static jint JNICALL rr_activity(JNIEnv *env, jclass c, jlong h, jint k, jint pos
     return rc;
 }
 
+/* Piece E: region settings; b = padding, min, max, max propagation, filter size. */
+static void JNICALL rr_set_region_args(JNIEnv *env, jclass c, jlong h, jintArray b, jdouble thr, jdoubleArray kernel) {
+    (void) c;
+    if ((*env)->GetArrayLength(env, b) != 5) { throw_ise(env, "rs_set_region_args: bad array size"); return; }
+    jint *bv = (*env)->GetIntArrayElements(env, b, NULL);
+    jsize nk = (*env)->GetArrayLength(env, kernel);
+    jdouble *kv = (*env)->GetDoubleArrayElements(env, kernel, NULL);
+    int bi[5];
+    for (int i = 0; i < 5; i++) bi[i] = bv[i];
+    rs_set_region_args((rs_source *) (intptr_t) h, bi, thr, kv, nk);
+    (*env)->ReleaseDoubleArrayElements(env, kernel, kv, JNI_ABORT);
+    (*env)->ReleaseIntArrayElements(env, b, bv, JNI_ABORT);
+}
+
+/* Piece E: the shard's intervals and forced-allele spans (long pairs). */
+static jint JNICALL rr_shard(JNIEnv *env, jclass c, jlong h, jstring contig, jlongArray ivs, jlongArray forced) {
+    (void) c;
+    const char *ct = (*env)->GetStringUTFChars(env, contig, NULL);
+    jsize ni = (*env)->GetArrayLength(env, ivs), nf = (*env)->GetArrayLength(env, forced);
+    jlong *iv = (*env)->GetLongArrayElements(env, ivs, NULL);
+    jlong *fv = (*env)->GetLongArrayElements(env, forced, NULL);
+    int rc = rs_shard((rs_source *) (intptr_t) h, ct, (const int64_t *) iv, ni / 2, (const int64_t *) fv, nf / 2);
+    (*env)->ReleaseLongArrayElements(env, forced, fv, JNI_ABORT);
+    (*env)->ReleaseLongArrayElements(env, ivs, iv, JNI_ABORT);
+    (*env)->ReleaseStringUTFChars(env, contig, ct);
+    return rc;
+}
+
+/* Piece E: branch k's next region (see source.rs rs_next_region). */
+static jintArray JNICALL rr_next_region(JNIEnv *env, jclass c, jlong h, jint k) {
+    (void) c;
+    rs_source *r = (rs_source *) (intptr_t) h;
+    const int32_t *p;
+    int n = rs_next_region(r, k, &p);
+    if (n < 0) {
+        const char *e = rs_error(r);
+        throw_ise(env, e ? e : "rs_next_region failed (no settings or shard)");
+        return NULL;
+    }
+    jintArray a = (*env)->NewIntArray(env, n);
+    if (a) (*env)->SetIntArrayRegion(env, a, 0, n, (const jint *) p);
+    return a;
+}
+
 /* Piece D constants: d = indel GL vectors, b = 8 ints, t = 65536 intersect flags (see source.rs). */
 static void JNICALL rr_set_rc_consts(JNIEnv *env, jclass c, jlong h, jdoubleArray d, jintArray b, jbyteArray t) {
     (void) c;
@@ -417,6 +477,9 @@ int sk_jvm_register_reads(void) {
         {"nKept", "(JII)[I", (void *) rr_kept},
         {"nSetConsts", "(J[DI[I)V", (void *) rr_set_consts},
         {"nActivity", "(JIIB[D)I", (void *) rr_activity},
+        {"nSetRegionArgs", "(J[ID[D)V", (void *) rr_set_region_args},
+        {"nShard", "(JLjava/lang/String;[J[J)I", (void *) rr_shard},
+        {"nNextRegion", "(JI)[I", (void *) rr_next_region},
         {"nSetRcConsts", "(J[D[I[B)V", (void *) rr_set_rc_consts},
         {"nRefConf", "(J[I[IIIII[B[I)I", (void *) rr_refconf},
         {"nClose", "(J)V", (void *) rr_close},

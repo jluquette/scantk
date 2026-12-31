@@ -740,6 +740,55 @@ public final class ScantkHC extends AssemblyRegionWalker {
         }
     }
 
+    /** Piece E: GATK's region settings and band-pass kernel (rust/hc/src/regions.rs RegionArgs). */
+    private void rustRegionArgs(final RustReads rr, final SAMFileHeader header) {
+        try {
+            final org.broadinstitute.hellbender.utils.activityprofile.BandPassActivityProfile bp =
+                    new org.broadinstitute.hellbender.utils.activityprofile.BandPassActivityProfile(
+                            assemblyRegionArgs.maxProbPropagationDistance, assemblyRegionArgs.activeProbThreshold,
+                            org.broadinstitute.hellbender.utils.activityprofile.BandPassActivityProfile.MAX_FILTER_SIZE,
+                            org.broadinstitute.hellbender.utils.activityprofile.BandPassActivityProfile.DEFAULT_SIGMA, header);
+            final Class<?> c = org.broadinstitute.hellbender.utils.activityprofile.BandPassActivityProfile.class;
+            final double[] kernel = (double[]) field(bp, c, "gaussianKernel");
+            final int fs = (Integer) field(bp, c, "filterSize");
+            rr.setRegionArgs(new int[] {assemblyRegionArgs.assemblyRegionPadding, assemblyRegionArgs.minAssemblyRegionSize,
+                    assemblyRegionArgs.maxAssemblyRegionSize, assemblyRegionArgs.maxProbPropagationDistance, fs},
+                    assemblyRegionArgs.activeProbThreshold, kernel);
+        } catch (final ReflectiveOperationException ex) {
+            throw new IllegalStateException("scantk.rustReads: cannot read GATK's band-pass filter", ex);
+        }
+    }
+
+    /** Piece E: the shard's intervals and forced-allele spans, for Rust's region makers. */
+    private void rustShard(final RustReads rr, final List<SimpleInterval> ivs,
+                           final org.broadinstitute.hellbender.engine.FeatureManager features) {
+        final String contig = ivs.get(0).getContig();
+        final long[] iv = new long[2 * ivs.size()];
+        for (int i = 0; i < ivs.size(); i++) {
+            if (!ivs.get(i).getContig().equals(contig)) {
+                throw new IllegalStateException("scantk.rustReads: a shard over several contigs");
+            }
+            iv[2 * i] = ivs.get(i).getStart();
+            iv[2 * i + 1] = ivs.get(i).getEnd();
+        }
+        final List<Long> f = new ArrayList<>();
+        if (hcArgs.alleles != null) {
+            for (final SimpleInterval x : ivs) {
+                for (final VariantContext vc : features.getFeatures(hcArgs.alleles, x)) {
+                    if (hcArgs.forceCallFiltered || vc.isNotFiltered()) {
+                        f.add((long) vc.getStart());
+                        f.add((long) vc.getEnd());
+                    }
+                }
+            }
+        }
+        final long[] fa = new long[f.size()];
+        for (int i = 0; i < fa.length; i++) {
+            fa[i] = f.get(i);
+        }
+        rr.shard(contig, iv, fa);
+    }
+
     private static Object field(final Object o, final Class<?> c, final String name) throws ReflectiveOperationException {
         final java.lang.reflect.Field f = c.getDeclaredField(name);
         f.setAccessible(true);
@@ -807,6 +856,7 @@ public final class ScantkHC extends AssemblyRegionWalker {
         if (RustReads.ON) {
             logger.info("scantk.rustReads: reads from htslib; " + RustReads.CHECKED.get()
                     + " branch reads checked against Rust's filters and downsampling, all equal");
+            logger.info("scantk.rustReads: " + RustReads.REGIONS.get() + " assembly regions equal (span, activity, reads)");
             logger.info("scantk.rustReads: inactive regions: " + RustReads.REF_REGIONS.get() + " regions, "
                     + RustReads.REF_RECORDS.get() + " reference records equal");
             logger.info("scantk.rustReads: activity at " + RustReads.ACT_N.get() + " positions: " + RustReads.ACT_EXACT.get()
@@ -1300,8 +1350,10 @@ public final class ScantkHC extends AssemblyRegionWalker {
                 if (!rustConstsSet.contains(rr)) {
                     rustConsts(rr, branches.get(0).engine);
                     refCheck = rustRefConsts(rr, branches.get(0).engine, lowConfig);
+                    rustRegionArgs(rr, header);
                     rustConstsSet.add(rr);
                 }
+                rustShard(rr, ivs, features);
             }
             final ReadTee tee = new ReadTee(raw, branches.size() + (lowMmq >= 0 ? 1 : 0));
             unit = u;
@@ -1394,6 +1446,9 @@ public final class ScantkHC extends AssemblyRegionWalker {
                                 : rr != null ? new RustActivityCheck(new SampleSplitEvaluator(b.engine), rr, k, hcArgs.alleles, hcArgs.forceCallFiltered)
                                 : new SampleSplitEvaluator(b.engine), assemblyRegionArgs,
                         shouldTrackPileupsForAssemblyRegions());
+                if (rr != null && b.activity == null) {
+                    b.regions = new RustRegionCheck(b.regions, rr, k);
+                }
                 if (swapRandom) {
                     b.random = RandomState.capture();
                 }

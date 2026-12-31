@@ -5,6 +5,7 @@ use crate::activity::{Consts, Pileup};
 use crate::bam::{hc_standard_filters, java_hash, Rec};
 use crate::downsample::Positional;
 use crate::refconf::{finalize, ref_confidence, RcConsts, RefRec, WRead};
+use crate::regions::{Maker, RegionArgs};
 use std::os::raw::{c_char, c_int, c_void};
 
 extern "C" {
@@ -14,6 +15,9 @@ extern "C" {
     fn sk_reads_batch(r: *mut c_void, want: usize, out: *mut *const u8, len: *mut usize) -> c_int;
     fn sk_reads_ncontigs(r: *mut c_void) -> c_int;
     fn sk_reads_contig_len(r: *mut c_void, tid: c_int) -> i64;
+    fn sk_reads_tid(r: *mut c_void, name: *const c_char) -> c_int;
+    fn sk_fai_load(path: *const c_char) -> *mut c_void;
+    fn sk_fai_destroy(f: *mut c_void);
 }
 
 /// A branch: reads with min <= MAPQ < max that pass HaplotypeCaller's standard filters, downsampled.
@@ -35,6 +39,11 @@ pub struct Source {
     pileups: Vec<Pileup>,
     consts: Option<Consts>,
     rc: Option<RcConsts>,
+    fai: *mut c_void,
+    rargs: Option<RegionArgs>,
+    makers: Vec<Option<Maker>>,   // per branch, for the current shard
+    ended: bool,                  // the current query has no more reads
+    region_out: Vec<i32>,
     store: Vec<u8>,         // records kept by some branch's filters in this query (BAM-encoded)
     store_off: Vec<u32>,    // per query index: offset in store (u32::MAX: not stored)
     n: u32,                 // records handed out in this query
@@ -44,6 +53,8 @@ pub struct Source {
 impl Source {
     fn reset(&mut self) {
         self.n = 0;
+        self.ended = false;
+        self.makers.clear();
         self.store.clear();
         self.store_off.clear();
         self.pileups = self.branches.iter().map(|_| Pileup::new()).collect();
@@ -101,7 +112,9 @@ pub extern "C" fn rs_open(path: *const c_char, refp: *const c_char) -> *mut Sour
     if c.is_null() { return std::ptr::null_mut(); }
     let n = unsafe { sk_reads_ncontigs(c) };
     let contig_len = (0..n).map(|t| unsafe { sk_reads_contig_len(c, t) }).collect();
+    let fai = unsafe { sk_fai_load(refp) };
     Box::into_raw(Box::new(Source { c, contig_len, branches: Vec::new(), pileups: Vec::new(), consts: None, rc: None,
+        fai, rargs: None, makers: Vec::new(), ended: false, region_out: Vec::new(),
         store: Vec::new(), store_off: Vec::new(), n: 0, error: None }))
 }
 
@@ -237,6 +250,73 @@ pub extern "C" fn rs_refconf(s: *mut Source, hi: *const i32, nh: c_int, lo: *con
     }
 }
 
+/// Region settings (regions::RegionArgs): b = padding, min size, max size, max propagation distance,
+/// filter size; threshold; kernel (2 * filter size + 1 values).
+#[no_mangle]
+pub extern "C" fn rs_set_region_args(s: *mut Source, b: *const c_int, threshold: f64, kernel: *const f64, nk: c_int) {
+    let s = unsafe { &mut *s };
+    let b = unsafe { std::slice::from_raw_parts(b, 5) };
+    let kernel = unsafe { std::slice::from_raw_parts(kernel, nk as usize) }.to_vec();
+    s.rargs = Some(RegionArgs {
+        padding: b[0] as i64, min_size: b[1] as i64, max_size: b[2] as i64, max_prop: b[3] as i64,
+        filter_size: b[4] as i64, threshold, kernel,
+    });
+}
+
+/// The current query's traversal intervals (one contig; 1-based inclusive pairs) and forced-allele spans
+/// (sorted pairs): one region maker per branch. Returns 0, or -1 for an unknown contig / no reference.
+#[no_mangle]
+pub extern "C" fn rs_shard(s: *mut Source, contig: *const c_char, ivs: *const i64, niv: c_int, forced: *const i64,
+                           nf: c_int) -> c_int {
+    let s = unsafe { &mut *s };
+    let tid = unsafe { sk_reads_tid(s.c, contig) };
+    if tid < 0 || s.fai.is_null() { return -1; }
+    let name = unsafe { std::ffi::CStr::from_ptr(contig) }.to_string_lossy().into_owned();
+    let pairs = |p: *const i64, n: c_int| -> Vec<(i64, i64)> {
+        let v = unsafe { std::slice::from_raw_parts(p, 2 * n as usize) };
+        v.chunks(2).map(|c| (c[0], c[1])).collect()
+    };
+    let ivs = pairs(ivs, niv);
+    let mut f = pairs(forced, nf);
+    f.sort();
+    let mut merged: Vec<(i64, i64)> = Vec::new();
+    for (a, b) in f {
+        match merged.last_mut() {
+            Some(m) if a <= m.1 + 1 => { if b > m.1 { m.1 = b; } }
+            _ => merged.push((a, b)),
+        }
+    }
+    let clen = s.contig_len[tid as usize];
+    s.makers = (0..s.branches.len()).map(|_| Some(Maker::new(&name, ivs.clone(), merged.clone(), clen))).collect();
+    0
+}
+
+/// Branch k's next assembly region: out -> [1, start, end, active, padded start, padded end, n, n read
+/// indices] or [0] at the end. Returns the length, or -1 / -2 (rs_error).
+#[no_mangle]
+pub extern "C" fn rs_next_region(s: *mut Source, k: c_int, out: *mut *const i32) -> c_int {
+    let s = unsafe { &mut *s };
+    let k = k as usize;
+    let (Some(c), Some(a)) = (&s.consts, &s.rargs) else { return -1 };
+    let Some(Some(m)) = s.makers.get_mut(k) else { return -1 };
+    let kept: &[u32] = match &s.branches[k].ds { Some(d) => &d.out, None => &s.branches[k].kept };
+    let offs = &s.store_off;
+    let off = |i: u32| offs[i as usize] as usize;
+    match m.next(a, kept, s.ended, &s.store, &off, c, s.fai) {
+        Ok(Some(r)) => {
+            let reads = m.reads(r.ps, r.pe, kept, &s.store, &off);
+            s.region_out.clear();
+            s.region_out.extend_from_slice(&[1, r.s as i32, r.e as i32, r.active as i32, r.ps as i32, r.pe as i32,
+                reads.len() as i32]);
+            s.region_out.extend(reads.iter().map(|&x| x as i32));
+        }
+        Ok(None) => { s.region_out.clear(); s.region_out.push(0); }
+        Err(e) => { s.error.get_or_insert(e); return -2; }
+    }
+    unsafe { *out = s.region_out.as_ptr(); }
+    s.region_out.len() as c_int
+}
+
 #[no_mangle]
 pub extern "C" fn rs_query_multi(s: *mut Source, regs: *mut *mut c_char, n: u32) -> c_int {
     let s = unsafe { &mut *s };
@@ -254,6 +334,7 @@ pub extern "C" fn rs_batch(s: *mut Source, want: usize, out: *mut *const u8, len
         s.see(b);
     } else if n == 0 {
         s.end();
+        s.ended = true;
     }
     n
 }
@@ -283,4 +364,5 @@ pub extern "C" fn rs_close(s: *mut Source) {
     if s.is_null() { return; }
     let s = unsafe { Box::from_raw(s) };
     unsafe { sk_reads_close(s.c) };
+    if !s.fai.is_null() { unsafe { sk_fai_destroy(s.fai) }; }
 }
