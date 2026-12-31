@@ -270,6 +270,7 @@ public final class ScantkHC extends AssemblyRegionWalker {
         final List<int[]> head = new ArrayList<>();   // boundaries from the start cut (start, end, active)
         final List<int[]> tail = new ArrayList<>();   // boundaries from the end cut
         htsjdk.variant.vcf.VCFEncoder encoder;        // --threads: this worker's encoder for this branch
+        Bgzf bgzf;                                    // --threads, BGZF output: this worker's compressor for this branch
         RustReads rr;                                 // scantk.rustReads: the worker's source (piece D checks)
 
         Branch(final int mmq, final GATKPath path) {
@@ -1007,6 +1008,13 @@ public final class ScantkHC extends AssemblyRegionWalker {
         int used;
         int[] end = new int[1024], start = new int[1024], stop = new int[1024];   // per record: end offset, VCF start, VCF end
         int n;
+        byte[] z;     // Bgzf: the lines as whole BGZF blocks (bytes and end then null)
+        long[] rel;   // Bgzf: each record's virtual offset from the first block
+
+        /** Bytes held (compressed when compressed). */
+        int held() {
+            return z != null ? z.length : used;
+        }
 
         void add(final byte[] line, final int vcfStart, final int vcfEnd) {
             if (used + line.length > bytes.length) {
@@ -1026,8 +1034,46 @@ public final class ScantkHC extends AssemblyRegionWalker {
         }
     }
 
+    /**
+     * A worker's BGZF compressor for one branch (BGZF output only): a chunk's lines become whole BGZF blocks
+     * (htsjdk's BlockCompressedOutputStream with the writer's defaults) on the worker, so the writer only
+     * copies them and a finished unit waiting for its turn holds compressed bytes.
+     */
+    static final class Bgzf {
+        private static final class Buf extends java.io.ByteArrayOutputStream {
+            byte[] buf() { return buf; }
+        }
+        private final Buf buf = new Buf();
+        private final htsjdk.samtools.util.BlockCompressedOutputStream z =
+                new htsjdk.samtools.util.BlockCompressedOutputStream(buf, (java.nio.file.Path) null);
+
+        /** Compresses c's lines into c.z (whole blocks) with each record's virtual offset in c.rel; drops the lines. */
+        void compress(final Chunk c) {
+            try {
+                buf.reset();
+                final long base = z.getFilePointer();   // block-aligned: every compress ends with a flush
+                c.rel = new long[c.n];
+                int off = 0;
+                for (int j = 0; j < c.n; j++) {
+                    c.rel[j] = z.getFilePointer() - base;
+                    z.write(c.bytes, off, c.end[j] - off);
+                    off = c.end[j];
+                }
+                z.flush();
+            } catch (final java.io.IOException ex) {
+                throw new htsjdk.samtools.util.RuntimeIOException("scantk: BGZF compression", ex);
+            }
+            c.z = java.util.Arrays.copyOf(buf.buf(), buf.size());
+            c.bytes = null;
+            c.end = null;
+        }
+    }
+
     /** Chunk size: a full chunk is handed to the writer's queue for its unit (property for tests only). */
     private static final int CHUNK_BYTES = Integer.getInteger("scantk.hc.chunkBytes", 1 << 20);
+
+    /** Workers compress their output (BGZF outputs; property for tests only: false = the writer compresses). */
+    private static final boolean WORKER_BGZF = !"false".equals(System.getProperty("scantk.hc.workerBgzf"));
 
     /** A unit that is not yet the writer's waits once it holds this much encoded output (property for tests only). */
     private static final long UNIT_BUFFER_CAP = Long.getLong("scantk.hc.unitBufferCap", 256L << 20);
@@ -1083,9 +1129,22 @@ public final class ScantkHC extends AssemblyRegionWalker {
         }
 
         /** Hands branch k's current chunk to the writer's queue; waits while over the cap and not the head. */
-        private synchronized void pass(final int k) {
+        private void pass(final int k) {
+            compress(k);
+            passLocked(k);
+        }
+
+        /** Bgzf: compress branch k's current chunk on this (the worker's) thread. */
+        private void compress(final int k) {
+            final Bgzf z = branches.get(k).bgzf;
+            if (z != null && cur[k].n > 0) {
+                z.compress(cur[k]);
+            }
+        }
+
+        private synchronized void passLocked(final int k) {
             full.get(k).add(cur[k]);
-            held += cur[k].used;
+            held += cur[k].held();
             cur[k] = new Chunk();
             notifyAll();
             try {
@@ -1106,11 +1165,14 @@ public final class ScantkHC extends AssemblyRegionWalker {
                 head0.add(new ArrayList<>(b.head));
                 tail.add(new ArrayList<>(b.tail));
             }
+            for (int k = 0; k < nb; k++) {
+                compress(k);
+            }
             synchronized (this) {
                 for (int k = 0; k < nb; k++) {
                     if (cur[k].n > 0) {
                         full.get(k).add(cur[k]);
-                        held += cur[k].used;
+                        held += cur[k].held();
                         cur[k] = new Chunk();
                     }
                 }
@@ -1167,6 +1229,7 @@ public final class ScantkHC extends AssemblyRegionWalker {
         for (final Worker w : workers) {
             for (int k = 0; k < branches.size(); k++) {
                 w.branches.get(k).encoder = raw.get(k).newEncoder();
+                w.branches.get(k).bgzf = raw.get(k).isBgzf() && WORKER_BGZF ? new Bgzf() : null;
             }
         }
         final List<Unit> all = new ArrayList<>();
@@ -1257,6 +1320,10 @@ public final class ScantkHC extends AssemblyRegionWalker {
                     for (List<java.util.ArrayDeque<Chunk>> got; (got = out.take(fut)) != null; ) {
                         for (int k = 0; k < nb; k++) {
                             for (final Chunk c : got.get(k)) {
+                                if (c.z != null) {
+                                    raw.get(k).addBlocks(contig, c.n, c.start, c.stop, c.rel, c.z, c.z.length);
+                                    continue;
+                                }
                                 int off = 0;
                                 for (int j = 0; j < c.n; j++) {
                                     raw.get(k).add(contig, c.start[j], c.stop[j], c.bytes, off, c.end[j] - off);

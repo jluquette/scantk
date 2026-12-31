@@ -221,7 +221,7 @@ pruning sample, junction trees (linked de Bruijn graphs), error correction of re
 - What remains is the high-depth stretch near 22:17.3 Mb: in-flight active regions (read bytes and
   int arrays) need about 4-5 GB of heap at 32 threads. At -Xmx4g the run died there; the failure then
   showed as a segfault in rs_reach (a worker calling into a closed Rust source while the run was
-  failing), which hid the Java error. Error-path bug, to fix: workers must stop before sources close.
+  failing), which hid the Java error. Fixed (1af8c53): workers are awaited before sources close.
   The 4 GB at 32 threads target needs a cap on concurrent large regions (or stage 3's smaller
   per-region state).
 
@@ -268,3 +268,41 @@ lean mode only, diploid, no priors).
   finalize 6.2, model 5.3; regions 6.0; pull 2.5); the rest is Java (genotyping, read preparation for
   PairHMM, ScantkLowMq, dbSNP, GVCF writing) and ~20 s of JIT compiler threads (a fixed cost that whole-
   chromosome runs amortize). Against the stage 1 target (<= 70% of Java hc's 279 s): ~67%.
+
+## Memory at 32 threads, round 2 (2026-12-31)
+
+Whole chr22, lean + rustAsm=use, 32 threads, Lodato 4643_neuron1 + --bulk 4643_liver.crev; every GVCF
+identical to the Java reference (51,304,566 records).
+- Native memory tracking: the JVM's own non-heap memory is ~0.33 GB; the rest of RSS above the heap is
+  native (Rust, htslib, GKL, glibc arenas). MALLOC_ARENA_MAX=2 saved only 0.4 GB and cost 2,900 s of
+  system time: not an option.
+- 1.4-1.6 GB of native memory was a test-data artifact: the chr22-extract CRAMs keep their few other-
+  chromosome reads in multi-reference slices, and for those htslib loads the whole query chromosome
+  (49 MB for chr22) in every worker (an LD_PRELOAD allocation logger traced the 32 49 MB mallocs to
+  cram_decode_slice -> cram_get_ref). The WGS CRAM of the same cell does not do it (RSS 8.35 vs 9.72 GB
+  at -Xmx6g). Workers that reach a chromosome's first or last container of a WGS CRAM may still load it.
+- The 32 parsed copies of dbSNP's tabix index (173,770 chunk pairs each; 0.65 GB of objects) were real:
+  GATK wraps each index channel (cloud prefetcher), so each worker's reader parsed it again. A shadowed
+  htsjdk TabixReader now parses a local file's index once and shares it read-only. Live heap at start
+  0.76 -> 0.11 GB.
+- Finished units waiting for a slow unit ahead of them held their encoded output uncompressed (up to
+  4 x threads units of ~9 MB; ~1 GB of byte[] in the 22:17.3 Mb stretch). Workers now compress each
+  chunk into whole BGZF blocks themselves (htsjdk's BlockCompressedOutputStream with the writer's
+  defaults; ScantkRawVcf.addBlocks writes the blocks and indexes each record at its virtual offset in the
+  file), so waiting output is ~10x smaller and compression no longer runs on the single writer thread.
+  Output is the same records in different BGZF blocks (blocks end at chunk ends: +0.15% file size); tabix
+  queries return the same lines; -Dscantk.hc.workerBgzf=false restores writer-side compression.
+- Peak live heap through the high-depth stretch is now ~0.84 GB (was 4-5 GB).
+
+| run (32 threads) | -Xmx | CPU s | RSS GB | wall s |
+|---|---|---|---|---|
+| before (fix6g) | 6g | 786 | 9.69 | 58.6 |
+| both changes | 4g | 572 | 6.49 | 49.8 |
+| both changes | 2g | 587 | 5.37 | 52.5 |
+| both changes | 1500m | 599 | 4.87 | 51.6 |
+| both changes, WGS CRAM | 2g | 602 | 4.01 | 58.1 |
+
+CPU at 32 threads is now 572-600 s against 506 s at 1 thread (+13-18%; target <= 15%), mostly from
+less GC. RSS meets the <= 4 GB target with the WGS CRAM at -Xmx2g. The launcher's default heap for
+--threads N (1 GB + 0.5 GB per thread) is unchanged: it also serves the Java path, and whole genomes
+may have deeper stretches than chr22; -Xmx2g suffices for lean chr22 at 32 threads.

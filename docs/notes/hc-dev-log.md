@@ -2722,3 +2722,13 @@ region assembly (AssemblyRegionIterator's read cache) is a separate later step.
   since PairHMM is already native. Shadowed ReferenceConfidenceModel + ScantkRefConf + rs_refconf_given;
   -Dscantk.rustRefConf=check|use. 4.33 M reference records equal to GATK's on PTA/MDA/Lodato 10 Mb;
   GVCFs identical. CPU gain ~1% (within noise), so it stays off by default until stage 4 needs it.
+
+## 2026-12-31: memory at 32 threads, round 2 (Joe away)
+
+- Shared tabix index (shadowed htsjdk TabixReader; GATK's index wrapper defeated sharing) and worker-side
+  BGZF compression (finished units waiting on a slow unit now hold compressed blocks; the writer only
+  copies). Whole chr22 t32 identical; live heap peak 4-5 -> 0.84 GB; CPU 786 -> 572-600 s (t1: 506);
+  RSS 4.0 GB at -Xmx2g with the WGS CRAM. The output's BGZF blocks differ (records identical, +0.15%
+  size); -Dscantk.hc.workerBgzf=false for the old layout. Launcher heap default left unchanged.
+- Found: chr22-extract test CRAMs make htslib load all of chr22 per worker (multi-reference slices);
+  1.4-1.6 GB of their RSS at 32 threads. Test-data artifact; WGS CRAMs do not.
