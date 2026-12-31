@@ -450,6 +450,18 @@ phase the 32 cores are full (workers + GC + JIT), with a ramp at the start and a
 (200 units of 50 kb, about 6 per worker). CPU per unit of work also rises with all cores busy
 (296 -> 475 CPU s). jstack: no worker blocked or waiting on a lock in 384 samples.
 
+**Whole chr22 (Lodato 4643_neuron1, --bulk 4643_liver; step 6 reduced, 2026-12-31).** Single thread
+652 s wall. Wall s by heap: 4 threads 232 / 217 / 205 (2 / 4 / 8 GB); 8 threads OOM / 141 / 134;
+16 threads OOM / OOM / 102 / 95 (16 GB); 32 threads OOM / OOM / 106 / 93. All finished runs identical
+(51,304,566 records). The first 16.05 Mb of chr22 are N: no cut can be placed there, so one worker
+takes the whole stretch (about 50 s) while the rest fill the in-flight limit. Without it
+(22:16050001-51304566): 32 threads 37.8 s (16 GB) / 50.9 s (8 GB), 16 threads 51.8 s. The effect is
+limited to runs whose first unit is a long N stretch (acrocentric chromosomes run alone).
+
+Default heap (bin/scantk, hc only, if --java-options gives no -Xmx): max(3 GB, 1 GB + 0.5 GB per
+thread). Memory also grows with sequencing depth, so unusually deep CRAMs (some Lodato cells) may
+need more; a stopgap until the Rust hc.
+
 - First version held units as VariantContexts: 16 threads ran out of an 8 GB heap (wrong: partial GVCF).
 - The speedup is poor because GKL's AVX PairHMM slows down when several Java threads call it in one
   JVM. PairHMM compute time ("Total compute time in PairHMM") is 60 s at one thread but about 405 s

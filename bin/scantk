@@ -101,6 +101,15 @@ run_java() {  # run_java <main class> <tool> args...
     done
     case $nthr in ''|*[!0-9]*) nthr=1 ;; esac
     local gc_opts="-XX:ParallelGCThreads=$(( nthr < 4 ? 1 : (nthr + 3) / 4 )) -XX:+UnlockDiagnosticVMOptions -XX:GCLockerRetryAllocationCount=1000"
+    # Default heap, if --java-options sets no -Xmx: max(3 GB, 1 GB + 0.5 GB per thread) (whole chr22, Lodato
+    # 4643_neuron1: 8 GB was the least that finished at 16 and 32 threads, and slow at 32). Memory grows with
+    # sequencing depth too, so very deep CRAMs may need more: give -Xmx in --java-options.
+    if [ "$tool" = ScantkHC ]; then   # hc only: combine and gatk TOOL keep the JVM's default heap
+        case " $user_opts " in
+            *" -Xmx"*) ;;
+            *) local mb=$(( 1024 + 512 * nthr )); [ $mb -ge 3072 ] || mb=3072; gc_opts="-Xmx${mb}m $gc_opts" ;;
+        esac
+    fi
     user_opts="$gc_opts$user_opts"
     set -- "$tool" ${args[@]+"${args[@]}"}
     [ -f "$HC_JAR" ] || die "$HC_JAR not built: run 'make' in $ROOT"
