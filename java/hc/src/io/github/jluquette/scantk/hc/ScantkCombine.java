@@ -146,14 +146,13 @@ public final class ScantkCombine extends GATKTool {
 
     @Argument(fullName = "gatk-accuracy",
               doc = "Sets the accuracy options at once. default: --reassembly-scope indel, read gate on, "
-                    + "--min-finder-pl 20, indel-interval screen on, --max-haplotypes 32, "
-                    + "--skip-identical-haplotypes true. max: --reassembly-scope lacking --no-read-gate "
-                    + "--min-finder-pl 0 --no-screen --max-haplotypes 128 --skip-identical-haplotypes false. "
+                    + "--min-finder-pl 20, indel-interval screen on, --max-haplotypes 32. max: --reassembly-scope lacking --no-read-gate "
+                    + "--min-finder-pl 0 --no-screen --max-haplotypes 128. "
                     + "Any of those options given on its own overrides the preset's value", optional = true)
     public String accuracy = "default";
 
     // The options below that --gatk-accuracy sets are null until given; resolveAccuracy() fills the
-    // effective values (minFinderPl, noScreen, noReadGate, reassemblyScope, maxHaplotypes, skipIdentical).
+    // effective values (minFinderPl, noScreen, noReadGate, reassemblyScope, maxHaplotypes).
 
     @Argument(fullName = "min-finder-pl", doc = "Keep an allele if its finding cells' PL[0] sum reaches this "
               + "(--gatk-accuracy default: 20, max: 0)", optional = true)
@@ -235,12 +234,6 @@ public final class ScantkCombine extends GATKTool {
 
     static final String NHAP = "SCANTK_NHAP", HAPCAP = "SCANTK_HAPCAP";
 
-    @Argument(fullName = "skip-identical-haplotypes",
-              doc = "Approximation: in scantk's native PairHMM, do not score a read against a haplotype that "
-                    + "matches the reference haplotype over the read; use the reference likelihood "
-                    + "(--gatk-accuracy default: true; max: false, every pair scored)", optional = true)
-    public Boolean skipIdenticalArg = null;
-    private boolean skipIdentical;
 
     /** The effective accuracy options: each one given on its own, else --gatk-accuracy's value. */
     private void resolveAccuracy() {
@@ -253,11 +246,10 @@ public final class ScantkCombine extends GATKTool {
         noReadGate = noReadGateArg != null ? noReadGateArg : max;
         reassemblyScope = reassemblyScopeArg != null ? reassemblyScopeArg : (max ? "lacking" : "indel");
         maxHaplotypes = maxHaplotypesArg != null ? maxHaplotypesArg : (max ? 128 : 32);
-        skipIdentical = skipIdenticalArg != null ? skipIdenticalArg : !max;
         logger.info(String.format("scantk combine: --gatk-accuracy %s: --reassembly-scope %s, read gate %s, "
-                + "--min-finder-pl %s, indel-interval screen %s, --max-haplotypes %d, --skip-identical-haplotypes %s",
+                + "--min-finder-pl %s, indel-interval screen %s, --max-haplotypes %d",
                 accuracy, reassemblyScope, noReadGate ? "off" : "on", minFinderPl, noScreen ? "off" : "on",
-                maxHaplotypes, skipIdentical));
+                maxHaplotypes));
     }
 
     @Argument(fullName = "screen-ref-gq",
@@ -2893,7 +2885,6 @@ public final class ScantkCombine extends GATKTool {
         }
         resolveAccuracy();
         final Clock clock = new Clock();
-        NativePairHMM.setSkipIdentical(skipIdentical);
         if (diagnostics != null) {
             try {
                 diag = new java.io.PrintWriter(diagnostics);
@@ -3170,9 +3161,6 @@ public final class ScantkCombine extends GATKTool {
         if (screenRefGq > 0) {
             logger.info(String.format("scantk combine: cell-regions screened out of joint genotyping %d of %d",
                     screenedCellRegions, cellRegions));
-        }
-        if (skipIdentical) {
-            logger.info("scantk combine: " + NativePairHMM.skipStats());
         }
         logger.info("scantk combine: indel stage held at most " + ActivitySidecar.RegionIterator.maxWindow
                 + " reads in its window, " + ActivitySidecar.RegionIterator.maxRegionReads + " in one region");

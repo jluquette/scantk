@@ -3,8 +3,8 @@
 //!
 //! Modes (--reassembly): all = every sample, the bulk included, takes part in reassembly and PairHMM
 //! everywhere in the region (no IAP pruning): the maximum baseline, as SCAN2's joint HaplotypeCaller,
-//! to work backward from. maxc and default = combine's presets (with --max-haplotypes 32
-//! --skip-identical-haplotypes), as profiled on 2026-12-18. h2 = default, the bulk never screened
+//! to work backward from. maxc and default = combine's presets (with --max-haplotypes 32), as
+//! profiled on 2026-12-18. h2 = default, the bulk never screened
 //! (always assembles and is rescored at every union allele its GVCF lacks), and cells confidently
 //! reference over a reassembly region (--screen-ref-gq 20) not scored by PairHMM: their genotypes are
 //! flagged SCR and keep the region job's other counts. e1-e3 = default, the bulk never screened,
@@ -45,7 +45,7 @@ pub const MODES: [&str; 10] = ["all", "maxc", "default", "h2", "e1", "e2", "e3",
 
 /// combine's settings for a mode.
 fn mode_args(cfg: &Cfg) -> R<Vec<String>> {
-    let cap = ["--max-haplotypes", "32", "--skip-identical-haplotypes"];
+    let cap = ["--max-haplotypes", "32"];
     let mut a: Vec<&str> = match cfg.mode.as_str() {
         "all" => EVERYONE.to_vec(),
         "maxc" => [&["--gatk-accuracy", "max"][..], &cap[..]].concat(),
@@ -96,7 +96,7 @@ impl Out {
 }
 
 /// The settings that let every sample take part (see ScantkCombine's options): the max preset
-/// (--max-haplotypes 128, --skip-identical-haplotypes false, no screen, no read gate, --min-finder-pl
+/// (--max-haplotypes 128, no screen, no read gate, --min-finder-pl
 /// 0), with joint reassembly over the whole region instead of the preset's "lacking".
 pub const EVERYONE: [&str; 8] = ["--gatk-accuracy", "max", "--reassembly-scope", "all", "--no-screen", "--no-read-gate",
                                  "--min-finder-pl", "0"];

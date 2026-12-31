@@ -2627,3 +2627,14 @@ coverage (collate refuses regions outside it; refine reads no reads). Fixed outr
   differ). Reads member: neuron12 50.4 -> 15.5 MB, neuron1 70.2 -> 20.0, liver 151.2 -> 40.1; depth tracks
   20.7 -> 2.9 MB; pack CPU s: neuron1 67 -> 18, neuron12 71 -> 19, liver 174 -> 97. The GVCF member (73-78 MB
   per 10 Mb, BP_RESOLUTION) is now the largest part of a CREV.
+
+## 2026-12-31: --skip-identical-haplotypes removed (Joe)
+
+combine's --skip-identical-haplotypes (collate's default preset) worked only inside scantk's NativePairHMM,
+which is installed only where GATK picks its Java PairHMM (Apple silicon); on x86 GATK keeps its AVX-512
+PairHMM, so every O2 run scored every read-haplotype pair while the log said the option was on. The Mac
+saving was small and noisy (27-31% of pairs skipped, combine CPU -8 to -18%, 2026-12-18) and would be
+smaller against the AVX PairHMM plus the cost of per-read haplotype subsets. Joe: drop it. Removed from
+combine (option, presets, log), NativePairHMM (skip path, counters) and collate's presets. Linux output
+is unchanged (pack_span collate region 22:25.0-25.3 Mb: every member identical but timings); on a Mac,
+collate now scores every pair, as on Linux.

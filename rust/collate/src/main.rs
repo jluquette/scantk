@@ -43,7 +43,7 @@ more cells show non-reference reads than their noise tables (scantk pack) allow.
   --calibrate N:FILE     also test every Nth position (away from bulk sites) and write the p-values\n\
   --reassembly MODE      joint reassembly (scantk combine) over the region; its counts replace the\n\
                          others: all = every sample in reassembly and PairHMM everywhere (no pruning);\n\
-                         maxc, default = combine's presets with --max-haplotypes 32 and skip-identical;\n\
+                         maxc, default = combine's presets with --max-haplotypes 32;\n\
                          h2 = default, bulks never screened, confidently reference cells not scored;\n\
                          e1, e2, e3 = default, bulks never screened, rescoring assembles the rescored\n\
                          samples' reads plus 0, 1 or 2 top finders per lacking allele;\n\
