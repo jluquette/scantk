@@ -1,6 +1,6 @@
 # Threading `scantk hc`: options, decision and work plan
 
-Started 2026-12-31. Status: **plan agreed, work not started.** Decisions are Joe's; everything else is
+Started 2026-12-31. Status: **step 1 done (4dca968; results in 7), step 2 audit done (6.1), context code next.** Decisions are Joe's; everything else is
 Claude's proposal or finding. GATK facts below were read from the GATK 4.7.0.0 source
 (`scan2/src/gatk-4.7.0.0-source`, downloaded 2026-12-31) unless marked otherwise. Short entries go in
 `hc-dev-log.md`; this document is the full record for this step.
@@ -188,8 +188,50 @@ Global mutable state found so far (2026-12-31, first look), to move into the con
 - ScantkPanel: static `SAMPLES`.
 - GATK's two global random generators (made moot for hc by non-random downsampling; see 4).
 
-Still to audit: every static mutable field reachable from HaplotypeCallerEngine and scantk's shadowed
-classes (GATK 4.7.0.0 source); the native PairHMM and Smith-Waterman (JNI) for reentrancy; caches.
+**Audit, step 2 (2026-12-31).** Non-final statics in scantk's Java (hc/src) and in the GATK packages hc's
+engine reaches (haplotypecaller, genotyper, annotator, pairhmm, smithwaterman, downsampling, genotyper
+utils, read, variant, activityprofile, locusiterator, engine), plus the JNI C code.
+
+Affects output (must be per-engine):
+- `NativePairHMM.haplotypeCount` and `haplotypeFingerprint`: set at each PairHMM call, read by
+  ScantkHC (line ~804) into the record's `SCANTK_HC_NHAP` and into the region log. Shared between
+  engines, one engine would write another's count.
+- `NativePairHMM.skipIdentical` (combine sets it; a run-wide option, but belongs in the context).
+
+Already per-thread (`ThreadLocal`), correct only while one engine stays on one thread; convert to the
+context so option 4's work units can move between threads:
+- ScantkIReads `STATE`, `EVENTS`; ScantkLowMq `STATE`; ScantkPairs `HIGH`;
+  ScantkAssemblyScreen `KEEP`, `DROP`; ScantkHaplotypeReuse `RECORD`, `REPLAY`, `OBSERVE`,
+  `OBSERVE_EVENTS`, `MISSES`.
+
+Run-wide settings, set once before engines start (safe; keep, but set them from the context's
+construction, not from each engine): `ScantkPairs.ON`, `ScantkPanel.SAMPLES`, `ScantkBranchPrune.EXEMPT`
+(static initializer), `NativeSW.mode`, `NativePairHMM.loaded`.
+
+Statistics only (racy `long +=`, wrong totals in the log, no effect on records): ScantkLowMq and
+ScantkPairs counters, `NativeSW.calls/checked`, `ActivitySidecar.maxWindow/maxRegionReads`; already
+atomic: `NativePairHMM.pairsScored/pairsSkipped`, ScantkBranchPrune counters. Move to the context and
+sum at the end.
+
+Debug only (off by default; make per-engine or document as single-engine): NativePairHMM dump state
+(`dumpCall`, `dumpLastFingerprint`; `dump` is synchronized), GATK `AbstractReadThreadingGraph.counter`
+(graph .dot file names), `HaplotypeCallerGenotypingDebugger`.
+
+GATK caches, lazily grown and shared (GATK runs several engines per JVM in Spark, but these are not
+all safe):
+- `ReferenceConfidenceModel.indelPLCache`: unsynchronized; same values from any thread (benign race on
+  contents, but unsafe publication).
+- `GenotypesCache.caches`: `ensureCapacity` adds to an ArrayList unsynchronized; `extendCache` is
+  synchronized but readers are not. A real race.
+- `GATKVariantContextUtils.NOCALL_LISTS`: pre-filled to ploidy 2; never grows for diploid calls.
+Fix without shadowing GATK: warm them on the main thread before engines start (ploidy 2, GenotypesCache
+to `MAX_CACHE_SIZE`); thread start orders the writes before every engine's reads.
+
+Not a problem: GATK's PairHMM timing statics (`doProfiling`, `pairHMMComputeTime`; NativePairHMM
+extends LoglessPairHMM, so it may add to them) are log statistics only; `ReadConstants`,
+`VariantFilterLibrary` are never reassigned. Native C: `pairhmm.c` has no globals; `sw.c` has one
+`_Thread_local` buffer (fine for one call per thread at a time).
+
 Test: N engines in one process, sequential, then concurrent, byte-identical to one engine.
 
 ### 6.2 Work units, overlaps and stitching (removes edge effects)
@@ -267,6 +309,20 @@ serves 10 Mb pieces or reproduces their edges.
 7. **combine/collate regression:** standard collate tests identical (shared code changed in step 2).
 8. **Pipeline and docs:** pipeline and walkthrough use `hc -@ N` per cell (no 10 Mb hc chunks; collate
    keeps its region jobs); update FRICTION/walkthrough, dev log, memory notes (hc-10mb-chunks).
+
+**Step 1 result (2026-12-31, commit 4dca968).** Runs: `runs/hc_threads/ref` (`run_mode.sh MODE SET`),
+22:20-30 Mb, every cell with `--bulk`, `-Xmx3g`, one GC thread. Sets: Gonzalez-Pena (bulk NA12878, PTA C2,
+MDA C1) and Lodato 4643 chr22 CRAMs (liver bulk, neuron1, neuron2); `_ds3` = first cell with
+`--max-reads-per-alignment-start 3` (forced downsampling).
+- `random` mode equals the unchanged i-reads build (`old`) in every GVCF record, all 8 outputs; headers
+  differ only in command lines. The test switch reproduces the old behavior.
+- `nonrandom` vs `random`, GVCF lines differing / variant sites changed (alleles; alleles+GT):
+  Gonzalez-Pena bulk, MDA C1, PTA C2: 0 (the cap of 50 never fires at this depth); PTA C2 ds3: 577,084 /
+  497 of 20,491. Lodato bulk 59, neuron1 43, neuron2 37 lines, 0 variant sites, 0 GTs (the cap fires on
+  a few deep stacks; only reference-block values move); neuron1 ds3: 84,497 lines, 27 sites, 53 with GT.
+- Cost unchanged: CPU s within run-to-run noise (PTA C2 727 / 720 / 738 nonrandom / random / old; Lodato
+  neuron1 577 / 571 / 593); peak RSS 1.3-1.5 GB in every hc run.
+`hg38_downsample` was not run; the ds3 runs serve as the forced-downsampling set.
 
 Measurements recorded for option 4: memory per engine, the serial share (activity, decoding), how
 decoding cost grows with threads, overlap extension frequency.
