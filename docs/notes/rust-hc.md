@@ -224,3 +224,18 @@ pruning sample, junction trees (linked de Bruijn graphs), error correction of re
   failing), which hid the Java error. Error-path bug, to fix: workers must stop before sources close.
   The 4 GB at 32 threads target needs a cap on concurrent large regions (or stage 3's smaller
   per-region state).
+
+## Annotation cost (2026-12-31; Joe asked whether unused annotations are now worth dropping)
+
+Downstream use: classic SCAN2's table step (scwga-pipeline/scripts/totab.sh) keeps only ID, MQ and
+MQRankSum from INFO (plus GT, AD), and r-scan2 reads neither mq nor mqrs; scantk collate reads none of
+HaplotypeCaller's INFO annotations. Cost, PTA C2 22:20-30 Mb, use mode, 1 thread, side by side:
+all annotations 204.3 CPU s; -AX BaseQualityRankSumTest -AX ReadPosRankSumTest 204.3; also
+-AX MappingQualityRankSumTest 188.4 (-7.8%). Nearly all of it was MQRankSum: MAPQs tie at 60 and both
+groups are under 10 reads, so GATK's MannWhitneyU runs its exact test, enumerating every permutation.
+The shadowed MannWhitneyU counts the same permutations with a subset-sum table (same integers, same
+p-value bits; -Dscantk.mwuCheck=true compares with GATK's enumeration on every call: no difference on
+PTA C2 or 4643_neuron1 10 Mb): 191.3 CPU s (-6.4%) with every annotation kept, peak RSS 0.88 -> 0.65 GB
+(GATK cached the permutation lists forever). What the rank sums still cost is about 1.4%, so dropping
+annotations is not worth an output change now. The change is in the shared jar, so the Java hc and
+combine paths get it too.

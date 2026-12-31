@@ -2708,3 +2708,10 @@ region assembly (AssemblyRegionIterator's read cache) is a separate later step.
   a closed source and segfault, hiding the real error. Not fixed yet.
 - A 7.2 GB core from that crash is in runs/rusthc/junk/core.1739834 (with the older core.1477647);
   not deleted (ask Joe).
+
+## 2026-12-31: annotations (Joe's question)
+
+- Rank-sum annotations cost 7.8% of a use-mode run, almost all MQRankSum (exact MannWhitneyU test over
+  every permutation). Shadowed MannWhitneyU now counts instead of enumerating: identical output, -6.4%
+  CPU, -0.23 GB RSS. Remaining annotation cost ~1.4%: decided not to drop any annotation (output stays
+  identical). Details: rust-hc.md, "Annotation cost".
