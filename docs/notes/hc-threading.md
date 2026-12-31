@@ -396,17 +396,26 @@ workers with their own engines and sources run units; workers encode their recor
 units in order. Default units: span / (16 N), 50 kb to 1 Mb; at most 4N units in flight. GVCF records
 identical to the step 1 reference at 1, 4, 8 and 16 threads (and ds3 at 16 threads); tabix queries work.
 
-| Threads | Wall s | CPU s | Peak RSS |
+| Run | Wall s | CPU s | Peak RSS |
 |---|---|---|---|
-| 1 | 220 | 487 | 2.2 GB |
-| 4 | 159 | 653 | 4.3 GB |
-| 8 | 88 | 656 | 7.1 GB |
-| 16 | 55 | 707 | 9.2 GB |
+| 1 thread, GKL AVX PairHMM with 4 OpenMP threads (default) | 220 | 487 | 2.2 GB |
+| 1 thread, `--native-pair-hmm-threads 1` (true one-core baseline) | 264 | 297 | 2.2 GB |
+| 4 threads (GKL AVX, OpenMP set to 1) | 159 | 653 | 4.3 GB |
+| 8 threads | 88 | 656 | 7.1 GB |
+| 16 threads | 55 | 707 | 9.2 GB |
 
 - First version held units as VariantContexts: 16 threads ran out of an 8 GB heap (wrong: partial GVCF).
-- Control for the CPU rise: four separate one-thread processes on 2.5 Mb quarters, run at once, take
-  590 CPU s together (vs 487 alone), so most of the rise is the node under parallel load (clock,
-  caches; another user had about 8 busy cores). Threads add about 10% on top.
+- The speedup is poor because GKL's AVX PairHMM slows down when several Java threads call it in one
+  JVM. PairHMM compute time ("Total compute time in PairHMM") is 60 s at one thread but about 405 s
+  summed over 4 threads; the rest of hc scales. jstack: 55 of 80 worker samples were in
+  IntelPairHmm.computeLikelihoodsNative. Ruled out: OpenMP (the non-OpenMP AVX_LOGLESS_CACHING
+  gives 660 CPU s at 4 threads vs 294 at 1), malloc arenas (GLIBC_TUNABLES: no change), GC (~10 s).
+- An earlier note here blamed node load, from a control of four one-thread processes; that control
+  was wrong (each process still ran 4 OpenMP PairHMM threads). Withdrawn.
+- scantk's own native PairHMM (`--pair-hmm-implementation LOGLESS_CACHING`, scalar C, no shared
+  state) scales: 563 CPU s / 523 s wall at 1 thread, 578 CPU s / 142 s wall at 4, identical
+  output between them (PairHMM 324 s vs 337 s summed). But it is about 5x slower than GKL AVX at one
+  thread, and its numerics differ from the AVX reference (e.g. 22:21451910 QUAL 7.19 record).
 - Peak RSS follows the heap limit (the JVM fills the heap before collecting); the memory per thread
   still needs a measurement with smaller heaps (step 6).
 
