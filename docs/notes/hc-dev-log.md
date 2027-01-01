@@ -2780,3 +2780,14 @@ region assembly (AssemblyRegionIterator's read cache) is a separate later step.
   ports that flow in GATK's order (plan in rust-hc.md, "Stage 4 plan"; order is my call). Panel, pairs
   and I-read modes stay Java-only for now: Joe to decide whether each is ported or retired.
 - 4a done: haplotype event maps in Rust, 151 k haplotypes equal to GATK's on PTA/MDA/Lodato 10 Mb.
+
+## 2027-01-01: stage 4b, region trimming in Rust
+
+- Corrected the stage 4 plan: everything hc does gets ported (Joe asked; my earlier "Joe to decide
+  whether to port or retire" wording was wrong). --count-pairs-once joins 4e, --i-reads-output comes
+  after 4g, ScantkPanel is combine's (in hc only a pass-through around genotyping).
+- 4b checked end to end: variation events + bulk forced alleles, the trimmer's spans with tandem-repeat
+  padding, haplotype trimming and forced-allele haplotypes, 0 mismatches on PTA/MDA/Lodato 10 Mb.
+- Found while porting: GATK's Event constructor normalizes alleles (upper case, shared suffix removed);
+  4a now does the same. It had not mattered in any 4a run.
+- New shadow: HaplotypeCallerEngine (verbatim plus marked check hooks), needed for the rest of stage 4.

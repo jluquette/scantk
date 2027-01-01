@@ -212,14 +212,15 @@ pub fn remove_trailing_deletions(c: &Cig) -> Cig {
     c[..c.len() - 1].to_vec()
 }
 
-/// CigarBuilder (removeDeletionsAtEnds = true), with the deletion bases it removed.
-pub struct Builder { el: Cig, last: Option<u8>, section: u8, lead: u32, trail: u32 }
+/// CigarBuilder (removeDeletionsAtEnds = true; keep(): false), with the deletion bases it removed.
+pub struct Builder { el: Cig, last: Option<u8>, section: u8, lead: u32, trail: u32, rm: bool }
 
 impl Builder {
-    pub fn new() -> Builder { Builder { el: Vec::new(), last: None, section: 0, lead: 0, trail: 0 } }
+    pub fn new() -> Builder { Builder { el: Vec::new(), last: None, section: 0, lead: 0, trail: 0, rm: true } }
+    pub fn keep() -> Builder { Builder { rm: false, ..Builder::new() } }
     pub fn add(&mut self, op: u8, len: u32) -> Result<(), String> {
         if len == 0 { return Ok(()); }
-        if op == b'D' {
+        if self.rm && op == b'D' {
             match self.last {
                 None => { self.lead += len; return Ok(()); }
                 Some(l) if is_clip(l) => { self.lead += len; return Ok(()); }
@@ -245,11 +246,11 @@ impl Builder {
             self.last = Some(op);
         } else if is_clip(op) {
             let l = self.last.unwrap();
-            if !consumes_read(l) && !is_clip(l) {
+            if self.rm && !consumes_read(l) && !is_clip(l) {
                 self.trail += self.el[n - 1].1;
                 self.el[n - 1] = (op, len);
                 self.last = Some(op);
-            } else if self.last_two_del_ins() {
+            } else if self.rm && self.last_two_del_ins() {
                 self.trail += self.el[n - 2].1;
                 self.el[n - 2] = self.el[n - 1];
                 self.el[n - 1] = (op, len);
@@ -272,9 +273,9 @@ impl Builder {
     pub fn make(mut self) -> Result<(Cig, u32, u32), String> {
         if self.section == 1 && self.el[0].0 == b'S' { return Err("cigar is completely soft-clipped".into()); }
         let mut in_make = 0;
-        if self.last == Some(b'D') {
+        if self.rm && self.last == Some(b'D') {
             in_make = self.el.pop().unwrap().1;
-        } else if self.last_two_del_ins() {
+        } else if self.rm && self.last_two_del_ins() {
             let n = self.el.len();
             in_make = self.el.remove(n - 2).1;
         }
@@ -284,13 +285,22 @@ impl Builder {
 }
 
 /// AlignmentUtils.trimCigarByBases(cigar, start, end)
-pub fn trim_cigar_by_bases(c: &Cig, start: i64, end: i64) -> Result<(Cig, u32, u32), String> {
+pub fn trim_cigar_by_bases(c: &Cig, start: i64, end: i64) -> Result<(Cig, u32, u32), String> { trim_cigar(c, start, end, false) }
+
+/// AlignmentUtils.trimCigarByReference(cigar, start, end)
+pub fn trim_cigar_by_reference(c: &Cig, start: i64, end: i64) -> Result<(Cig, u32, u32), String> { trim_cigar(c, start, end, true) }
+
+/// AlignmentUtils.trimCigar
+fn trim_cigar(c: &Cig, start: i64, end: i64, by_ref: bool) -> Result<(Cig, u32, u32), String> {
+    if start < 0 { return Err("start position can't be negative".into()); }
+    if end < start { return Err(format!("end {} is before start {}", end, start)); }
     let mut b = Builder::new();
     let mut es: i64;
     let mut ee: i64 = 0;
     for &(op, len) in c {
         es = ee;
-        ee = es + if consumes_read(op) { len as i64 } else { 0 };
+        let on = if by_ref { consumes_ref(op) } else { consumes_read(op) };
+        ee = es + if on { len as i64 } else { 0 };
         if ee < start || (ee == start && es < start) { continue; }
         else if es > end && ee > end + 1 { break; }
         let ov = if ee == es { len as i64 } else { (end + 1).min(ee) - start.max(es) };

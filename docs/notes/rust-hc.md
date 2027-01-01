@@ -459,7 +459,12 @@ order, each piece checked against GATK in the running JVM before it is used:
   DB (dbSNP through htslib's tabix, reading only position, ID and alleles), SCANTK_HC_NHAP.
 - 4f. The lower-MAPQ branch (ScantkLowMq: AD_MMQ1/DP_MMQ1) and the active region's reference records.
 - 4g. VCF text, BGZF and index from Rust (the leanRecords path joins here); then the JVM goes.
-  Panel, pairs and I-read modes stay Java-only until each is ported or retired (Joe to decide).
+  Everything hc does gets ported; the JVM goes only when nothing is left. Order for the optional modes:
+  --count-pairs-once (ScantkPairs) joins 4e, since it changes AD/DP and is to become the default;
+  --i-reads-output comes after 4g (Rust will already know each read's best haplotype and its indels).
+  ScantkPanel belongs to `scantk combine` (--panel-sample), not hc: in hc it is only a pass-through
+  around calculateGenotypes (the 4.4% above is genotyping), so it moves with 4d and combine is outside
+  this port. (Corrected 2027-01-01: an earlier version wrongly said these modes might stay Java-only.)
 
 Check method throughout: Java computes GATK's value as now, Rust computes its own from the same inputs,
 and any difference is printed and GATK's value used (check), or Rust's value is used (use).
@@ -473,3 +478,36 @@ and any difference is printed and GATK's value used (check), or Rust's value is 
   shadowed HaplotypeCallerGenotypingEngine): PTA 70,987 haplotypes / 117,906 events, MDA 43,596 /
   56,454, Lodato 36,850 / 38,328 equal to GATK's (start, ref, alt), 0 mismatches; GVCFs identical.
   No use mode: the maps feed the later Rust pieces.
+- Event construction now also does what GATK's Event constructor does: alleles upper-cased (htsjdk
+  SimpleAllele) and Event.makeMinimalRepresentation (shared suffix removed). Only compound
+  deletion+insertion events at one start can have a shared suffix; none of the 4a runs had one, and
+  the 4b runs recheck 4a with it (0 mismatches).
+
+### 4b: region trimming (2027-01-01)
+
+- rust/hc/src/geno.rs:
+  - variation_events: every haplotype's events plus the given (bulk forced) alleles, in a TreeSet
+    ordered by HAPLOTYPE_EVENT_COMPARATOR, first event under a key kept. Pileup events (off by default)
+    are not ported; the checks skip regions that have any.
+  - trim_spans: AssemblyRegionTrimmer.trim (non-legacy), with TandemRepeat.getNumTandemRepeatUnits
+    (findRepeatedSubstring, leading findNumberOfRepetitions, copyOf's zero padding for an empty allele).
+  - trim_to: Haplotype.trim (getBasesCoveringRefInterval, trimCigarByReference, leading/trailing
+    insertions dropped, CigarBuilder(false)) and AssemblyResultSet.trimTo's merging (equal bases merge;
+    a reference original wins), SIZE_AND_BASE_ORDER.
+  - add_given: addGivenAlleles (top 5 by reference then score, Double.compare order; an allele already
+    assembled or symbolic is skipped; insertAllele; CigarUtils.calculateCigar with the INDEL overhang;
+    set semantics of the haplotype set).
+  - asm/sw.rs: trim_cigar_by_reference and Builder::keep (removeDeletionsAtEnds = false).
+- Shadow of GATK 4.7.0.0 HaplotypeCallerEngine (verbatim, lines marked SCANTK): two check hooks in
+  callRegion. Stages 4c-4g will use the same file.
+- -Dscantk.rustTrim4b=check (ScantkRustGeno.checkTrim / checkHaps): after trimmer.trim, the event set and
+  both spans; after addGivenAlleles, the final haplotypes (reference flag, alignment start, CIGAR, bases, in
+  order) and their events. PTA/MDA/Lodato 10 Mb, 0 mismatches, GVCFs identical:
+
+  | set | regions | events | forced alleles | no variation | tandem-repeat padding | haplotypes in / out | injected |
+  |---|---|---|---|---|---|---|---|
+  | PTA | 18,744 | 40,048 | 16,104 | 5,085 | 3,671 | 149,456 / 71,350 | 2,558 |
+  | MDA | 13,920 | 27,218 | 15,736 | 1,343 | 3,383 | 76,501 / 46,049 | 5,790 |
+  | Lodato | 14,776 | 22,938 | 17,926 | 2,308 | 3,016 | 44,871 / 37,367 | 5,388 |
+
+  No use mode yet: 4b's output feeds 4c (read selection) and 4d, which will run on Rust's haplotypes.
