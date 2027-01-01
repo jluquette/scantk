@@ -2791,3 +2791,6 @@ region assembly (AssemblyRegionIterator's read cache) is a separate later step.
 - Found while porting: GATK's Event constructor normalizes alleles (upper case, shared suffix removed);
   4a now does the same. It had not mattered in any 4a run.
 - New shadow: HaplotypeCallerEngine (verbatim plus marked check hooks), needed for the rest of stage 4.
+- 4c (genotyping reads chosen in Rust, split by sample) and 4d (i) (merged alleles and allele maps per
+  site) checked: 0 mismatches on PTA/MDA/Lodato 10 Mb. Joe asked me to keep working through the plan
+  without pausing between steps.

@@ -511,3 +511,32 @@ and any difference is printed and GATK's value used (check), or Rust's value is 
   | Lodato | 14,776 | 22,938 | 17,926 | 2,308 | 3,016 | 44,871 / 37,367 | 5,388 |
 
   No use mode yet: 4b's output feeds 4c (read selection) and 4d, which will run on Rust's haplotypes.
+
+### 4c: reads for genotyping (2027-01-01)
+
+- rust/hc/src/source.rs rs_lean_geno: rs_lean_final's reads (by token) trimmed to the trimmed region's
+  padded span (refconf::trim_reads, as rs_lean_trim), then callRegion's read stubs (unclipped length < 10)
+  and filterNonPassingReads (unclipped length < 10, MAPQ < --mapping-quality-threshold-for-genotyping, mate
+  on another contig; --keep-read-group not ported: the check skips it), split by sample through a
+  read-group table (rs_set_samples, from the header and the engine's sample list). The kept reads stay in
+  Source (geno) for the later pieces.
+- ScantkRustFinalize.LEAN: the region this thread finalized in Rust, so engine hooks reach its reads.
+- -Dscantk.rustGenoReads=check (hook after splitReadsBySample in the HaplotypeCallerEngine shadow): stubs,
+  filtered reads and each sample's reads (name, raw flags, start, MAPQ, CIGAR, in order) against GATK's.
+  0 mismatches, GVCFs identical: Lodato 421,880 kept / 33,912 stubs / 61 filtered, MDA 502,663 / 45,867 /
+  1,527, PTA 624,283 / 47,205 / 1,965. (A first run showed 0x20 differences on mate-unmapped reads: the
+  Java key used ReadUtils.getSAMFlagsForRead, which drops mate flags when the mate is unmapped; the check
+  now compares raw flags.)
+
+### 4d (i): merged alleles and allele -> haplotype maps (2027-01-01)
+
+- geno.rs sites: every event start in the genotyping window, getVariantsFromActiveHaplotypes (spanning
+  events included, EventMap.getOverlappingEvents' insertion rule), replaceSpanDels, simpleMerge (longest
+  reference allele, other alleles extended to it, "*" unchanged, LinkedHashSet order, reference first) and
+  createAlleleMapper (spanning deletions to "*", first overlapping event decides).
+- -Dscantk.rustSites=check (hooks in the HaplotypeCallerGenotypingEngine shadow, compared per region):
+  0 mismatches, GVCFs identical. Lodato 17,481 sites (284 with "*", 862 multiallelic), MDA 17,716 (242,
+  1,044), PTA 23,755 (532, 2,232). removeAltAllelesIfTooManyGenotypes (over 44 alleles at ploidy 2) is
+  not ported yet; no site reached it.
+- Next (4d ii-iv): likelihoods on Rust's own 4c reads (normalization, poorly-modeled filter), realignment,
+  marginalization with the overlap filter and <NON_REF>, genotype likelihoods and calls, then phasing.

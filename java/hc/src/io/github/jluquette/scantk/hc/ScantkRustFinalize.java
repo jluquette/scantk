@@ -51,6 +51,19 @@ public final class ScantkRustFinalize {
     private ScantkRustFinalize() {
     }
 
+    /** The lean region this thread finalized in Rust last (stage 4 uses Rust's own copy of its reads). */
+    public static final class Lean {
+        public final AssemblyRegion region;
+        public final RustReads rr;
+        public final long token;
+        Lean(final AssemblyRegion region, final RustReads rr, final long token) {
+            this.region = region;
+            this.rr = rr;
+            this.token = token;
+        }
+    }
+    public static final ThreadLocal<Lean> LEAN = new ThreadLocal<>();
+
     /** Before the engine call on an active lean region: fin is Rust's finalized reads (null: none). */
     static void apply(final AssemblyRegion region, final RustReads.Final f, final RustReads rr,
                       final HaplotypeCallerArgumentCollection a, final SAMFileHeader header) {
@@ -78,6 +91,7 @@ public final class ScantkRustFinalize {
         region.clearReads();
         region.addAll(fin);
         region.setFinalized(true);
+        LEAN.set(new Lean(region, rr, f.token));
         if (TRIM != 0) {
             final long token = f.token;
             region.scantkTrimmer = (orig, padded, gatk) -> {

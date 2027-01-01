@@ -270,11 +270,14 @@ extern int rs_lean_next(rs_source *s, int k, int low, const int32_t **out);
 extern void rs_lean_reads(rs_source *s, const uint8_t **out, size_t *len);
 extern int rs_lean_final(rs_source *s, const uint8_t **out, size_t *len);
 extern int rs_lean_trim(rs_source *s, int64_t token, int64_t pad_s, int64_t pad_e, const uint8_t **out, size_t *len);
+extern void rs_set_samples(rs_source *s, const uint8_t *ids, size_t nids, const int32_t *idx, int n);
+extern int rs_lean_geno(rs_source *s, int64_t token, int64_t pad_s, int64_t pad_e, int min_mq, const int32_t **out);
 extern void rs_reach(rs_source *s, int set, int64_t a, int64_t b, int64_t *out);
 extern void rs_set_rc_consts(rs_source *s, const double *d, int nd, const int *b, const uint8_t *t);
 extern int rs_lik_init(const int32_t *ints, const uint8_t *cache, int ncache);
 extern int rs_events(const int32_t *ints, int nints, const uint8_t *bytes, int nbytes, const int32_t **out, size_t *len);
 extern int rs_trim(const int32_t *ints, int nints, const uint8_t *bytes, int nbytes, const int32_t **out, size_t *len);
+extern int rs_sites(const int32_t *ints, int nints, const uint8_t *bytes, int nbytes, const int32_t **out, size_t *len);
 extern int rs_realign(const int32_t *ints, int nints, const uint8_t *bytes, int nbytes, const int32_t **out, size_t *len);
 extern int rs_lik(const int32_t *ints, int nints, const uint8_t *bases, const uint8_t *quals, int nb, const uint8_t *bi,
                   int nbi, const uint8_t *bd, int nbd, const int32_t *hlens, int nh, const uint8_t *haps, int nhb,
@@ -490,6 +493,34 @@ static jbyteArray JNICALL rr_lean_trim(JNIEnv *env, jclass c, jlong h, jlong tok
     return a;
 }
 
+/* Stage 4c: read group -> sample index. */
+static void JNICALL rr_set_samples(JNIEnv *env, jclass c, jlong h, jbyteArray ids, jintArray idx) {
+    (void) c;
+    jsize nb = (*env)->GetArrayLength(env, ids), n = (*env)->GetArrayLength(env, idx);
+    jbyte *bv = (*env)->GetByteArrayElements(env, ids, NULL);
+    jint *iv = (*env)->GetIntArrayElements(env, idx, NULL);
+    rs_set_samples((rs_source *) (intptr_t) h, (const uint8_t *) bv, (size_t) nb, (const int32_t *) iv, n);
+    (*env)->ReleaseByteArrayElements(env, ids, bv, JNI_ABORT);
+    (*env)->ReleaseIntArrayElements(env, idx, iv, JNI_ABORT);
+}
+
+/* Stage 4c: the genotyping reads' classes (rs_lean_geno); null for another token or an unknown sample. */
+static jintArray JNICALL rr_lean_geno(JNIEnv *env, jclass c, jlong h, jlong token, jint ps, jint pe, jint minMq) {
+    (void) c;
+    rs_source *r = (rs_source *) (intptr_t) h;
+    const int32_t *p = NULL;
+    int n = rs_lean_geno(r, token, ps, pe, minMq, &p);
+    if (n == -1) return NULL;
+    if (n < 0) {
+        const char *e = rs_error(r);
+        throw_ise(env, e ? e : "rs_lean_geno failed");
+        return NULL;
+    }
+    jintArray a = (*env)->NewIntArray(env, (jsize) n);
+    if (a && n) (*env)->SetIntArrayRegion(env, a, 0, (jsize) n, (const jint *) p);
+    return a;
+}
+
 /* Unit cut bookkeeping: set (a, b) or get [reach, next reach]. */
 static jlongArray JNICALL rr_reach(JNIEnv *env, jclass c, jlong h, jboolean set, jlong a, jlong b) {
     (void) c;
@@ -670,6 +701,12 @@ static jintArray JNICALL rr_events(JNIEnv *env, jclass c, jintArray ints, jbyteA
     return ib_call(env, ints, bytes, rs_events, "rs_events failed (see stderr)");
 }
 
+/* Stage 4d (i): merged alleles and allele -> haplotype maps. */
+static jintArray JNICALL rr_sites(JNIEnv *env, jclass c, jintArray ints, jbyteArray bytes) {
+    (void) c;
+    return ib_call(env, ints, bytes, rs_sites, "rs_sites failed (see stderr)");
+}
+
 /* Stage 4b: variation events and the trimmer's spans. */
 static jintArray JNICALL rr_trim(JNIEnv *env, jclass c, jintArray ints, jbyteArray bytes) {
     (void) c;
@@ -746,6 +783,8 @@ int sk_jvm_register_reads(void) {
         {"nLeanReads", "(J)[B", (void *) rr_lean_reads},
         {"nLeanFinal", "(J)[B", (void *) rr_lean_final},
         {"nLeanTrim", "(JJII)[B", (void *) rr_lean_trim},
+        {"nSetSamples", "(J[B[I)V", (void *) rr_set_samples},
+        {"nLeanGeno", "(JJIII)[I", (void *) rr_lean_geno},
         {"nReach", "(JZJJ)[J", (void *) rr_reach},
         {"nSetRcConsts", "(J[D[I[B)V", (void *) rr_set_rc_consts},
         {"nRefConf", "(J[I[IIIII[B[I)I", (void *) rr_refconf},
@@ -756,6 +795,7 @@ int sk_jvm_register_reads(void) {
         {"nRealign", "([I[B)[I", (void *) rr_realign},
         {"nEvents", "([I[B)[I", (void *) rr_events},
         {"nTrim", "([I[B)[I", (void *) rr_trim},
+        {"nSites", "([I[B)[I", (void *) rr_sites},
         {"nAsmInit", "([I[D)I", (void *) rr_asm_init},
         {"nAsm", "([B[B[B[I[IZ)[B", (void *) rr_asm},
     };

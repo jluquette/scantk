@@ -351,6 +351,129 @@ pub fn add_given(haps: &mut Vec<Hap>, given: &[Event], refb: &[u8], ref_start: i
     Ok(())
 }
 
+// ---- 4d (i): merged alleles and the allele -> haplotype map at each event start ----
+
+/// EventMap.getOverlappingEvents(loc) (events in start order).
+fn overlapping(m: &[Event], loc: i64) -> Vec<&Event> {
+    let v: Vec<&Event> = m.iter().filter(|e| e.start <= loc && e.end() >= loc).collect();
+    if v.iter().any(|e| e.is_simple_insertion()) {
+        v.into_iter().filter(|e| !(e.is_simple_deletion() && e.end() == loc)).collect()
+    } else { v }
+}
+
+const SPAN_DEL: &[u8] = b"*";
+
+/// One event start's genotyping alleles: the reference allele, the alternates in merge order (span
+/// deletion "*" included), and per allele (the map's key order: reference, non-symbolic alternates, then
+/// "*" if first added by a haplotype) the haplotype indices.
+pub struct Site { pub loc: i64, pub refa: Vec<u8>, pub alts: Vec<Vec<u8>>, pub map: Vec<(Vec<u8>, bool, Vec<usize>)> }
+
+/// GATKVariantContextUtils.createAlleleMapping for one alternate: extended by the longer reference's
+/// extra bases ("*" unchanged).
+fn extend(alt: &[u8], refa: &[u8], inref: usize) -> Vec<u8> {
+    if alt == SPAN_DEL { return alt.to_vec(); }
+    let mut v = alt.to_vec();
+    v.extend_from_slice(&refa[inref..]);
+    v.make_ascii_uppercase();
+    v
+}
+
+/// assignGenotypeLikelihoods' loop head for every event start in [win.0, win.1]: getVariantsFromActiveHaplotypes
+/// (spanning events included), replaceSpanDels, makeMergedVariantContext (simpleMerge: longest reference,
+/// alleles extended to it, reference first), createAlleleMapper (emitSpanningDels).
+pub fn sites(maps: &[Vec<Event>], refb: &[u8], ref_start: i64, win: (i64, i64)) -> Result<Vec<Site>, String> {
+    let starts: std::collections::BTreeSet<i64> = maps.iter().flatten().map(|e| e.start).collect();
+    let mut out = Vec::new();
+    for &loc in &starts {
+        if loc < win.0 || loc > win.1 { continue; }
+        // getVariantsFromActiveHaplotypes: distinct events (start, ref, alt) in first-seen order
+        let mut evs: Vec<&Event> = Vec::new();
+        for m in maps {
+            for e in overlapping(m, loc) {
+                if !evs.iter().any(|x| x.start == e.start && x.refb == e.refb && x.alt == e.alt) { evs.push(e); }
+            }
+        }
+        if evs.is_empty() { continue; }
+        let rb = *refb.get((loc - ref_start) as usize).ok_or("site outside the reference")?;
+        // replaceSpanDels: (ref, alt) per variant context
+        let vcs: Vec<(Vec<u8>, Vec<u8>)> = evs.iter().map(|e| if e.start == loc { (e.refb.clone(), e.alt.clone()) }
+            else { (vec![rb.to_ascii_uppercase()], SPAN_DEL.to_vec()) }).collect();
+        // determineReferenceAllele
+        let mut refa: Vec<u8> = Vec::new();
+        for (r, _) in &vcs {
+            if refa.is_empty() || refa.len() < r.len() { refa = r.clone(); }
+            else if r.len() == refa.len() && *r != refa { return Err(format!("inconsistent reference alleles at {}", loc)); }
+        }
+        // alleles in LinkedHashSet order (the reference is moved first by VariantContext)
+        let mut alts: Vec<Vec<u8>> = Vec::new();
+        for (r, a) in &vcs {
+            let x = if *r == refa { a.clone() } else { extend(a, &refa, r.len()) };
+            if !alts.contains(&x) { alts.push(x); }
+        }
+        // createAlleleMapper
+        let mut map: Vec<(Vec<u8>, bool, Vec<usize>)> = vec![(refa.clone(), true, Vec::new())];
+        for a in &alts { if !symbolic(a) || a == SPAN_DEL { map.push((a.clone(), false, Vec::new())); } }
+        for (hi, m) in maps.iter().enumerate() {
+            let ov = overlapping(m, loc);
+            if ov.is_empty() { map[0].2.push(hi); continue; }
+            for e in ov {
+                if e.start == loc {
+                    let key = if e.refb.len() == refa.len() { e.alt.clone() }
+                        else if e.refb.len() < refa.len() { extend(&e.alt, &refa, e.refb.len()) }
+                        else { continue };
+                    if let Some(k) = map.iter_mut().skip(1).find(|k| k.0 == key) { k.2.push(hi); }
+                } else {
+                    match map.iter_mut().skip(1).find(|k| k.0 == SPAN_DEL) {
+                        Some(k) => k.2.push(hi),
+                        None => map.push((SPAN_DEL.to_vec(), false, vec![hi])),
+                    }
+                    break;
+                }
+            }
+        }
+        out.push(Site { loc, refa, alts, map });
+    }
+    Ok(out)
+}
+
+/// 4d (i) check. ints: [nhap, refStart, maxMnp, refLen, winStart, winEnd, per haplotype: len, alignStart,
+/// ncig, cig...]; bytes: reference, haplotypes. Output per site: loc, nalts, ref length, ref bases, per alt:
+/// length, bases; nmap, per entry: length, bases, n, haplotype indices. [-1]: GATK would throw.
+fn sites_ffi(ints: &[i32], bytes: &[u8], out: &mut Vec<i32>) -> Result<(), String> {
+    let get = |i: usize| ints.get(i).copied().ok_or_else(|| "sites: short ints".to_string());
+    let (nh, ref_start, max_mnp, rl) = (get(0)? as usize, get(1)? as i64, get(2)? as i64, get(3)? as usize);
+    let win = (get(4)? as i64, get(5)? as i64);
+    let refb = bytes.get(..rl).ok_or("sites: short bytes")?;
+    let (mut i, mut bo) = (6usize, rl);
+    let haps = read_haps(ints, bytes, &mut i, &mut bo, nh)?;
+    let mut maps = Vec::with_capacity(nh);
+    for (h, st, cig) in &haps {
+        match event_map(h, cig, *st, refb, ref_start, max_mnp) { Ok(m) => maps.push(m), Err(_) => { out.push(-1); return Ok(()); } }
+    }
+    let ss = match sites(&maps, refb, ref_start, win) { Ok(s) => s, Err(_) => { out.push(-1); return Ok(()); } };
+    let put = |o: &mut Vec<i32>, b: &[u8]| { o.push(b.len() as i32); o.extend(b.iter().map(|&x| x as i32)); };
+    for st in &ss {
+        out.push(st.loc as i32);
+        out.push(st.alts.len() as i32);
+        put(out, &st.refa);
+        for a in &st.alts { put(out, a); }
+        out.push(st.map.len() as i32);
+        for (a, _, hs) in &st.map {
+            put(out, a);
+            out.push(hs.len() as i32);
+            out.extend(hs.iter().map(|&h| h as i32));
+        }
+    }
+    Ok(())
+}
+
+/// FFI: see sites_ffi.
+#[no_mangle]
+pub extern "C" fn rs_sites(ints: *const i32, nints: c_int, bytes: *const u8, nbytes: c_int, out: *mut *const i32,
+                           len: *mut usize) -> c_int {
+    ffi("rs_sites", sites_ffi, ints, nints, bytes, nbytes, out, len)
+}
+
 const OPS: &[u8; 9] = b"MIDNSHP=X";
 
 /// ints: [nhap, refStart, maxMnp, refLen, per haplotype: len, alignmentStartHapwrtRef, ncig, cig...];

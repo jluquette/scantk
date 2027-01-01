@@ -38,6 +38,8 @@ public final class RustReads implements ReadsDataSource {
     private static native byte[] nLeanReads(long h);
     private static native byte[] nLeanFinal(long h);
     private static native byte[] nLeanTrim(long h, long token, int start, int end);
+    private static native void nSetSamples(long h, byte[] ids, int[] idx);
+    private static native int[] nLeanGeno(long h, long token, int start, int end, int minMq);
     private static native long[] nReach(long h, boolean set, long a, long b);
     private static native void nSetRcConsts(long h, double[] d, int[] b, byte[] t);
     private static native int nLikInit(int[] ints, byte[] cache);
@@ -58,6 +60,12 @@ public final class RustReads implements ReadsDataSource {
     }
 
     private static native int[] nTrim(int[] ints, byte[] bytes);
+    private static native int[] nSites(int[] ints, byte[] bytes);
+
+    /** Stage 4d (i): merged alleles and allele -> haplotype maps per event start (rust/hc/src/geno.rs). */
+    public static int[] sites(final int[] ints, final byte[] bytes) {
+        return nSites(ints, bytes);
+    }
 
     /** Stage 4b: variation events and AssemblyRegionTrimmer's spans (rust/hc/src/geno.rs). */
     public static int[] trim(final int[] ints, final byte[] bytes) {
@@ -289,6 +297,16 @@ public final class RustReads implements ReadsDataSource {
             throw new IllegalStateException("scantk.rustReads: leanReads after close");
         }
         return decode(nLeanReads(h()), 0);
+    }
+
+    /** Stage 4c: read-group ids (each NUL-terminated) and their sample indices. */
+    public synchronized void setSamples(final byte[] ids, final int[] idx) {
+        nSetSamples(h(), ids, idx);
+    }
+
+    /** Stage 4c: rs_lean_geno's classes of the reads trimmed to [start, end]; null: another token or sample. */
+    public synchronized int[] leanGeno(final long token, final int start, final int end, final int minMq) {
+        return nLeanGeno(h(), token, start, end, minMq);
     }
 
     /** rs_lean_final's result: the finalized reads and the token rs_lean_trim needs. */

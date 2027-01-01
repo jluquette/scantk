@@ -53,6 +53,9 @@ pub struct Source {
     fin_reads: Vec<WRead>,        // the original records they came from (copied: the store moves on)
     fin_orig: Vec<u8>,
     fin_off: Vec<usize>,
+    rg_sample: std::collections::HashMap<Vec<u8>, i32>,   // read group -> sample index (rs_set_samples)
+    geno: Vec<(i32, WRead)>,      // stage 4c: the last rs_lean_geno's genotyping reads (sample, read)
+    geno_out: Vec<i32>,
     reach_at: [i64; 2],           // unit cut bookkeeping: padStart of the unit and of the next (0: none)
     times: [f64; 6],              // SCANTK_RS_TIMES: seconds in pull, regions (activity), reference model, read handoff; of the reference model: finalize, ref_confidence
     reach: [i64; 2],              // max end of raw reads starting before reach_at[0]; of those also reaching reach_at[1]
@@ -250,7 +253,7 @@ pub extern "C" fn rs_open(path: *const c_char, refp: *const c_char) -> *mut Sour
     let fai = unsafe { sk_fai_load(refp) };
     Box::into_raw(Box::new(Source { c, contig_len, branches: Vec::new(), pileups: Vec::new(), consts: None, rc: None,
         fai, rargs: None, makers: Vec::new(), ended: false, region_out: Vec::new(),
-        lean_hi: Vec::new(), lean_lo: Vec::new(), lean_bytes: Vec::new(), lean_span: (0, 0), fin_token: 0, fin_reads: Vec::new(), fin_orig: Vec::new(), fin_off: Vec::new(), reach_at: [0, 0], reach: [0, 0], times: [0.0; 6],
+        lean_hi: Vec::new(), lean_lo: Vec::new(), lean_bytes: Vec::new(), lean_span: (0, 0), fin_token: 0, fin_reads: Vec::new(), fin_orig: Vec::new(), fin_off: Vec::new(), rg_sample: std::collections::HashMap::new(), geno: Vec::new(), geno_out: Vec::new(), reach_at: [0, 0], reach: [0, 0], times: [0.0; 6],
         store: Store::new(), store_off: Seq::new(), n: 0, lean: false, low_branch: None, compacted: 0, peak_held: 0, error: None }))
 }
 
@@ -658,6 +661,52 @@ pub extern "C" fn rs_lean_trim(s: *mut Source, token: i64, pad_s: i64, pad_e: i6
     };
     let n = match run(s) { Ok(n) => n, Err(e) => { s.error.get_or_insert(e); -2 } };
     unsafe { *out = s.lean_bytes.as_ptr(); *len = s.lean_bytes.len(); }
+    s.times[3] += t0.elapsed().as_secs_f64();
+    n
+}
+
+/// Stage 4c: read group -> sample index (GATK's sample list order). ids: NUL-terminated read-group ids.
+#[no_mangle]
+pub extern "C" fn rs_set_samples(s: *mut Source, ids: *const u8, nids: usize, idx: *const i32, n: c_int) {
+    let s = unsafe { &mut *s };
+    let ids = if nids == 0 { &[][..] } else { unsafe { std::slice::from_raw_parts(ids, nids) } };
+    let idx = if n <= 0 { &[][..] } else { unsafe { std::slice::from_raw_parts(idx, n as usize) } };
+    s.rg_sample = ids.split(|&c| c == 0).zip(idx.iter()).map(|(a, &b)| (a.to_vec(), b)).collect();
+}
+
+/// Stage 4c: callRegion's genotyping reads for rs_lean_final's reads (token) trimmed to [pad_s, pad_e]
+/// (as rs_lean_trim): read stubs (unclipped length < 10) removed, then filterNonPassingReads (unclipped
+/// length < 10, MAPQ < min_mq, mate on another contig). Output, per trimmed read in order: class (0 stub,
+/// 1 filtered, 2 kept), sample index, start, flag, MAPQ, ncig, cig (len << 4 | op)..., name length, name bytes...
+/// The kept reads are held for the later stages. Returns the int count, -1 for another token or a read
+/// without a known sample, -2 on error.
+#[no_mangle]
+pub extern "C" fn rs_lean_geno(s: *mut Source, token: i64, pad_s: i64, pad_e: i64, min_mq: c_int, out: *mut *const i32) -> c_int {
+    let s = unsafe { &mut *s };
+    let t0 = std::time::Instant::now();
+    if token != s.fin_token { return -1; }
+    let run = |s: &mut Source| -> Result<c_int, String> {
+        let tr = crate::refconf::trim_reads(&s.fin_reads, pad_s, pad_e)?;
+        s.geno.clear();
+        s.geno_out.clear();
+        for (i, c) in tr {
+            let w = c.unwrap_or_else(|| s.fin_reads[i].clone());
+            let (r, _) = Rec::at(&s.fin_orig[s.fin_off[w.src as usize]..]);
+            let sample = match r.aux(b"RG") { Some((b'Z', id)) => s.rg_sample.get(id).copied(), _ => None };
+            let Some(sample) = sample else { return Ok(-1) };
+            let class = if w.unclipped_len() < 10 { 0 }
+                else if (w.mapq as i32) < min_mq || !w.mate_same_contig_or_unmapped() { 1 } else { 2 };
+            let o = &mut s.geno_out;
+            o.extend_from_slice(&[class, sample, w.gstart() as i32, w.flag() as i32, w.mapq as i32, w.cigar.len() as i32]);
+            o.extend(w.cigar.iter().map(|&(op, l)| ((l << 4) | op as u32) as i32));   // BAM op codes
+            o.push(w.name.len() as i32);
+            o.extend(w.name.iter().map(|&b| b as i32));
+            if class == 2 { s.geno.push((sample, w)); }
+        }
+        Ok(s.geno_out.len() as c_int)
+    };
+    let n = match run(s) { Ok(n) => n, Err(e) => { s.error.get_or_insert(e); -2 } };
+    unsafe { *out = s.geno_out.as_ptr(); }
     s.times[3] += t0.elapsed().as_secs_f64();
     n
 }

@@ -76,6 +76,15 @@ impl WRead {
         }
     }
     pub fn len(&self) -> usize { self.bases.len() }
+    pub fn flag(&self) -> u16 { self.flag }
+    /// AlignmentUtils.unclippedReadLength: length without soft clips.
+    pub fn unclipped_len(&self) -> usize {
+        self.bases.len() - self.cigar.iter().filter(|e| e.0 == S).map(|e| e.1 as usize).sum::<usize>()
+    }
+    /// ReadFilterLibrary.MATE_ON_SAME_CONTIG_OR_NO_MAPPED_MATE
+    pub fn mate_same_contig_or_unmapped(&self) -> bool {
+        !self.paired() || self.mate_unmapped() || (!self.unmapped && self.tid == self.mtid)
+    }
     fn paired(&self) -> bool { self.flag & PAIRED != 0 }
     fn reverse(&self) -> bool { self.flag & REVERSE != 0 }
     /// SAMRecordToGATKReadAdapter.mateIsUnmapped (paired reads only)

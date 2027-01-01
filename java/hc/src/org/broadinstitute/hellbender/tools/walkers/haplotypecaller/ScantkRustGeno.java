@@ -282,4 +282,224 @@ public final class ScantkRustGeno {
             }
         }
     }
+
+    // ---- 4c: reads for genotyping ----
+    public static final boolean READS_CHECK = "check".equals(System.getProperty("scantk.rustGenoReads", ""));
+    public static final AtomicLong GR_CALLS = new AtomicLong(), GR_READS = new AtomicLong(), GR_STUBS = new AtomicLong(),
+            GR_FILTERED = new AtomicLong(), GR_SKIPPED = new AtomicLong(), GR_MISMATCH = new AtomicLong();
+    static {
+        if (READS_CHECK) {
+            Runtime.getRuntime().addShutdownHook(new Thread(() -> System.err.println("SCANTK_RUST_GENO_READS mode=check calls="
+                    + GR_CALLS + " kept=" + GR_READS + " stubs=" + GR_STUBS + " filtered=" + GR_FILTERED + " skipped="
+                    + GR_SKIPPED + " mismatch=" + GR_MISMATCH)));
+        }
+    }
+    private static final java.util.Map<io.github.jluquette.scantk.hc.RustReads, Boolean> SAMPLES_SET =
+            java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
+
+    private static String readKey(final org.broadinstitute.hellbender.utils.read.GATKRead r, final htsjdk.samtools.SAMFileHeader h) {
+        return r.getName() + " " + r.convertToSAMRecord(h).getFlags() + " "
+                + (r.isUnmapped() ? 0 : r.getStart()) + " " + r.getMappingQuality() + " " + r.getCigar();
+    }
+
+    private static String firstDiff(final List<String> a, final List<String> b) {
+        for (int i = 0; i < Math.max(a.size(), b.size()); i++) {
+            final String x = i < a.size() ? a.get(i) : "-", y = i < b.size() ? b.get(i) : "-";
+            if (!x.equals(y)) {
+                final boolean inB = b.contains(x);
+                return "at " + i + ": GATK " + x + " | Rust " + y + (inB ? " (GATK's read is elsewhere in Rust's list)" : " (GATK's read absent in Rust)");
+            }
+        }
+        return "";
+    }
+
+    /** -Dscantk.rustGenoReads=check: callRegion's read stubs, filtered reads and per-sample reads against Rust's. */
+    static void checkGenoReads(final org.broadinstitute.hellbender.engine.AssemblyRegion region,
+                               final org.broadinstitute.hellbender.engine.AssemblyRegion forGenotyping,
+                               final List<org.broadinstitute.hellbender.utils.read.GATKRead> stubs,
+                               final java.util.Collection<org.broadinstitute.hellbender.utils.read.GATKRead> filtered,
+                               final java.util.Map<String, List<org.broadinstitute.hellbender.utils.read.GATKRead>> reads,
+                               final org.broadinstitute.hellbender.utils.genotyper.SampleList samples,
+                               final htsjdk.samtools.SAMFileHeader header, final int minMq, final boolean keepRG) {
+        final io.github.jluquette.scantk.hc.ScantkRustFinalize.Lean lean = io.github.jluquette.scantk.hc.ScantkRustFinalize.LEAN.get();
+        if (lean == null || lean.region != region || keepRG) {
+            GR_SKIPPED.incrementAndGet();
+            return;
+        }
+        if (SAMPLES_SET.putIfAbsent(lean.rr, Boolean.TRUE) == null) {
+            final java.io.ByteArrayOutputStream ids = new java.io.ByteArrayOutputStream();
+            final List<Integer> idx = new ArrayList<>();
+            for (final htsjdk.samtools.SAMReadGroupRecord rg : header.getReadGroups()) {
+                final int k = samples.indexOfSample(rg.getSample());
+                if (k >= 0) {
+                    ids.writeBytes(rg.getId().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                    ids.write(0);
+                    idx.add(k);
+                }
+            }
+            lean.rr.setSamples(ids.toByteArray(), toArray(idx));
+        }
+        final int[] out = lean.rr.leanGeno(lean.token, forGenotyping.getPaddedSpan().getStart(),
+                forGenotyping.getPaddedSpan().getEnd(), minMq);
+        if (out == null) {
+            GR_SKIPPED.incrementAndGet();
+            return;
+        }
+        final List<String> rStubs = new ArrayList<>(), rFilt = new ArrayList<>();
+        final List<List<String>> rKept = new ArrayList<>();
+        for (int k = 0; k < samples.numberOfSamples(); k++) {
+            rKept.add(new ArrayList<>());
+        }
+        int o = 0;
+        while (o < out.length) {
+            final int cls = out[o], smp = out[o + 1], start = out[o + 2], flag = out[o + 3], mq = out[o + 4], nc = out[o + 5];
+            o += 6;
+            final List<CigarElement> ce = new ArrayList<>();
+            for (int j = 0; j < nc; j++) {
+                ce.add(new CigarElement(out[o] >>> 4, CigarOperator.binaryToEnum(out[o] & 0xf)));
+                o++;
+            }
+            final int nl = out[o++];
+            final StringBuilder name = new StringBuilder();
+            for (int j = 0; j < nl; j++) {
+                name.append((char) out[o++]);
+            }
+            final String key = name + " " + flag + " " + start + " " + mq + " " + new htsjdk.samtools.Cigar(ce);
+            (cls == 0 ? rStubs : cls == 1 ? rFilt : rKept.get(smp)).add(key);
+        }
+        final List<String> gStubs = new ArrayList<>(), gFilt = new ArrayList<>();
+        for (final org.broadinstitute.hellbender.utils.read.GATKRead r : stubs) {
+            gStubs.add(readKey(r, header));
+        }
+        for (final org.broadinstitute.hellbender.utils.read.GATKRead r : filtered) {
+            gFilt.add(readKey(r, header));
+        }
+        boolean same = gStubs.equals(rStubs) && gFilt.equals(rFilt);
+        String where = same ? null : "stubs/filtered GATK " + gStubs.size() + "/" + gFilt.size() + " Rust " + rStubs.size() + "/" + rFilt.size()
+                + " " + firstDiff(gStubs, rStubs) + " " + firstDiff(gFilt, rFilt);
+        long kept = 0;
+        for (int k = 0; k < samples.numberOfSamples() && same; k++) {
+            final List<String> g = new ArrayList<>();
+            for (final org.broadinstitute.hellbender.utils.read.GATKRead r : reads.get(samples.getSample(k))) {
+                g.add(readKey(r, header));
+            }
+            kept += g.size();
+            if (!g.equals(rKept.get(k))) {
+                same = false;
+                where = "sample " + samples.getSample(k) + " GATK " + g.size() + " Rust " + rKept.get(k).size()
+                        + " " + firstDiff(g, rKept.get(k));
+            }
+        }
+        GR_CALLS.incrementAndGet();
+        GR_READS.addAndGet(kept);
+        GR_STUBS.addAndGet(gStubs.size());
+        GR_FILTERED.addAndGet(gFilt.size());
+        if (!same && GR_MISMATCH.incrementAndGet() <= 10) {
+            System.err.println("scantk.rustGenoReads mismatch at " + region.getSpan() + ": " + where);
+        }
+    }
+
+    // ---- 4d (i): merged alleles and allele -> haplotype maps ----
+    public static final boolean SITES_CHECK = "check".equals(System.getProperty("scantk.rustSites", ""));
+    public static final AtomicLong S_REGIONS = new AtomicLong(), S_SITES = new AtomicLong(), S_SPANDEL = new AtomicLong(),
+            S_MULTI = new AtomicLong(), S_MISMATCH = new AtomicLong();
+    static {
+        if (SITES_CHECK) {
+            Runtime.getRuntime().addShutdownHook(new Thread(() -> System.err.println("SCANTK_RUST_SITES mode=check regions="
+                    + S_REGIONS + " sites=" + S_SITES + " with_span_del=" + S_SPANDEL + " multiallelic=" + S_MULTI
+                    + " mismatch=" + S_MISMATCH)));
+        }
+    }
+
+    /** One region's sites: Rust's (computed up front) and GATK's (added per site). */
+    public static final class Sites {
+        final List<String> rust = new ArrayList<>(), gatk = new ArrayList<>();
+        final java.util.IdentityHashMap<Haplotype, Integer> index = new java.util.IdentityHashMap<>();
+        final Locatable where;
+        Sites(final Locatable where) {
+            this.where = where;
+        }
+    }
+
+    private static int readBytes(final int[] out, int o, final StringBuilder sb) {
+        final int n = out[o++];
+        for (int j = 0; j < n; j++) {
+            sb.append((char) out[o++]);
+        }
+        return o;
+    }
+
+    static Sites sitesBegin(final List<Haplotype> haps, final byte[] ref, final Locatable refLoc, final Locatable win, final int maxMnp) {
+        final Sites st = new Sites(win);
+        for (int i = 0; i < haps.size(); i++) {
+            st.index.put(haps.get(i), i);
+        }
+        final List<Integer> ints = new ArrayList<>(Arrays.asList(haps.size(), refLoc.getStart(), maxMnp, ref.length,
+                win.getStart(), win.getEnd()));
+        final java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream();
+        bytes.writeBytes(ref);
+        haplotypes(haps, ints, bytes);
+        final int[] out = RustReads.sites(toArray(ints), bytes.toByteArray());
+        if (out.length > 0 && out[0] < 0) {
+            st.rust.add("error");
+            return st;
+        }
+        int o = 0;
+        while (o < out.length) {
+            final StringBuilder sb = new StringBuilder();
+            sb.append(out[o++]).append(' ');
+            final int na = out[o++];
+            o = readBytes(out, o, sb);
+            for (int a = 0; a < na; a++) {
+                sb.append(',');
+                o = readBytes(out, o, sb);
+            }
+            sb.append(" |");
+            final int nm = out[o++];
+            for (int k = 0; k < nm; k++) {
+                sb.append(' ');
+                o = readBytes(out, o, sb);
+                sb.append(':');
+                final int nh = out[o++];
+                for (int j = 0; j < nh; j++) {
+                    sb.append(j == 0 ? "" : ",").append(out[o++]);
+                }
+            }
+            st.rust.add(sb.toString());
+        }
+        return st;
+    }
+
+    static void sitesAdd(final Sites st, final int loc, final htsjdk.variant.variantcontext.VariantContext merged,
+                         final java.util.Map<htsjdk.variant.variantcontext.Allele, List<Haplotype>> mapper) {
+        final StringBuilder sb = new StringBuilder();
+        sb.append(loc).append(' ');
+        boolean first = true;
+        for (final htsjdk.variant.variantcontext.Allele a : merged.getAlleles()) {
+            sb.append(first ? "" : ",").append(new String(a.getBases()));
+            first = false;
+        }
+        sb.append(" |");
+        boolean span = false;
+        for (final java.util.Map.Entry<htsjdk.variant.variantcontext.Allele, List<Haplotype>> e : mapper.entrySet()) {
+            sb.append(' ').append(new String(e.getKey().getBases())).append(':');
+            span |= e.getKey().equals(htsjdk.variant.variantcontext.Allele.SPAN_DEL);
+            boolean f = true;
+            for (final Haplotype h : e.getValue()) {
+                sb.append(f ? "" : ",").append(st.index.get(h));
+                f = false;
+            }
+        }
+        st.gatk.add(sb.toString());
+        S_SITES.incrementAndGet();
+        S_SPANDEL.addAndGet(span ? 1 : 0);
+        S_MULTI.addAndGet(merged.getAlleles().size() > 2 ? 1 : 0);
+    }
+
+    static void sitesEnd(final Sites st) {
+        S_REGIONS.incrementAndGet();
+        if (!st.gatk.equals(st.rust) && S_MISMATCH.incrementAndGet() <= 10) {
+            System.err.println("scantk.rustSites mismatch at " + st.where + ": " + firstDiff(st.gatk, st.rust));
+        }
+    }
 }

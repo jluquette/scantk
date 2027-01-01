@@ -186,6 +186,9 @@ public class HaplotypeCallerGenotypingEngine extends GenotypingEngine<StandardCa
         final DragstrReferenceAnalyzer dragstrs = constructDragstrReferenceSTRAnalyzerIfNecessary(haplotypes, ref, refLoc, eventStarts);
 
         final BiPredicate<GATKRead, SimpleInterval> readQualifiesForGenotypingPredicate = composeReadQualifiesForGenotypingPredicate(hcArgs);
+        // SCANTK stage 4d (i): Rust's merged alleles and allele maps against GATK's (-Dscantk.rustSites=check)
+        final ScantkRustGeno.Sites scantkSites = ScantkRustGeno.SITES_CHECK && hcArgs.disableSpanningEventGenotyping == false
+                ? ScantkRustGeno.sitesBegin(haplotypes, ref, refLoc, activeRegionWindow, maxMnpDistance) : null;
 
         for( final int loc : eventStarts ) {
             if( loc < activeRegionWindow.getStart() || loc > activeRegionWindow.getEnd() ) {
@@ -212,6 +215,9 @@ public class HaplotypeCallerGenotypingEngine extends GenotypingEngine<StandardCa
             }
 
             mergedVC = removeAltAllelesIfTooManyGenotypes(ploidy, alleleMapper, mergedVC);
+            if (scantkSites != null) {
+                ScantkRustGeno.sitesAdd(scantkSites, loc, mergedVC, alleleMapper);
+            }
 
             AlleleLikelihoods<GATKRead, Allele> readAlleleLikelihoods = readLikelihoods.marginalize(alleleMapper);
             final SAMSequenceDictionary sequenceDictionary = header.getSequenceDictionary();
@@ -317,6 +323,9 @@ public class HaplotypeCallerGenotypingEngine extends GenotypingEngine<StandardCa
             }
         }
 
+        if (scantkSites != null) {
+            ScantkRustGeno.sitesEnd(scantkSites);
+        }
         final List<VariantContext> phasedCalls = doPhysicalPhasing ? AssemblyBasedCallerUtils.phaseCalls(returnCalls, calledHaplotypes) : returnCalls;
         return new CalledHaplotypes(phasedCalls, calledHaplotypes);
     }
