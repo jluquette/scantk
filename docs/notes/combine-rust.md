@@ -199,3 +199,7 @@ are not ported: they stay runnable through Java combine until Java is removed.
   each reads file's pileup into its own tables, merged in sample order (pileup merges are sums and set
   unions). SAME at --threads 1 and 4. --threads 4: stages 1-3 18 -> 8 s; wall 73 / 97 s (Java 359 / 489 CPU
   s, single-threaded), CPU 131 / 202 s.
+- 2027-01-02: whole collate rerun at d301acc (cr.sh, -@ 2): every member SAME as the Java reference;
+  CPU 198 / 276 s (Java 456 / 556), wall 107 / 147 s, peak 3.0 / 2.9 GB; reassembly 92 s of part 1's wall.
+  Tried and reverted: stage 6 fetching every sample's next GVCF window in parallel (14.5 -> 13.8 s; the
+  per-position sweep, not the reading, is stage 6's cost).
