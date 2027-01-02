@@ -169,3 +169,10 @@ are not ported: they stay runnable through Java combine until Java is removed.
   (metrics without their timing columns). The one header difference: Java's ##scantkCommandLine lists every
   GATK argument and a date; Rust gives its own command line. CPU 184 / 264 s, peak 3.1 / 3.5 GB
   (Java 359 / 489 s). Next: in collate, in process, threaded; store compaction.
+- 2027-01-02: step 5b: collate runs the Rust combine (build/scantk-hc-rs combine, same arguments, still a
+  subprocess) for the s presets; the other presets keep Java; SCANTK_COLLATE_COMBINE=java|rust picks one
+  (testing). Whole collate region on both walkthrough regions (runs/combine_rs/cr.sh) against the Java
+  reference (ref/partN.collate), tools/collate_zipcmp.py: every member SAME (sites, samples, depth, nearmiss,
+  locus metrics less timings); only the manifest's reassembly command/seconds and combine.log differ.
+  Whole region CPU (user+sys): 254 / 343 s vs Java 456 / 556 s; peak 2.8 / 3.6 GB vs 2.4 / 3.1 GB.
+  Next: in process and threaded (-@), store compaction (memory), then the GVCF slices (no temporary files).

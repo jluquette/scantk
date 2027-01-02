@@ -213,12 +213,29 @@ fn combine(cfg: &Cfg, extra: &[(u32, String, String)], chrom: &str, windows: &[(
     args.extend(["--hc-args".into(), HC_ARGS.into(), "--dbsnp".into(), cfg.dbsnp.clone()]);
     for (b, e) in windows { args.extend(["-L".into(), format!("{}:{}-{}", chrom, b, e)]); }
     args.extend(["-R".into(), reference.into(), "-O".into(), vcf.clone()]);
-    let exe = scantk()?;
+    // The s presets run the Rust combine (build/scantk-hc-rs combine, the same arguments; exact against Java's);
+    // the other presets the Java one. Testing: SCANTK_COLLATE_COMBINE=java or rust picks one.
+    let rust = match std::env::var("SCANTK_COLLATE_COMBINE").as_deref() {
+        Ok("java") => false,
+        Ok("rust") => true,
+        Ok(x) if !x.is_empty() => return Err(format!("SCANTK_COLLATE_COMBINE={}: java or rust", x)),
+        _ => cfg.mode.starts_with('s'),
+    };
+    let exe = if rust {
+        let s = std::path::Path::new(&scantk()?).parent().and_then(|p| p.parent()).ok_or("scantk's root")?.join("build").join("scantk-hc-rs");
+        s.to_string_lossy().into_owned()
+    } else { scantk()? };
     let command = std::iter::once(exe.clone()).chain(args.iter().map(|a| if a.contains(' ') { format!("'{}'", a) } else { a.clone() }))
         .collect::<Vec<_>>().join(" ");
     let lf = std::fs::File::create(&log).map_err(|e| format!("{}: {}", log, e))?;
     let mut cmd = Command::new(&exe);
     cmd.args(&args);
+    if rust {
+        // the crev: plugin for --cell-reads crev:..., as bin/scantk sets it
+        let b = std::path::Path::new(&exe).parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+        let hp = match std::env::var("HTS_PATH") { Ok(x) if !x.is_empty() => format!("{}:{}", b, x), _ => b };
+        cmd.env("HTS_PATH", hp);
+    }
     // The s presets prune assembly-graph branches (ScantkBranchPrune: scatter, lonepair, lowvaf), the bulks exempt.
     // A SCANTK_PRUNE already in the environment wins (SCANTK_PRUNE=0 turns it off).
     if cfg.mode.starts_with('s') && std::env::var_os("SCANTK_PRUNE").is_none() {
