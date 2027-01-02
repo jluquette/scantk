@@ -90,20 +90,32 @@ build/scantk-collate: build/libscantkcollate.a $(wildcard rust/collate/src/*.rs)
 # pack's pass (scantk hcpileup runs it in the same process): these C files, linked into scantk-hc-rs
 HCRS_PACK_SRC := c/tools/pack.c c/tools/pack_bg.c c/tools/depth_track.c c/tools/crev_make.c c/tools/crev_meta.c \
 	c/tools/tool_err.c c/tools/gvcf_pile.c c/crev/zipwrite.c c/crev/zipmember.c
-build/libscantkhcrs.a: c/hc/shim.c $(HCRS_PACK_SRC) $(C_HDR) $(wildcard c/gkl_sw/*.cc c/gkl_sw/*.h c/gkl_pairhmm/*.cc c/gkl_pairhmm/*.h)
+# Intel GKL 0.9.1's PairHMM and Smith-Waterman kernels (the ones GATK 4.7.0.0 runs): the git submodule
+# third_party/gkl (tag 0.9.1), copied to build/gkl with patches/gkl/*.patch applied. scantk's own C entry points
+# are in c/gkl_pairhmm and c/gkl_sw. Compiled with GKL's flags.
+GKL_NATIVE := third_party/gkl/src/main/native
+GKL_PATCHES := $(sort $(wildcard patches/gkl/*.patch))
+GKL_F := -O3 -fPIC -fwrapv -fno-strict-overflow -fno-delete-null-pointer-checks -fno-exceptions -fno-rtti
+build/gkl/.prepared: $(GKL_PATCHES) $(wildcard $(GKL_NATIVE)/pairhmm/* $(GKL_NATIVE)/smithwaterman/* $(GKL_NATIVE)/common/*)
+	@test -f $(GKL_NATIVE)/pairhmm/avx_impl.cc || { echo "third_party/gkl is empty: run git submodule update --init" >&2; exit 2; }
+	rm -rf build/gkl.tmp && mkdir -p build/gkl.tmp
+	cp -R $(GKL_NATIVE)/pairhmm $(GKL_NATIVE)/smithwaterman $(GKL_NATIVE)/common build/gkl.tmp/
+	for p in $(GKL_PATCHES); do patch -s -p1 -d build/gkl.tmp < $$p || exit 1; done
+	touch build/gkl.tmp/.prepared && rm -rf build/gkl && mv build/gkl.tmp build/gkl
+
+build/libscantkhcrs.a: c/hc/shim.c $(HCRS_PACK_SRC) $(C_HDR) build/gkl/.prepared $(wildcard c/gkl_sw/*.cc c/gkl_pairhmm/*.cc)
 	@test -f "$(JAVA_HOME)/include/jni.h" || { echo "jni.h not found under JAVA_HOME=$(JAVA_HOME)" >&2; exit 2; }
 	mkdir -p build/hcrs-obj
 	$(CC) $(C_ARCH) $(C_CFLAGS) -I"$(JAVA_HOME)/include" -I"$(JAVA_HOME)/include/$(JNI_OS)" -c c/hc/shim.c -o build/hcrs-obj/shim.o
-	$(CXX) -O3 -fPIC -fwrapv -fno-strict-overflow -fno-delete-null-pointer-checks -fno-exceptions -fno-rtti \
+	$(CXX) $(GKL_F) -Ibuild/gkl/smithwaterman \
 		-mavx -mavx2 -mavx512f -mavx512dq -mavx512vl -mavx512bw -c c/gkl_sw/sk_gkl_sw_avx512.cc -o build/hcrs-obj/gkl_sw_avx512.o
-	$(CXX) -O3 -fPIC -fwrapv -fno-strict-overflow -fno-delete-null-pointer-checks -fno-exceptions -fno-rtti \
-		-mavx -mavx2 -c c/gkl_sw/sk_gkl_sw_avx2.cc -o build/hcrs-obj/gkl_sw_avx2.o
-	$(CXX) -O3 -fPIC -fwrapv -fno-exceptions -fno-rtti -c c/gkl_sw/smithwaterman_common.cc -o build/hcrs-obj/gkl_sw_common.o
-	$(CXX) -O3 -fPIC -fwrapv -fno-strict-overflow -fno-delete-null-pointer-checks -fno-exceptions -fno-rtti -Ic/gkl_pairhmm -c c/gkl_pairhmm/sk_gkl_pairhmm.cc -o build/hcrs-obj/gkl_ph_sk.o
-	$(CXX) -O3 -fPIC -fwrapv -fno-strict-overflow -fno-delete-null-pointer-checks -fno-exceptions -fno-rtti -Ic/gkl_pairhmm -mavx -c c/gkl_pairhmm/avx_impl.cc -o build/hcrs-obj/gkl_ph_avx.o
-	$(CXX) -O3 -fPIC -fwrapv -fno-strict-overflow -fno-delete-null-pointer-checks -fno-exceptions -fno-rtti -mavx -mavx2 -mavx512f -mavx512dq -mavx512vl \
-		-Ic/gkl_pairhmm -c c/gkl_pairhmm/avx512_impl.cc -o build/hcrs-obj/gkl_ph_avx512.o
-	$(CXX) -O3 -fPIC -fwrapv -fno-strict-overflow -fno-delete-null-pointer-checks -fno-exceptions -fno-rtti -c c/gkl_pairhmm/pairhmm_common.cc -o build/hcrs-obj/gkl_ph_common.o
+	$(CXX) $(GKL_F) -Ibuild/gkl/smithwaterman -mavx -mavx2 -c c/gkl_sw/sk_gkl_sw_avx2.cc -o build/hcrs-obj/gkl_sw_avx2.o
+	$(CXX) -O3 -fPIC -fwrapv -fno-exceptions -fno-rtti -c build/gkl/smithwaterman/smithwaterman_common.cc -o build/hcrs-obj/gkl_sw_common.o
+	$(CXX) $(GKL_F) -Ibuild/gkl/pairhmm -Ibuild/gkl/common -c c/gkl_pairhmm/sk_gkl_pairhmm.cc -o build/hcrs-obj/gkl_ph_sk.o
+	$(CXX) $(GKL_F) -Ibuild/gkl/common -mavx -c build/gkl/pairhmm/avx_impl.cc -o build/hcrs-obj/gkl_ph_avx.o
+	$(CXX) $(GKL_F) -mavx -mavx2 -mavx512f -mavx512dq -mavx512vl \
+		-Ibuild/gkl/common -c build/gkl/pairhmm/avx512_impl.cc -o build/hcrs-obj/gkl_ph_avx512.o
+	$(CXX) $(GKL_F) -Ibuild/gkl/common -c build/gkl/pairhmm/pairhmm_common.cc -o build/hcrs-obj/gkl_ph_common.o
 	for f in $(HCRS_PACK_SRC); do $(CC) $(C_ARCH) $(C_CFLAGS) -c $$f -o build/hcrs-obj/pack_$$(basename $$f .c).o || exit 1; done
 	ar rcs $@.new build/hcrs-obj/pack_*.o build/hcrs-obj/shim.o build/hcrs-obj/gkl_sw_avx512.o build/hcrs-obj/gkl_sw_avx2.o build/hcrs-obj/gkl_sw_common.o \
 		build/hcrs-obj/gkl_ph_sk.o build/hcrs-obj/gkl_ph_avx.o build/hcrs-obj/gkl_ph_avx512.o build/hcrs-obj/gkl_ph_common.o && mv $@.new $@

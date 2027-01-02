@@ -2932,3 +2932,11 @@ region assembly (AssemblyRegionIterator's read cache) is a separate later step.
   called in-process). collate: panel samples read their I reads; other panel reads only with an explicit READS; run
   samples' I reads refused (stage D). --bulk without -L now takes the chromosomes from the bulk's forced members
   (a bulk packed over part of a chromosome still needs -L).
+- GKL is no longer copied into the tree (Joe: link to their repository, keep changes as diffs): git submodule
+  third_party/gkl at tag 0.9.1 (e4b33e5, the version GATK 4.7.0.0 uses); the Makefile copies its pairhmm,
+  smithwaterman and common sources to build/gkl and applies patches/gkl/*.patch (one: PairWiseSW.h static
+  inline). c/gkl_pairhmm and c/gkl_sw keep only scantk's entry points. Every other copied file was byte-identical
+  to 0.9.1. 10 Mb hc (4643_neuron1, --bulk): GVCF and I reads identical to the vendored build, 68.2 CPU s both.
+  Checked first: GKL ships no C library (JNI-only exports, no package); fgkl (Fulcrum's Rust rewrite) is not
+  GKL-exact in float mode, noted for the macOS work.
+

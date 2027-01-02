@@ -31,7 +31,10 @@ parklab/SCAN2 with its history).
 - BLAS and LAPACK (Accelerate on macOS; `-llapack -lblas` elsewhere, or set
   `BLAS_LIBS`), for [libscantk](https://github.com/jluquette/libscantk), the
   numerical core scantk shares with r-scantk (a git submodule: clone with
-  `--recurse-submodules`, or run `git submodule update --init`).
+  `--recurse-submodules`, or run `git submodule update --init`). The Rust hc
+  also needs Intel GKL 0.9.1's PairHMM and Smith-Waterman kernels, the git
+  submodule `third_party/gkl` (fetched the same way; local changes are diffs
+  in `patches/gkl`).
 - R's source, version **4.5.3**
   ([R-4.5.3.tar.gz](https://cran.r-project.org/src/base/R-4/R-4.5.3.tar.gz)):
   `make R_SOURCE=path/to/R-4.5.3.tar.gz` builds R's standalone math library

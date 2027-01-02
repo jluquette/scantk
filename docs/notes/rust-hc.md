@@ -176,7 +176,7 @@ head/tail recovery with its Smith-Waterman, seq graph conversion), seq.rs (SeqGr
 zip linear chains, merge diamonds/tails, split/merge common suffixes, to a fixed point), kbest.rs
 (GraphBasedKBestHaplotypeFinder: cycle removal, the Java PriorityQueue's exact sift order, scores from
 the JVM's Math.log10 table), sw.rs (CigarUtils.calculateCigar and its left-alignment; the aligner is
-GKL 0.9.1's AVX-512/AVX2 kernel, vendored in c/gkl_sw, which GATK's SmithWatermanIntelAligner calls;
+GKL 0.9.1's AVX-512/AVX2 kernel (git submodule third_party/gkl, entry points in c/gkl_sw), which GATK's SmithWatermanIntelAligner calls;
 a scalar port of SmithWatermanJavaAligner remains for machines without AVX2), mod.rs (kmer sizes,
 the up-to-6 larger-k retries, findBestPaths' LinkedHashSet of haplotypes and its handling of the
 reference haplotype). Not ported (Rust declines and Java assembles): adaptive pruning, more than one
@@ -314,7 +314,7 @@ Before stage 3, where PTA C2's 10 Mb use-mode CPU went (197 s with -XX:+CITime):
 55 s of Java work (genotyping and annotations, read preparation, ScantkLowMq pileups, trimming, dbSNP).
 PairHMM's own cost cannot shrink without changing its arithmetic (GKL's AVX-512 kernel defines the
 numbers), so stage 3 removes the Java around it.
-- c/gkl_pairhmm: GKL 0.9.1's PairHMM sources, unmodified, plus sk_gkl_pairhmm.cc doing what
+- c/gkl_pairhmm: sk_gkl_pairhmm.cc over GKL 0.9.1's PairHMM sources (git submodule third_party/gkl, unpatched), doing what
   IntelPairHmm.cc does (float first, double below MIN_ACCEPTED). Built with GKL's flags; the entry file
   (no AVX flags) links first, as IntelPairHmm.cc does in GKL's library, so the tables come from the
   same non-FMA code. The calling Java worker thread's MXCSR (FTZ) applies, as for GKL.
