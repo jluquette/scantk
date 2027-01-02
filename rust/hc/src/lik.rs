@@ -46,6 +46,7 @@ const MAX_REPEAT_LENGTH: usize = 20;
 pub extern "C" fn rs_lik_init(ints: *const i32, cache: *const u8, ncache: c_int) -> c_int {
     let ints = unsafe { std::slice::from_raw_parts(ints, 4) };
     let cache = unsafe { std::slice::from_raw_parts(cache, ncache as usize) };
+    crate::rec::record("lik", &[&crate::rec::i32s(ints), cache]);
     if ints[3] != 0 && cache.len() != MAX_REPEAT_LENGTH + 1 { return -1; }
     let _ = PARAMS.set(LikParams {
         pcr_cache: if ints[3] != 0 { Some(cache.to_vec()) } else { None },
@@ -133,6 +134,13 @@ pub fn likelihoods(ints: &[i32], bases: &[u8], quals: &[u8], bi: &[u8], bd: &[u8
     let p = PARAMS.get().ok_or("rs_lik: not initialized")?;
     let nr = ints.len() / 4;
     let nh = hlens.len();
+    {
+        use std::sync::atomic::Ordering::Relaxed;
+        STATS[0].fetch_add(1, Relaxed);
+        STATS[1].fetch_add((nr * nh) as u64, Relaxed);
+        let hs: u64 = hlens.iter().map(|&x| x as u64).sum();
+        STATS[2].fetch_add(bases.len() as u64 * hs, Relaxed);
+    }
     let mut hoff = Vec::with_capacity(nh);
     let mut o = 0usize;
     for &l in hlens { hoff.push(o); o += l as usize; }
@@ -227,4 +235,11 @@ pub extern "C" fn rs_lik(ints: *const i32, nints: c_int, bases: *const u8, quals
         Ok(Err(e)) => { eprintln!("scantk rs_lik: {}", e); -2 }
         Err(_) => { eprintln!("scantk rs_lik: panic"); -2 }
     }
+}
+
+/// Calls, read-haplotype pairs and matrix cells through likelihoods() (SCANTK_RS_TIMES).
+pub static STATS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+pub fn stats_string() -> String {
+    use std::sync::atomic::Ordering::Relaxed;
+    format!("SCANTK_RS_LIK calls {} pairs {} cells {}", STATS[0].load(Relaxed), STATS[1].load(Relaxed), STATS[2].load(Relaxed))
 }

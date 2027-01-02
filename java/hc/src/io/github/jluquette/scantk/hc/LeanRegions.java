@@ -68,8 +68,7 @@ final class LeanRegions implements Iterator<AssemblyRegion> {
                 r.add(reads.get(i));
             }
             lastLow = x[7] >= 0 ? new java.util.ArrayList<>(reads.subList(nHi, reads.size())) : null;
-            if (ScantkRustFinalize.MODE != 0
-                    && !org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkPairs.ON) {
+            if (ScantkRustFinalize.MODE != 0) {   // (ScantkPairs copies the raw reads first: ScantkLowMq.begin)
                 lastFinal = rr.leanFinal();
             }
         } else {

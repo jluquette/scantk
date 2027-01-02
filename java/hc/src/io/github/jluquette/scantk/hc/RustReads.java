@@ -40,8 +40,12 @@ public final class RustReads implements ReadsDataSource {
     private static native byte[] nLeanTrim(long h, long token, int start, int end);
     private static native void nSetSamples(long h, byte[] ids, int[] idx);
     private static native int[] nLeanGeno(long h, long token, int start, int end, int minMq);
+    private static native int[] nLeanRegion(long h, long token, int[] ints, byte[] bytes);
     private static native long[] nReach(long h, boolean set, long a, long b);
     private static native void nSetRcConsts(long h, double[] d, int[] b, byte[] t);
+    private static native int nSetDbsnp(long h, String path);
+    private static native void nSetFlow(long h, int[] ints, String alleles);
+    private static native byte[] nFlow(long h, long token);
     private static native int nLikInit(int[] ints, byte[] cache);
     private static native int nLik(int[] ints, byte[] bases, byte[] quals, byte[] bi, byte[] bd, int[] hlens, byte[] haps,
                                    double[] out, byte[] qualsOut);
@@ -61,6 +65,12 @@ public final class RustReads implements ReadsDataSource {
 
     private static native int[] nTrim(int[] ints, byte[] bytes);
     private static native int[] nSites(int[] ints, byte[] bytes);
+    private static native int[] nGls(int[] ints, byte[] bytes);
+
+    /** Stage 4d (ii)-(iii): per-site, per-sample reads kept and PLs (rust/hc/src/geno.rs). */
+    public static int[] gls(final int[] ints, final byte[] bytes) {
+        return nGls(ints, bytes);
+    }
 
     /** Stage 4d (i): merged alleles and allele -> haplotype maps per event start (rust/hc/src/geno.rs). */
     public static int[] sites(final int[] ints, final byte[] bytes) {
@@ -309,6 +319,11 @@ public final class RustReads implements ReadsDataSource {
         return nLeanGeno(h(), token, start, end, minMq);
     }
 
+    /** Stage 4d (vi): the genotyping engine on Rust's own reads (rs_lean_region in rust/hc/src/source.rs). */
+    public synchronized int[] leanRegion(final long token, final int[] ints, final byte[] bytes) {
+        return nLeanRegion(h(), token, ints, bytes);
+    }
+
     /** rs_lean_final's result: the finalized reads and the token rs_lean_trim needs. */
     public static final class Final {
         public final List<GATKRead> reads;
@@ -391,6 +406,29 @@ public final class RustReads implements ReadsDataSource {
 
     /** Piece E checks: regions compared (all equal, or the run stops). */
     public static final java.util.concurrent.atomic.AtomicLong REGIONS = new java.util.concurrent.atomic.AtomicLong();
+
+    /** 4g (ii): the settings of Rust's own active-region flow (rust/hc/src/source.rs rs_set_flow). */
+    public synchronized void setFlow(final int[] ints, final String alleles) {
+        if (handle == 0) {
+            throw new IllegalStateException("scantk.rustReads: setFlow after close");
+        }
+        nSetFlow(h(), ints, alleles);
+    }
+
+    /** 4g (ii): the last active region through Rust's own flow, as VCF text; null where Java's path is needed. */
+    public synchronized byte[] flow(final long token) {
+        return nFlow(h(), token);
+    }
+
+    /** 4e: the --dbsnp VCF, for rsIDs on Rust's variant records (rust/hc/src/dbsnp.rs). */
+    public synchronized void setDbsnp(final String path) {
+        if (handle == 0) {
+            throw new IllegalStateException("scantk.rustReads: setDbsnp after close");
+        }
+        if (nSetDbsnp(h(), path) != 0) {
+            throw new IllegalStateException("scantk.rustReads: cannot open the dbSNP VCF " + path);
+        }
+    }
 
     /** Piece D: the reference model's constants (see rust/hc/src/source.rs rs_set_rc_consts). */
     public synchronized void setRcConsts(final double[] d, final int[] b, final byte[] t) {

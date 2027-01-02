@@ -903,6 +903,10 @@ public class HaplotypeCallerEngine implements AssemblyRegionEvaluator {
 
         // evaluate each sample's reads against all haplotypes
         final Map<String,List<GATKRead>> reads = AssemblyBasedCallerUtils.splitReadsBySample(samplesList, readsHeader, regionForGenotyping.getReads());
+        if (ScantkRustGeno.REGION_CHECK) {   // SCANTK stage 4d (vi): Rust holds its own genotyping reads
+            ScantkRustGeno.regionReads(region, regionForGenotyping, samplesList, readsHeader, hcArgs.mappingQualityThreshold,
+                    hcArgs.keepRG != null);
+        }
         if (ScantkRustGeno.READS_CHECK) {   // SCANTK stage 4c (docs/notes/rust-hc.md)
             ScantkRustGeno.checkGenoReads(region, regionForGenotyping, readStubs, filteredReads, reads, samplesList, readsHeader,
                     hcArgs.mappingQualityThreshold, hcArgs.keepRG != null);

@@ -199,6 +199,8 @@ pub fn assemble(reads: &[Read], refb: &[u8], p: &Params, tr: &mut Trace) -> Resu
 // ---- FFI (c/hc/shim.c: RustReads.nAsmInit / nAsm) ----
 
 static PARAMS: std::sync::OnceLock<Params> = std::sync::OnceLock::new();
+/// 4g (ii): the assembler's settings (rs_asm_init), if set.
+pub fn params() -> Option<&'static Params> { PARAMS.get() }
 
 thread_local! {
     static OUT: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -212,6 +214,7 @@ thread_local! {
 pub extern "C" fn rs_asm_init(ints: *const i32, n: i32, log10: *const f64, nlog: i32) -> i32 {
     let v = unsafe { std::slice::from_raw_parts(ints, n as usize) };
     if v.len() < 20 || v.len() != 20 + v[19] as usize { return -1; }
+    crate::rec::record("asm", &[&crate::rec::i32s(v), &crate::rec::f64s(unsafe { std::slice::from_raw_parts(log10, nlog as usize) })]);
     let mut ks: Vec<usize> = v[20..].iter().map(|&x| x as usize).collect();
     ks.sort();
     let p = Params {
@@ -261,6 +264,7 @@ pub extern "C" fn rs_asm(refb: *const u8, nref: i32, bases: *const u8, quals: *c
     }
     let mut tr = Trace { on: trace != 0, dumps: Vec::new() };
     let t0 = Instant::now();
+    if std::env::var_os("SCANTK_FLOW_DEBUG").is_some() { eprintln!("ASMDBG java {}", digest(&reads, refb)); }
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| assemble(&reads, refb, p, &mut tr)));
     add_time(7, t0);
     OUT.with(|o| {
@@ -290,4 +294,14 @@ pub extern "C" fn rs_asm(refb: *const u8, nref: i32, bases: *const u8, quals: *c
         unsafe { *out = o.as_ptr(); }
         res
     })
+}
+
+/// Debug digest of an assembly input: read count and, per read, length, sample and a base/qual checksum.
+pub fn digest(reads: &[Read], refb: &[u8]) -> String {
+    let mut o = format!("ref={} n={}", refb.len(), reads.len());
+    for r in reads {
+        let h = r.bases.iter().chain(r.quals.iter()).fold(1469598103u64, |h, &b| (h ^ b as u64).wrapping_mul(1099511628211));
+        o.push_str(&format!(" {}:{}:{:x}", r.bases.len(), r.sample, h & 0xffff));
+    }
+    o
 }

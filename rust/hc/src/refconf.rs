@@ -26,6 +26,8 @@ pub struct RcConsts {
     pub read_length_threshold: i64,   // HaplotypeCallerEngine.READ_LENGTH_FILTER_THRESHOLD (10)
     pub correct_overlap: bool,    // !--do-not-correct-overlapping-base-qualities
     pub intersect: Vec<u8>,       // Nucleotide.intersect(a, b) as 256 x 256
+    pub pairs: bool,              // --count-pairs-once (ScantkPairs.ON)
+    pub low_mmq: i32,             // 4g: the AD_MMQn/DP_MMQn key's n (-1: no lower-MAPQ branch)
 }
 
 fn consumes_ref(op: u8) -> bool { matches!(op, M | D | N | EQ | X) }
@@ -107,6 +109,14 @@ impl WRead {
         s
     }
     /// ReadUtils.emptyRead
+    /// The read realigned (AlignmentUtils.createReadAlignedToRef's copy): new start and CIGAR (BAM codes).
+    pub fn realigned(&self, start: i64, cigar: Vec<(u8, u32)>) -> WRead {
+        let mut w = self.clone();
+        w.start = start;
+        w.cigar = cigar;
+        w.indel_cache = None;
+        w
+    }
     fn empty(self) -> WRead {
         let mut e = self;
         e.unmapped = true;
@@ -372,7 +382,7 @@ fn hard_clip_adaptor(r: WRead) -> Result<WRead, String> {
 }
 
 /// ReadCoordinateComparator (one contig; the reads are mapped)
-fn compare(a: &WRead, b: &WRead) -> Ordering {
+pub fn compare(a: &WRead, b: &WRead) -> Ordering {
     let c = a.tid.cmp(&b.tid).then(a.gstart().cmp(&b.gstart()));
     if c != Ordering::Equal { return c; }
     if a.reverse() != b.reverse() { return if a.reverse() { Ordering::Greater } else { Ordering::Less }; }
@@ -714,6 +724,105 @@ pub fn ref_confidence(reads: &mut [WRead], span_s: i64, span_e: i64, pad_s: i64,
         out.push(rec);
     }
     Ok(())
+}
+
+/// LocusIteratorByState's pileup elements at successive positions, as ref_confidence walks them:
+/// (read, deletion, base, base quality).
+struct Piler { window: Vec<Cur>, next: usize }
+
+impl Piler {
+    fn new() -> Piler { Piler { window: Vec::new(), next: 0 } }
+    fn at(&mut self, reads: &[WRead], p: i64, out: &mut Vec<(usize, bool, u8, u8)>) {
+        out.clear();
+        while self.next < reads.len() && reads[self.next].start <= p {
+            let cur = Cur::new(self.next, &reads[self.next]);
+            if cur.end >= p { self.window.push(cur); }
+            self.next += 1;
+        }
+        self.window.retain(|w| w.end >= p);
+        for w in self.window.iter_mut() {
+            let r = &reads[w.r];
+            if w.ref_at > p { continue; }
+            w.seek(p, &r.cigar);
+            if w.ci >= r.cigar.len() { continue; }
+            let (op, _) = r.cigar[w.ci];
+            if op == N { continue; }
+            if let Some((rev, b)) = w.adaptor {
+                if if rev { p <= b } else { p >= b } { continue; }
+            }
+            let in_el = (p - w.ref_at) as usize;
+            if op == D { out.push((w.r, true, b'D', 0)); } else {
+                out.push((w.r, false, r.bases[w.read_at + in_el], r.quals[w.read_at + in_el]));
+            }
+        }
+    }
+}
+
+/// ScantkLowMq.addRefPairs' numbers at one position: refVsAny AD of the calling-MAPQ pileup (a), of it
+/// once per pair (b), the names it holds twice (dup), and of both pileups together once per pair (bu).
+#[derive(Clone, Copy, Default)]
+pub struct PairRef { pub a: [i32; 2], pub b: [i32; 2], pub dup: i32, pub bu: [i32; 2] }
+
+/// PairRef over span for the calling-MAPQ reads and (optional) lower-MAPQ reads, each sorted as
+/// ref_confidence's; refb as ref_confidence's.
+pub fn pair_ref(high: &[WRead], low: Option<&[WRead]>, span_s: i64, span_e: i64, pad_s: i64, refb: &[u8], c: &Consts,
+                k: &RcConsts) -> Vec<PairRef> {
+    let (mut ph, mut pl) = (Piler::new(), Piler::new());
+    let (mut eh, mut el) = (Vec::new(), Vec::new());
+    let mut out = Vec::with_capacity((span_e - span_s + 1) as usize);
+    // refVsAny's AD over elements (set 0: high, 1: low) not dropped
+    let ad = |els: &[(u8, (usize, bool, u8, u8))], keep: &[bool], refb_p: u8| -> [i32; 2] {
+        let mut v = [0i32; 2];
+        for (i, (_, e)) in els.iter().enumerate() {
+            if !keep[i] { continue; }
+            let qual = if e.1 { c.del_qual } else { e.3 };
+            if qual as i8 <= k.base_qual_threshold as i8 && !e.1 { continue; }
+            if e.2 != refb_p || e.1 { v[1] += 1 } else { v[0] += 1 }
+        }
+        v
+    };
+    // ScantkPairs.oncePerPair
+    let once = |els: &[(u8, (usize, bool, u8, u8))]| -> Vec<bool> {
+        let name = |x: &(u8, (usize, bool, u8, u8))| -> &[u8] { if x.0 == 0 { &high[x.1 .0].name } else { &low.unwrap()[x.1 .0].name } };
+        let mut first: std::collections::HashMap<&[u8], usize> = std::collections::HashMap::new();
+        let mut keep = vec![true; els.len()];
+        for i in 0..els.len() {
+            let o = match first.get(name(&els[i])) { None => { first.insert(name(&els[i]), i); continue; } Some(&o) => o };
+            let (e, f) = (&els[i].1, &els[o].1);
+            let same = e.1 == f.1 && (e.1 || e.2 == f.2);
+            let (qe, qo) = (if e.1 { 0 } else { e.3 }, if f.1 { 0 } else { f.3 });
+            if qe > qo { keep[o] = false; } else if qe < qo || same { keep[i] = false; } else { keep[i] = false; keep[o] = false; }
+        }
+        keep
+    };
+    for p in span_s..=span_e {
+        let rb = refb[(p - pad_s) as usize];
+        ph.at(high, p, &mut eh);
+        let hs: Vec<(u8, (usize, bool, u8, u8))> = eh.iter().map(|&e| (0u8, e)).collect();
+        let all = vec![true; hs.len()];
+        let a = ad(&hs, &all, rb);
+        let b = ad(&hs, &once(&hs), rb);
+        let mut count: std::collections::HashMap<&[u8], i32> = std::collections::HashMap::new();
+        let mut dup = 0;
+        for x in &eh { let n = count.entry(&high[x.0].name).or_insert(0); *n += 1; if *n == 2 { dup += 1; } }
+        let mut us = hs.clone();
+        if let Some(l) = low {
+            pl.at(l, p, &mut el);
+            us.extend(el.iter().map(|&e| (1u8, e)));
+        }
+        let bu = ad(&us, &once(&us), rb);
+        out.push(PairRef { a, b, dup, bu });
+    }
+    out
+}
+
+/// ScantkLowMq.addRefPairs on a reference record: AD and DP once per pair, and the lower-MAPQ additions
+/// (AD_MMQn = AD + these) once per pair across both sets.
+pub fn apply_pairs(r: &mut RefRec, pr: &PairRef) -> [i32; 2] {
+    let nad = [0.max(r.ad[0] - (pr.a[0] - pr.b[0])), 0.max(r.ad[1] - (pr.a[1] - pr.b[1]))];
+    r.ad = nad;
+    r.dp = 0.max(r.dp - pr.dup);
+    [pr.bu[0] - pr.b[0], pr.bu[1] - pr.b[1]]
 }
 
 /// AssemblyRegion.trim(span, paddedSpan)'s reads: each hard-clipped to [pad_s, pad_e], kept when not

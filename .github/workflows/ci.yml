@@ -72,7 +72,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y -q libhts-dev samtools tabix python3-pysam liblapack-dev libblas-dev
+          sudo apt-get install -y -q libhts-dev libdeflate-dev samtools tabix python3-pysam liblapack-dev libblas-dev
           echo "HTSLIB_PREFIX=/usr" >> "$GITHUB_ENV"
 
       - name: Install htslib and samtools (macOS)

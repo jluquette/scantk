@@ -210,3 +210,15 @@ pub extern "C" fn rs_realign(ints: *const i32, nints: c_int, bytes: *const u8, n
         Err(_) => { eprintln!("scantk rs_realign: panic"); -2 }
     }
 }
+
+/// createReadAlignedToRef for one read against one haplotype (the Rust-data path, stage 4): as `realign`'s
+/// per-read step, haplotype padding included.
+pub fn realign_read(read: &[u8], rc: &Cig, hap: &Hap, ref_hap: &[u8], ref_start: i64, p: &SwParams)
+                    -> Result<Option<(i64, Cig)>, String> {
+    let mut b = Builder::new();
+    for &(op, l) in &hap.cigar { b.add(op, l)?; }
+    b.add(b'M', 1000)?;
+    let pc = b.make()?.0;
+    if hap.cigar.is_empty() || rc.is_empty() { return Err("haplotype".into()); }
+    one(read, rc, hap, &pc, ref_hap, ref_start, p)
+}

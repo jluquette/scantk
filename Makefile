@@ -68,7 +68,11 @@ R_VERSION := 4.5.3
 RMATH_PREFIX ?= build/rmath
 RMATH_LIB := $(RMATH_PREFIX)/lib/libRmath.a
 
-all: build/scantk-hc.jar $(NATIVE_LIB) build/scantk-tools $(PLUGIN) $(COLLATE)
+# The Rust scantk hc (scantk-hc-rs, bin/scantk's default hc when built): Linux x86_64 with cargo; it also
+# needs libdeflate (htslib's, under HTSLIB_PREFIX) and the JDK's libjvm. Elsewhere scantk hc runs on the JVM.
+RUST_HC := $(if $(and $(COLLATE),$(filter Linux-x86_64,$(shell uname -s)-$(shell uname -m))),build/scantk-hc-rs)
+
+all: build/scantk-hc.jar $(NATIVE_LIB) build/scantk-tools $(PLUGIN) $(COLLATE) $(RUST_HC)
 
 build/libscantkcollate.a: $(COLLATE_C_SRC) $(C_HDR) $(LIBSCANTK) $(RMATH_LIB)
 	@test -f "$(HTSLIB_PREFIX)/include/htslib/tbx.h" || { echo "htslib not found: set HTSLIB_PREFIX or put htsfile on PATH" >&2; exit 2; }

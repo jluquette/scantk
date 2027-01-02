@@ -3,6 +3,7 @@
  * Stage 1 prototype: Rust reads records with htslib, encodes them as BAM records (the bytes htsjdk's
  * BAMRecordCodec decodes) and hands a region's records to a Java static method.
  */
+#define _POSIX_C_SOURCE 200809L  /* strdup under -std=c11 */
 #include <jni.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -10,6 +11,9 @@
 #include <htslib/sam.h>
 #include <htslib/hts.h>
 #include <htslib/faidx.h>
+#include <htslib/tbx.h>
+#include <htslib/kstring.h>
+#include <htslib/bgzf.h>
 
 /* ---- reads ---- */
 
@@ -166,6 +170,72 @@ char *sk_fai_fetch(void *f, const char *contig, int64_t beg, int64_t end, int64_
 }
 void sk_free(void *p) { free(p); }
 
+/* ---- 4e: dbSNP (--dbsnp) through tabix: the text lines of the records overlapping [beg, end) (0-based) ---- */
+
+typedef struct { htsFile *fp; tbx_t *tbx; kstring_t line, out; } sk_tbx;
+
+void *sk_tbx_open(const char *path) {
+    sk_tbx *t = calloc(1, sizeof(sk_tbx));
+    if (!t) return NULL;
+    t->fp = hts_open(path, "r");
+    t->tbx = t->fp ? tbx_index_load3(path, NULL, HTS_IDX_SAVE_REMOTE) : NULL;
+    if (!t->tbx) {
+        if (t->fp) hts_close(t->fp);
+        free(t);
+        return NULL;
+    }
+    return t;
+}
+
+/* Lines joined by '\n' into *out (owned by t, valid to the next call); -1 on error, else the count. */
+int sk_tbx_fetch(void *h, const char *contig, int64_t beg, int64_t end, const char **out, size_t *len) {
+    sk_tbx *t = h;
+    t->out.l = 0;
+    *out = "";
+    *len = 0;
+    int tid = tbx_name2id(t->tbx, contig);
+    if (tid < 0) return 0;   /* a contig dbSNP lacks: no records */
+    hts_itr_t *itr = tbx_itr_queryi(t->tbx, tid, beg, end);
+    if (!itr) return -1;
+    int n = 0, r;
+    while ((r = tbx_itr_next(t->fp, t->tbx, itr, &t->line)) >= 0) {
+        if (kputsn(t->line.s, t->line.l, &t->out) < 0 || kputc('\n', &t->out) < 0) { r = -2; break; }
+        n++;
+    }
+    hts_itr_destroy(itr);
+    if (r < -1) return -1;
+    *out = t->out.s ? t->out.s : "";
+    *len = t->out.l;
+    return n;
+}
+
+/* 4g (iii): the Rust-only hc's output: a BGZF file (NULL on error), its writes (0 or -1), and the tabix index. */
+void *sk_bgzf_open(const char *path) { return bgzf_open(path, "w"); }
+int sk_bgzf_write(void *h, const char *p, size_t n) { return bgzf_write((BGZF *) h, p, n) == (ssize_t) n ? 0 : -1; }
+int sk_bgzf_close(void *h) { return bgzf_close((BGZF *) h); }
+int sk_bgzf_mt(void *h, int n) { return bgzf_mt((BGZF *) h, n, 256); }
+/* 4g (iii): flush-to-zero on the calling thread, as GKL's IntelPairHmm initNative sets it for GATK (MXCSR is
+ * per thread; the JVM hc's computations all ran with it on). */
+#if defined(__x86_64__) || defined(__i386__)
+#include <xmmintrin.h>
+void sk_set_ftz(void) { _MM_SET_FLUSH_ZERO_MODE(_MM_FLUSH_ZERO_ON); }
+int sk_get_ftz(void) { return _MM_GET_FLUSH_ZERO_MODE() == _MM_FLUSH_ZERO_ON; }
+#else
+void sk_set_ftz(void) { }
+int sk_get_ftz(void) { return -1; }
+#endif
+int sk_tbx_index_vcf(const char *path) { return tbx_index_build(path, 0, &tbx_conf_vcf); }
+
+void sk_tbx_close(void *h) {
+    sk_tbx *t = h;
+    if (!t) return;
+    tbx_destroy(t->tbx);
+    hts_close(t->fp);
+    free(t->line.s);
+    free(t->out.s);
+    free(t);
+}
+
 void sk_reads_close(sk_reads *r) {
     if (!r) return;
     free(r->batch);
@@ -274,9 +344,15 @@ extern void rs_set_samples(rs_source *s, const uint8_t *ids, size_t nids, const 
 extern int rs_lean_geno(rs_source *s, int64_t token, int64_t pad_s, int64_t pad_e, int min_mq, const int32_t **out);
 extern void rs_reach(rs_source *s, int set, int64_t a, int64_t b, int64_t *out);
 extern void rs_set_rc_consts(rs_source *s, const double *d, int nd, const int *b, const uint8_t *t);
+extern int rs_set_dbsnp(rs_source *s, const char *path);
+extern int rs_set_flow(rs_source *s, const int *ints, int n, const char *alleles);
+extern int rs_flow(rs_source *s, int64_t token, const uint8_t **out, size_t *len);
 extern int rs_lik_init(const int32_t *ints, const uint8_t *cache, int ncache);
 extern int rs_events(const int32_t *ints, int nints, const uint8_t *bytes, int nbytes, const int32_t **out, size_t *len);
 extern int rs_trim(const int32_t *ints, int nints, const uint8_t *bytes, int nbytes, const int32_t **out, size_t *len);
+extern int rs_gls(const int32_t *ints, int nints, const uint8_t *bytes, int nbytes, const int32_t **out, size_t *len);
+extern int rs_lean_region(rs_source *s, int64_t token, const int32_t *ints, int nints, const uint8_t *bytes, int nbytes,
+                          const int32_t **out, size_t *len);
 extern int rs_sites(const int32_t *ints, int nints, const uint8_t *bytes, int nbytes, const int32_t **out, size_t *len);
 extern int rs_realign(const int32_t *ints, int nints, const uint8_t *bytes, int nbytes, const int32_t **out, size_t *len);
 extern int rs_lik(const int32_t *ints, int nints, const uint8_t *bases, const uint8_t *quals, int nb, const uint8_t *bi,
@@ -475,6 +551,44 @@ static jbyteArray JNICALL rr_lean_final(JNIEnv *env, jclass c, jlong h) {
     return a;
 }
 
+/* 4g (ii): the flow's settings (39 ints) and --alleles VCF path ("" none); 0 or throws. */
+static void JNICALL rr_set_flow(JNIEnv *env, jclass c, jlong h, jintArray ints, jstring alleles) {
+    (void) c;
+    rs_source *r = (rs_source *) (intptr_t) h;
+    jsize n = (*env)->GetArrayLength(env, ints);
+    jint *v = (*env)->GetIntArrayElements(env, ints, NULL);
+    int b[64];
+    if (n > 64) n = 64;
+    for (int i = 0; i < n; i++) b[i] = v[i];
+    (*env)->ReleaseIntArrayElements(env, ints, v, JNI_ABORT);
+    const char *p = (*env)->GetStringUTFChars(env, alleles, NULL);
+    if (!p) return;
+    int x = rs_set_flow(r, b, (int) n, p);
+    (*env)->ReleaseStringUTFChars(env, alleles, p);
+    if (x != 0) {
+        const char *e = rs_error(r);
+        throw_ise(env, e ? e : "rs_set_flow failed");
+    }
+}
+
+/* 4g (ii): the last active region's VCF text from Rust's own flow; null: Java's path. */
+static jbyteArray JNICALL rr_flow(JNIEnv *env, jclass c, jlong h, jlong token) {
+    (void) c;
+    rs_source *r = (rs_source *) (intptr_t) h;
+    const uint8_t *p;
+    size_t len;
+    int n = rs_flow(r, token, &p, &len);
+    if (n == 1) return NULL;
+    if (n < 0) {
+        const char *e = rs_error(r);
+        throw_ise(env, e ? e : "rs_flow failed");
+        return NULL;
+    }
+    jbyteArray a = (*env)->NewByteArray(env, (jsize) len);
+    if (a && len) (*env)->SetByteArrayRegion(env, a, 0, (jsize) len, (const jbyte *) p);
+    return a;
+}
+
 /* Lean mode: trimmed reads of rs_lean_final's reads (BAM-encoded); null: another token, trim in Java. */
 static jbyteArray JNICALL rr_lean_trim(JNIEnv *env, jclass c, jlong h, jlong token, jint ps, jint pe) {
     (void) c;
@@ -521,6 +635,28 @@ static jintArray JNICALL rr_lean_geno(JNIEnv *env, jclass c, jlong h, jlong toke
     return a;
 }
 
+/* Stage 4d (vi): the genotyping engine on Rust's own reads (rs_lean_region). */
+static jintArray JNICALL rr_lean_region(JNIEnv *env, jclass c, jlong h, jlong token, jintArray ints, jbyteArray bytes) {
+    (void) c;
+    rs_source *r = (rs_source *) (intptr_t) h;
+    jsize ni = (*env)->GetArrayLength(env, ints), nb = (*env)->GetArrayLength(env, bytes);
+    jint *iv = (*env)->GetIntArrayElements(env, ints, NULL);
+    jbyte *bv = (*env)->GetByteArrayElements(env, bytes, NULL);
+    const int32_t *p = NULL;
+    size_t len = 0;
+    int n = rs_lean_region(r, token, (const int32_t *) iv, ni, (const uint8_t *) bv, nb, &p, &len);
+    (*env)->ReleaseByteArrayElements(env, bytes, bv, JNI_ABORT);
+    (*env)->ReleaseIntArrayElements(env, ints, iv, JNI_ABORT);
+    if (n != 0) {
+        const char *e = rs_error(r);
+        throw_ise(env, e ? e : "rs_lean_region failed");
+        return NULL;
+    }
+    jintArray a = (*env)->NewIntArray(env, (jsize) len);
+    if (a && len) (*env)->SetIntArrayRegion(env, a, 0, (jsize) len, (const jint *) p);
+    return a;
+}
+
 /* Unit cut bookkeeping: set (a, b) or get [reach, next reach]. */
 static jlongArray JNICALL rr_reach(JNIEnv *env, jclass c, jlong h, jboolean set, jlong a, jlong b) {
     (void) c;
@@ -531,23 +667,33 @@ static jlongArray JNICALL rr_reach(JNIEnv *env, jclass c, jlong h, jboolean set,
     return x;
 }
 
-/* Piece D constants: d = indel GL vectors, b = 8 ints, t = 65536 intersect flags (see source.rs). */
+/* Piece D constants: d = indel GL vectors, b = 10 ints, t = 65536 intersect flags (see source.rs). */
 static void JNICALL rr_set_rc_consts(JNIEnv *env, jclass c, jlong h, jdoubleArray d, jintArray b, jbyteArray t) {
     (void) c;
     jsize nd = (*env)->GetArrayLength(env, d);
-    if ((*env)->GetArrayLength(env, b) != 8 || (*env)->GetArrayLength(env, t) != 65536) {
+    if ((*env)->GetArrayLength(env, b) != 10 || (*env)->GetArrayLength(env, t) != 65536) {
         throw_ise(env, "rs_set_rc_consts: bad array sizes");
         return;
     }
     jdouble *dv = (*env)->GetDoubleArrayElements(env, d, NULL);
     jint *bv = (*env)->GetIntArrayElements(env, b, NULL);
     jbyte *tv = (*env)->GetByteArrayElements(env, t, NULL);
-    int bi[8];
-    for (int i = 0; i < 8; i++) bi[i] = bv[i];
+    int bi[10];
+    for (int i = 0; i < 10; i++) bi[i] = bv[i];
     rs_set_rc_consts((rs_source *) (intptr_t) h, dv, nd, bi, (const uint8_t *) tv);
     (*env)->ReleaseDoubleArrayElements(env, d, dv, JNI_ABORT);
     (*env)->ReleaseIntArrayElements(env, b, bv, JNI_ABORT);
     (*env)->ReleaseByteArrayElements(env, t, tv, JNI_ABORT);
+}
+
+/* 4e: the --dbsnp VCF (bgzipped, tabix-indexed), for rsIDs on Rust's variant records; 0 or -1. */
+static jint JNICALL rr_set_dbsnp(JNIEnv *env, jclass c, jlong h, jstring path) {
+    (void) c;
+    const char *p = (*env)->GetStringUTFChars(env, path, NULL);
+    if (!p) return -1;
+    int r = rs_set_dbsnp((rs_source *) (intptr_t) h, p);
+    (*env)->ReleaseStringUTFChars(env, path, p);
+    return r;
 }
 
 /* Piece D: an inactive region's reference records (9 ints per span position into out); 0 or <0. */
@@ -701,6 +847,12 @@ static jintArray JNICALL rr_events(JNIEnv *env, jclass c, jintArray ints, jbyteA
     return ib_call(env, ints, bytes, rs_events, "rs_events failed (see stderr)");
 }
 
+/* Stage 4d (ii)-(iii): per-site PLs. */
+static jintArray JNICALL rr_gls(JNIEnv *env, jclass c, jintArray ints, jbyteArray bytes) {
+    (void) c;
+    return ib_call(env, ints, bytes, rs_gls, "rs_gls failed (see stderr)");
+}
+
 /* Stage 4d (i): merged alleles and allele -> haplotype maps. */
 static jintArray JNICALL rr_sites(JNIEnv *env, jclass c, jintArray ints, jbyteArray bytes) {
     (void) c;
@@ -785,8 +937,12 @@ int sk_jvm_register_reads(void) {
         {"nLeanTrim", "(JJII)[B", (void *) rr_lean_trim},
         {"nSetSamples", "(J[B[I)V", (void *) rr_set_samples},
         {"nLeanGeno", "(JJIII)[I", (void *) rr_lean_geno},
+        {"nLeanRegion", "(JJ[I[B)[I", (void *) rr_lean_region},
         {"nReach", "(JZJJ)[J", (void *) rr_reach},
         {"nSetRcConsts", "(J[D[I[B)V", (void *) rr_set_rc_consts},
+        {"nSetDbsnp", "(JLjava/lang/String;)I", (void *) rr_set_dbsnp},
+        {"nSetFlow", "(J[ILjava/lang/String;)V", (void *) rr_set_flow},
+        {"nFlow", "(JJ)[B", (void *) rr_flow},
         {"nRefConf", "(J[I[IIIII[B[I)I", (void *) rr_refconf},
         {"nRefConfGiven", "(J[I[I[B[BIII[B[I)I", (void *) rr_refconf_given},
         {"nClose", "(J)V", (void *) rr_close},
@@ -796,6 +952,7 @@ int sk_jvm_register_reads(void) {
         {"nEvents", "([I[B)[I", (void *) rr_events},
         {"nTrim", "([I[B)[I", (void *) rr_trim},
         {"nSites", "([I[B)[I", (void *) rr_sites},
+        {"nGls", "([I[B)[I", (void *) rr_gls},
         {"nAsmInit", "([I[D)I", (void *) rr_asm_init},
         {"nAsm", "([B[B[B[I[IZ)[B", (void *) rr_asm},
     };
@@ -831,4 +988,76 @@ int sk_jvm_run_main(const char *mainclass, const char **args, int nargs) {
 void sk_jvm_destroy(void) {
     (*jvm)->DetachCurrentThread(jvm);
     (*jvm)->DestroyJavaVM(jvm);
+}
+
+/* Tabix index built while writing (scantk-hc-rs hc): the workers parse their own lines (hcmain.rs
+ * parse_line: tabix's VCF rule), the writer pushes every record with the virtual offset a reader would see
+ * after it, and sk_tbx_idx_save finishes and saves the index as tbx_index_build does (same meta:
+ * tbx_conf_vcf + names; little-endian hosts, as tbx_set_meta writes there). */
+uint64_t sk_bgzf_tell(void *h) { return bgzf_tell((BGZF *) h); }
+void *sk_tbx_idx_new(uint64_t off0) { return hts_idx_init(0, HTS_FMT_TBI, off0, 14, 5); }
+int sk_tbx_idx_push(void *idx, int tid, int64_t beg, int64_t end, uint64_t off) {
+    return hts_idx_push((hts_idx_t *) idx, tid, beg, end, off, 1);
+}
+/* names: the contigs in tid order, each NUL-terminated (l_nm bytes in all) */
+int sk_tbx_idx_save(void *h, uint64_t final_off, const char *names, int l_nm, const char *path) {
+    hts_idx_t *idx = h;
+    int ret = -1;
+    if (hts_idx_finish(idx, final_off) == 0) {
+        uint32_t x[7];
+        uint8_t *meta = malloc(28 + (size_t) l_nm);
+        if (meta) {
+            memcpy(x, &tbx_conf_vcf, 24);
+            x[6] = (uint32_t) l_nm;
+            memcpy(meta, x, 28);
+            memcpy(meta + 28, names, (size_t) l_nm);
+            if (hts_idx_set_meta(idx, 28 + l_nm, meta, 0) == 0)
+                ret = hts_idx_save_as(idx, path, NULL, HTS_FMT_TBI);
+            else
+                free(meta);
+        }
+    }
+    hts_idx_destroy(idx);
+    return ret;
+}
+
+/* htslib 1.25's bgzf_compress (libdeflate build) at the default level (-1 -> 6 -> libdeflate 7), the same
+ * bytes, but with one compressor per thread: htslib allocates and frees one per block, and the churn of
+ * that large allocation (malloc trimming and re-faulting it) cost more system time than the compression.
+ * The compressor is freed when its thread exits. */
+#include <libdeflate.h>
+#include <pthread.h>
+static pthread_key_t sk_z_key;
+static pthread_once_t sk_z_once = PTHREAD_ONCE_INIT;
+static void sk_z_free(void *z) { libdeflate_free_compressor(z); }
+static void sk_z_init(void) { pthread_key_create(&sk_z_key, sk_z_free); }
+int sk_bgzf_compress(void *_dst, size_t *dlen, const void *src, size_t slen) {
+    uint8_t *dst = _dst;
+    if (slen == 0) {
+        if (*dlen < 28) return -1;
+        memcpy(dst, "\037\213\010\4\0\0\0\0\0\377\6\0\102\103\2\0\033\0\3\0\0\0\0\0\0\0\0\0", 28);
+        *dlen = 28;
+        return 0;
+    }
+    pthread_once(&sk_z_once, sk_z_init);
+    struct libdeflate_compressor *z = pthread_getspecific(sk_z_key);
+    if (!z) {
+        if (!(z = libdeflate_alloc_compressor(7))) return -1;
+        pthread_setspecific(sk_z_key, z);
+    }
+    if (*dlen < 18 + 8) return -1;
+    size_t clen = libdeflate_deflate_compress(z, src, slen, dst + 18, *dlen - 18 - 8);
+    if (clen == 0) return -1;
+    size_t n = clen + 18 + 8;
+    *dlen = n;
+    memcpy(dst, "\037\213\010\4\0\0\0\0\0\377\6\0\102\103\2\0", 16);
+    dst[16] = (uint8_t) ((n - 1) & 0xff);
+    dst[17] = (uint8_t) (((n - 1) >> 8) & 0xff);
+    uint32_t crc = libdeflate_crc32(0, src, slen);
+    uint32_t len = (uint32_t) slen;
+    for (int i = 0; i < 4; i++) {
+        dst[n - 8 + i] = (uint8_t) (crc >> (8 * i));
+        dst[n - 4 + i] = (uint8_t) (len >> (8 * i));
+    }
+    return 0;
 }

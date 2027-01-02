@@ -125,6 +125,19 @@ run_java() {  # run_java <main class> <tool> args...
     # shellcheck disable=SC2086
     # SCANTK_RUST_READS=1 (tests only, docs/notes/rust-hc.md piece A): the Rust launcher, whose JVM reads
     # the hc's input through htslib.
+    # The hc runs without a JVM by default (scantk-hc-rs hc, docs/notes/rust-hc.md 4g (iii): one sample,
+    # -L (GATK forms incl. BED, interval_list, .list), --i-reads-output, --mmq-output; JVM options are not
+    # used). make builds it on Linux x86_64 with cargo; where it is not built, the Java hc runs (same
+    # output). SCANTK_RUST_HC=0 (tests only, e.g. the E-series test options) runs the Java hc;
+    # SCANTK_RUST_HC=1 requires the Rust one; SCANTK_RUST_READS=1 (a JVM test mode, below) implies =0.
+    if [ "$tool" = ScantkHC ] && [ "${SCANTK_RUST_HC:-}" = 1 ] && [ ! -x "$ROOT/build/scantk-hc-rs" ]; then
+        die "SCANTK_RUST_HC=1: build/scantk-hc-rs not built (make build/scantk-hc-rs)"
+    fi
+    if [ "$tool" = ScantkHC ] && [ "${SCANTK_RUST_HC:-}" != 0 ] && [ "${SCANTK_RUST_READS:-}" != 1 ] && [ -x "$ROOT/build/scantk-hc-rs" ]; then
+        shift
+        trace "scantk-hc-rs hc $(q "$@")"
+        exec "$ROOT/build/scantk-hc-rs" hc "$@"
+    fi
     local launch=("${JAVA:-java}")
     if [ "${SCANTK_RUST_READS:-}" = 1 ] && [ "$tool" = ScantkHC ]; then
         [ -x "$ROOT/build/scantk-hc-rs" ] || die "SCANTK_RUST_READS=1: build/scantk-hc-rs not built (make build/scantk-hc-rs)"

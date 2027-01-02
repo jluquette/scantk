@@ -1,4 +1,4 @@
-// Links the C side (build/libscantkhcrs.a, from the Makefile), htslib and the JVM (libjvm).
+// Links the C side (build/libscantkhcrs.a, from the Makefile), htslib, libdeflate and the JVM (libjvm).
 fn main() {
     let clib = std::env::var("SCANTK_C_LIB_DIR").expect("SCANTK_C_LIB_DIR: run through the Makefile");
     let hts = std::env::var("HTSLIB_PREFIX").expect("HTSLIB_PREFIX: run through the Makefile");
@@ -7,6 +7,7 @@ fn main() {
     println!("cargo:rustc-link-lib=static=scantkhcrs");
     println!("cargo:rustc-link-search=native={}/lib", hts);
     println!("cargo:rustc-link-lib=dylib=hts");
+    println!("cargo:rustc-link-lib=dylib=deflate");   // sk_bgzf_compress (htslib's own libdeflate)
     println!("cargo:rustc-link-arg=-Wl,-rpath,{}/lib", hts);
     println!("cargo:rustc-link-search=native={}/lib/server", java);
     println!("cargo:rustc-link-lib=dylib=jvm");

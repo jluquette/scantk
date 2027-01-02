@@ -189,6 +189,25 @@ public class HaplotypeCallerGenotypingEngine extends GenotypingEngine<StandardCa
         // SCANTK stage 4d (i): Rust's merged alleles and allele maps against GATK's (-Dscantk.rustSites=check)
         final ScantkRustGeno.Sites scantkSites = ScantkRustGeno.SITES_CHECK && hcArgs.disableSpanningEventGenotyping == false
                 ? ScantkRustGeno.sitesBegin(haplotypes, ref, refLoc, activeRegionWindow, maxMnpDistance) : null;
+        // SCANTK stage 4d (ii)-(iii): Rust's per-site PLs against GATK's (-Dscantk.rustGls=check)
+        // SCANTK stage 4d (iv): Rust's calculateGenotypes against GATK's (-Dscantk.rustCall=check; PLs checked too)
+        final boolean scantkRegion = ScantkRustGeno.REGION_CHECK && !hcArgs.filterAlleles && !hcArgs.stepwiseFiltering
+                && !hcArgs.pileupDetectionArgs.generatePDHaplotypes && ScantkRustLik.MODE != 0 && dragstrParams == null
+                && hcArgs.likelihoodArgs.likelihoodEngineImplementation == ReadLikelihoodCalculationEngine.Implementation.PairHMM;
+        final ScantkRustGeno.Gls scantkGls = (ScantkRustGeno.GLS_CHECK || ScantkRustGeno.CALL_CHECK || scantkRegion) && !hcArgs.disableSpanningEventGenotyping
+                && !configuration.isSampleContaminationPresent() && !hcArgs.applyBQD && !hcArgs.applyFRD && ploidy == 2
+                ? ScantkRustGeno.glsBegin(haplotypes, readLikelihoods, ref, refLoc, activeRegionWindow, maxMnpDistance,
+                        hcArgs.informativeReadOverlapMargin,
+                        header.getSequenceDictionary().getSequence(activeRegionWindow.getContig()).getSequenceLength(),
+                        emitReferenceConfidence,
+                        (ScantkRustGeno.CALL_CHECK || scantkRegion) && !configuration.genotypeArgs.usePosteriorProbabilitiesToCalculateQual
+                                && configuration.genotypeArgs.samplePloidy == 2
+                                ? new ScantkRustGeno.CallArgs(header.getSequenceDictionary().getSequenceIndex(activeRegionWindow.getContig()),
+                                        configuration, referenceConfidenceMode != ReferenceConfidenceMode.NONE, givenAlleles) : null,
+                        scantkRegion ? ScantkRustGeno.regionHeader(AssemblyBasedCallerUtils.getGlobalMismatchingRateFromArgs(hcArgs.likelihoodArgs),
+                                !hcArgs.likelihoodArgs.disableSymmetricallyNormalizeAllelesToReference, hcArgs.likelihoodArgs.expectedErrorRatePerBase,
+                                hcArgs.likelihoodArgs.enableDynamicReadDisqualification, hcArgs.getReadToHaplotypeSWParameters(),
+                                scantk, haplotypes) : null) : null;
 
         for( final int loc : eventStarts ) {
             if( loc < activeRegionWindow.getStart() || loc > activeRegionWindow.getEnd() ) {
@@ -289,9 +308,15 @@ public class HaplotypeCallerGenotypingEngine extends GenotypingEngine<StandardCa
             }
 
             final GenotypesContext genotypes = calculateGLsForThisEvent(readAlleleLikelihoods, mergedVC, noCallAlleles, ref, loc - refLoc.getStart(), dragstrs);
+            if (scantkGls != null) {
+                ScantkRustGeno.glsSite(scantkGls, loc, readAlleleLikelihoods, genotypes);
+            }
             final GenotypePriorCalculator gpc = resolveGenotypePriorCalculator(dragstrs, loc - refLoc.getStart() + 1, snpHeterozygosity, indelHeterozygosity);
             // SCANTK: with combine --panel-sample, the run samples alone decide the call (ScantkPanel; unchanged when unset)
             final VariantContext call = ScantkPanel.call(mergedVC, genotypes, gpc, vc -> calculateGenotypes(vc, gpc, givenAlleles));
+            if (scantkGls != null) {
+                ScantkRustGeno.callSite(scantkGls, loc, mergedVC, call);
+            }
             if( call != null ) {
                 readAlleleLikelihoods = prepareReadAlleleLikelihoodsForAnnotation(readLikelihoods, perSampleFilteredReadList,
                         emitReferenceConfidence, alleleMapper, readAlleleLikelihoods, call, variantCallingRelevantOverlap);
@@ -303,6 +328,9 @@ public class HaplotypeCallerGenotypingEngine extends GenotypingEngine<StandardCa
                 // SCANTK: lower-MAPQ reads scored against the same haplotypes (AD_MMQn/DP_MMQn)
                 annotatedCall = ScantkLowMq.annotateCall(scantk, annotatedCall, call, alleleMapper, variantCallingRelevantOverlap,
                         readQualifiesForGenotypingPredicate, emitReferenceConfidence, haplotypes, refLoc, activeRegionWindow);
+                if (scantkGls != null) {
+                    ScantkRustGeno.annotSite(scantkGls, loc, annotatedCall, readAlleleLikelihoods);   // SCANTK 4e/4f
+                }
 
                 if (suspiciousLocations.contains(loc)){
                     annotatedCall.getCommonInfo().putAttribute(GATKVCFConstants.POSSIBLE_FP_ADJACENT_TP_KEY, true);
@@ -326,7 +354,13 @@ public class HaplotypeCallerGenotypingEngine extends GenotypingEngine<StandardCa
         if (scantkSites != null) {
             ScantkRustGeno.sitesEnd(scantkSites);
         }
+        if (scantkGls != null) {
+            ScantkRustGeno.G_REGIONS.incrementAndGet();
+        }
         final List<VariantContext> phasedCalls = doPhysicalPhasing ? AssemblyBasedCallerUtils.phaseCalls(returnCalls, calledHaplotypes) : returnCalls;
+        if (scantkGls != null && doPhysicalPhasing && !scantkGls.error) {
+            ScantkRustGeno.phaseCheck(scantkGls, phasedCalls);   // SCANTK 4d (v)
+        }
         return new CalledHaplotypes(phasedCalls, calledHaplotypes);
     }
 
@@ -648,6 +682,14 @@ public class HaplotypeCallerGenotypingEngine extends GenotypingEngine<StandardCa
         // Skim the filtered map based on the location so that we do not add filtered read that are going to be removed
         // right after a few lines of code below.
         final Map<String, List<GATKRead>> overlappingFilteredReads = overlappingFilteredReads(perSampleFilteredReadList, relevantReadsOverlap);
+        if (Boolean.getBoolean("scantk.rustAnnotDebug")) {   // SCANTK 4e debug
+            for (final Map.Entry<String, List<GATKRead>> e : perSampleFilteredReadList.entrySet()) {
+                for (final GATKRead r : e.getValue()) {
+                    System.err.println("scantk.rustAnnot java-filtered " + call.getStart() + " " + r.getName() + " " + r.getStart() + "-" + r.getEnd()
+                            + " " + r.getCigar() + " overlaps=" + r.overlaps(relevantReadsOverlap) + " " + relevantReadsOverlap);
+                }
+            }
+        }
 
         readAlleleLikelihoodsForAnnotations.addEvidence(overlappingFilteredReads,0);
 
