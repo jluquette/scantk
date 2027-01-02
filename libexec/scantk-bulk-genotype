@@ -11,6 +11,8 @@
 #      --bulk forces them into each cell's calling.
 # pack adds these files to the bulk's CREV as bulk/CHROM.genotyped.vcf.gz and bulk/CHROM.forced.vcf.gz
 # and removes them. (Until 2026-12-30 this was scantk bulk, a separate command after pack.)
+# With build/scantk-hc-rs (Linux x86-64), step 1 and 2 are scantk-hc-rs genotype-gvcfs (GenotypeGVCFs ported to Rust,
+# identical records); SCANTK_BULK_GENOTYPER=gatk (tests) or a build without it runs GATK and bcftools.
 # pack starts one per chromosome as its joined GVCF is ready. Up to JOBS chromosomes at once (default 1). Logs: PREFIX.CHROM.genotype.log (kept only on failure).
 set -euo pipefail
 
@@ -36,13 +38,25 @@ while [ $# -gt 0 ]; do
     esac
 done
 [ -n "$REF" ] && [ -n "$PREFIX" ] && [ ${#SPECS[@]} -gt 0 ] || die "scantk-bulk-genotype needs -R, -o and CHROM=GVCF"
-for t in bcftools tabix; do command -v $t > /dev/null || die "$t not found on PATH (needed to genotype the bulk)"; done
+RS=$(dirname "$0")/../build/scantk-hc-rs
+if [ ! -x "$RS" ] || [ "${SCANTK_BULK_GENOTYPER:-}" = gatk ]; then
+    for t in bcftools tabix; do command -v $t > /dev/null || die "$t not found on PATH (needed to genotype the bulk)"; done
+fi
 
 one() {   # one CHROM=GVCF[,GVCF...]
     local chrom=${1%%=*} g=${1#*=} log
     local p=$PREFIX.$chrom
     log=$p.genotype.log
     : > "$log"
+    if [ -x "$RS" ] && [ "${SCANTK_BULK_GENOTYPER:-}" != gatk ]; then
+        # GenotypeGVCFs ported to Rust (identical records; docs/notes/genotype-gvcfs.md): both files at once
+        local cmd=("$RS" genotype-gvcfs -V "$g" -L "$chrom" -O "$p.genotyped.vcf.gz" --forced "$p.forced.vcf.gz")
+        trace "$(q "${cmd[@]}") >> $(q "$log") 2>&1"
+        "${cmd[@]}" >> "$log" 2>&1 || { tail -20 "$log" >&2; die "genotyping failed on $chrom"; }
+        echo "scantk pack --is-bulk: $chrom: $(zcat "$p.forced.vcf.gz" | grep -vc '^#') non-reference sites" >&2
+        rm -f "$log"
+        return 0
+    fi
     local cmd=("$SCANTK" gatk GenotypeGVCFs ${JOPTS:+--java-options "$JOPTS"} -R "$REF" -V "$g" -L "$chrom"
                -O "$p.genotyped.vcf.gz")
     trace "$(q "${cmd[@]}") >> $(q "$log") 2>&1"

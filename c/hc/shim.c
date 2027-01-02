@@ -224,6 +224,27 @@ int sk_tbx_fetch(void *h, const char *contig, int64_t beg, int64_t end, const ch
     return n;
 }
 
+/* genotype-gvcfs: a (bgzipped) text file read line by line, and a tabix index built for a written VCF. */
+typedef struct { htsFile *fp; kstring_t line; } sk_text;
+void *sk_text_open(const char *path) {
+    sk_text *t = calloc(1, sizeof(sk_text));
+    if (!t) return NULL;
+    if (!(t->fp = hts_open(path, "r"))) { free(t); return NULL; }
+    return t;
+}
+/* 0 and the line (without its newline; valid to the next call), 1 at the end, -1 on error */
+int sk_text_getline(void *h, const char **out, size_t *len) {
+    sk_text *t = h;
+    int r = hts_getline(t->fp, '\n', &t->line);
+    if (r == -1) return 1;
+    if (r < -1) return -1;
+    *out = t->line.s;
+    *len = t->line.l;
+    return 0;
+}
+void sk_text_close(void *h) { sk_text *t = h; if (!t) return; hts_close(t->fp); free(t->line.s); free(t); }
+int sk_tbx_build_vcf(const char *path) { return tbx_index_build(path, 0, &tbx_conf_vcf); }
+
 /* 4g (iii): the Rust-only hc's output: a BGZF file (NULL on error), its writes (0 or -1), and the tabix index. */
 void *sk_bgzf_open(const char *path) { return bgzf_open(path, "w"); }
 int sk_bgzf_write(void *h, const char *p, size_t n) { return bgzf_write((BGZF *) h, p, n) == (ssize_t) n ? 0 : -1; }

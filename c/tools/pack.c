@@ -750,6 +750,23 @@ static int join_chrom(pack_t *P, int k)
     return ret;
 }
 
+/* the bulk's genotyper, as libexec/scantk-bulk-genotype chooses it (or hcpileup ran it in-process) */
+static const char *genotyper_name(void)
+{
+    static const char *gatk = "GATK GenotypeGVCFs", *rs = "scantk genotype-gvcfs (GATK 4.7.0.0 GenotypeGVCFs, ported)";
+    if (pack_bulk_genotyped) return rs;
+    const char *e = getenv("SCANTK_BULK_GENOTYPER");
+    if (e && strcmp(e, "gatk") == 0) return gatk;
+    char exe[4096];
+    ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 32);
+    if (n <= 0) return gatk;
+    exe[n] = 0;
+    char *sl = strrchr(exe, '/');
+    if (!sl) return gatk;
+    strcpy(sl + 1, "scantk-hc-rs");
+    return access(exe, X_OK) == 0 ? rs : gatk;
+}
+
 /* --is-bulk: start the genotyping of chromosome k (its joined GVCF), in its own process group */
 static pid_t geno_spawn(pack_t *P, int k)
 {
@@ -884,7 +901,7 @@ static int on_done(void *ctx, const sam_hdr_t *hdr, kstring_t *m)
              "\"no_context\": %lld, \"bulk_sites\": %lld, \"germline_sites\": %lld, \"germline_unresolved\": %lld, " BG_BINS_JSON "}},\n",
              P->nbulk ? BG_EXCLUDE_BP : 0, P->bg.n_block, P->bg.n_excluded, P->bg.n_noctx, P->bg.n_bulk_sites, P->bg.n_germ, P->bg.n_germ_unresolved);
     if (P->is_bulk) {
-        kputs("  \"bulk\": {\"genotyper\": \"GATK GenotypeGVCFs\", \"intervals\": {", m);
+        ksprintf(m, "  \"bulk\": {\"genotyper\": \"%s\", \"intervals\": {", genotyper_name());
         for (int k = 0; k < P->nj; k++) {
             kstring_t iv = {0}; geno_interval(&P->J[k], &iv);
             ksprintf(m, "%s\"%s\": \"%s\"", k ? ", " : "", P->J[k].chrom, iv.s);
@@ -1189,10 +1206,11 @@ int pack_main(int argc, char **argv)
     }
     if (!(P.fai = fai_load(ref))) { tool_err(TOOL, "cannot load the index of %s", ref); goto done; }
     P.ref_path = ref;
-    if (pack_gvcfs_in_crev) {   /* the GVCF members are written: one part per chromosome, no bulk genotyping */
-        if (P.is_bulk || P.remove_gvcfs) { tool_err(TOOL, "GVCFs already in the CREV: not with --is-bulk or --remove-gvcfs"); goto done; }
+    if (pack_gvcfs_in_crev) {   /* the GVCF members are written: one part per chromosome; a bulk is genotyped */
+        if ((P.is_bulk && !pack_bulk_genotyped) || P.remove_gvcfs) { tool_err(TOOL, "GVCFs already in the CREV: not with --is-bulk (unless genotyped) or --remove-gvcfs"); goto done; }
         for (int k = 0; k < P.nj; k++)
             if (P.J[k].nparts != 1) { tool_err(TOOL, "GVCFs already in the CREV: %s has %d parts", P.J[k].chrom, P.J[k].nparts); goto done; }
+        if (P.is_bulk) { kstring_t t = {0}; ksprintf(&t, "%s.tmp.bulk", out); P.geno_prefix = t.s; }
     } else {   /* the joiner: one GVCF member per chromosome; with --is-bulk, the genotyping */
         kstring_t t = {0};
         ksprintf(&t, "%s.tmp.hc", out); P.join_prefix = t.s;

@@ -2966,4 +2966,30 @@ region assembly (AssemblyRegionIterator's read cache) is a separate later step.
   - `scantk crev url FILE.crev [CONTIG]`: CONTIG is required for format 3, ignored for format 2.
   - collate keeps reading format 2; tests/collate/check_targeted.sh now needs the sites on one contig.
   - format_version is still not checked by any reader (they look for the members).
+- GenotypeGVCFs in Rust (stage C; docs/notes/genotype-gvcfs.md). `scantk-hc-rs genotype-gvcfs` ports GATK
+  4.7.0.0 GenotypeGVCFs for one sample's HaplotypeCaller GVCF with default settings, reusing the hc's
+  calculate_genotypes, ExcessHet and VCF formatting; new: the merger's single-record path, FS (commons-math
+  hypergeometric via SaddlePointExpansion), SOR, QD with GATK's seeded java.util.Random jitter, MQ from
+  RAW_MQandDP. Records identical to GATK on five bulk GVCFs (chr22 x3, chr1 x2; 793,955 records, with
+  multiallelic, "*" and jittered-QD sites). Bulk_NA12878 chr22: GATK 233.5 CPU s / 1.1 GB, Rust 14.2 CPU s / 14 MB.
+  Decisions made while Joe was away (2027-01-02):
+  - exact port of the path scantk uses; anything else (several samples, other symbolic alleles, MIN_DP,
+    multi-valued numeric INFO) is refused with an error instead of guessed.
+  - hcpileup --is-bulk genotypes in-process between the hc and pack's pass (up to -@ contigs at once), reading
+    the GVCF members in place, so a bulk now goes straight into the CREV like a cell: the file-GVCF special
+    case is gone. Not overlapped with pack's pass (a whole genome is about 15 CPU min over -@ threads);
+    revisit with the single pass.
+  - scantk-tools pack --is-bulk (libexec/scantk-bulk-genotype) uses the Rust genotyper when
+    build/scantk-hc-rs exists; SCANTK_BULK_GENOTYPER=gatk keeps GATK + bcftools for comparisons (a test switch;
+    builds without the Rust hc, e.g. macOS, still use GATK).
+  - the forced members keep GATK's number formatting (bcftools reprinted them, e.g. 0.5 for 0.500): same sites
+    and alleles; only hc --bulk reads them, for the alleles.
+  - the genotyped header: the GVCF's lines (less GVCFBlock) with GenotypeGVCFs' definitions and a
+    scantkCommandLine line; not byte-identical to GATK's header (records are).
+  - the manifest's bulk block names the genotyper.
+  - hcpileup's --java-options is accepted and unused (nothing in hcpileup runs a JVM any more).
+- Java left in the normal workflow after this: collate's reassembly (scantk combine, ScantkCombine.java, about
+  3,200 lines, with the crev: file system provider it reads through). The Java hc stays as a dev tool. Porting
+  combine is the next Java-removal step; it needs a plan with Joe first (it carries the s-preset assembly and
+  pruning rules, where the over-pruning-at-scale question is still open).
 

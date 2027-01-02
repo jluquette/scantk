@@ -126,8 +126,12 @@ J=(--java-options "-Xmx1g")
     || { tail -20 bulk.log >&2; fail "hcpileup --is-bulk on two contigs failed"; }
 "$S" hc "${MC[@]}" -I bulk.bam -O bulk2.g.vcf.gz --i-reads-output bulk2.ireads.bam > bulk2.log 2>&1 \
     || { tail -20 bulk2.log >&2; fail "scantk hc on the bulk failed"; }
+# pack --is-bulk genotypes with scantk-hc-rs genotype-gvcfs (bulk2), or with GATK GenotypeGVCFs + bcftools (bulk3):
+# the same records (GenotypeGVCFs ported to Rust; docs/notes/genotype-gvcfs.md)
 "$ROOT/build/scantk-tools" pack -T ref.fa --is-bulk --donor na12878 "${J[@]}" -g bulk2.g.vcf.gz -o bulk2.crev -s I \
     --i-reads bulk2.ireads.bam bulk.bam > bulk2p.log 2>&1 || { tail -20 bulk2p.log >&2; fail "pack --is-bulk failed"; }
+SCANTK_BULK_GENOTYPER=gatk "$ROOT/build/scantk-tools" pack -T ref.fa --is-bulk --donor na12878 "${J[@]}" -g bulk2.g.vcf.gz \
+    -o bulk3.crev -s I --i-reads bulk2.ireads.bam bulk.bam > bulk3p.log 2>&1 || { tail -20 bulk3p.log >&2; fail "pack --is-bulk (GATK) failed"; }
 # a CREV's members, equal up to the command-line header lines (the hc's and GenotypeGVCFs'), the manifest's
 # command lines and file names, and the CRAM's file id; an index is checked as rebuilt (it holds compressed
 # offsets, so a header of another length moves it)
@@ -140,7 +144,7 @@ same() {
             python3 - <(unzip -p $x $m) <(unzip -p $y $m) <<'EOF' || fail "$x, $y: the manifests differ"
 import json, sys
 def strip(o):
-    if isinstance(o, dict): return {k: strip(v) for k, v in o.items() if k not in ("command", "gvcf_sources", "gvcfs_from", "created", "source")}
+    if isinstance(o, dict): return {k: strip(v) for k, v in o.items() if k not in ("command", "gvcf_sources", "gvcfs_from", "created", "source", "genotyper")}
     if isinstance(o, list): return [strip(v) for v in o]
     return o
 a, b = (strip(json.load(open(p))) for p in sys.argv[1:3])
@@ -148,6 +152,17 @@ if a != b:
     print({k: (a.get(k), b.get(k)) for k in set(a) | set(b) if a.get(k) != b.get(k)}, file=sys.stderr); sys.exit(1)
 EOF
             ;;
+        bulk/*.vcf.gz)   # GATK's genotyped header differs from scantk's (same definitions, other lines); bcftools
+                         # writes the forced sites' INFO numbers its own way: the records, and the forced sites
+            if [ -n "${GATK_BULK:-}" ]; then
+                cmp -s <(unzip -p $x $m | zcat | grep -v '^#' | cut -f $([[ $m == *forced* ]] && echo 1-5 || echo 1-)) \
+                       <(unzip -p $y $m | zcat | grep -v '^#' | cut -f $([[ $m == *forced* ]] && echo 1-5 || echo 1-)) \
+                    || fail "$x, $y: $m: scantk's genotyping differs from GATK's"
+            else
+                cmp -s <(unzip -p $x $m | zcat | grep -v -e '^##[A-Za-z_]*Command[A-Za-z]*=') \
+                       <(unzip -p $y $m | zcat | grep -v -e '^##[A-Za-z_]*Command[A-Za-z]*=') \
+                    || fail "$x, $y: $m differs beyond the command lines"
+            fi ;;
         *.vcf.gz)
             cmp -s <(unzip -p $x $m | zcat | grep -v -e '^##[A-Za-z_]*Command[A-Za-z]*=') \
                    <(unzip -p $y $m | zcat | grep -v -e '^##[A-Za-z_]*Command[A-Za-z]*=') \
@@ -162,6 +177,8 @@ EOF
 }
 [ "$(unzip -Z1 bulk.crev | grep -c '^hc/2[12]\.g\.vcf\.gz$')" = 2 ] || fail "the bulk's CREV lacks a GVCF per contig"
 same bulk.crev bulk2.crev
+GATK_BULK=1 same bulk.crev bulk3.crev
+[ "$(unzip -p bulk.crev bulk/22.genotyped.vcf.gz | zcat | grep -vc '^#')" -gt 0 ] || fail "the bulk has no genotyped sites on 22"
 # a cell with the bulk: hcpileup (scan checked against pack's parser), with the scan off, and hc + pack
 SCANTK_PK_CHECK=1 "$S" hcpileup "${MC[@]}" -I cell.bam --bulk bulk.crev -O cell.crev > cell.log 2>&1 \
     || { tail -20 cell.log >&2; fail "hcpileup --bulk on two contigs failed"; }

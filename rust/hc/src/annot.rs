@@ -312,7 +312,7 @@ fn excess_het_test(het: i32, refc: i32, hom: i32) -> f64 {
 fn fast_round(d: f64) -> i64 { if d > 0.0 { (d + 0.5) as i64 } else { (d - 0.5) as i64 } }
 
 /// ExcessHet.annotate over the call's genotypes (GT allele indices, PLs), nalt alternates (<NON_REF> included).
-fn excess_het(gts: &[(i32, i32, i32, Vec<i32>)], nalt: usize) -> Option<String> {
+pub fn excess_het(gts: &[(i32, i32, i32, Vec<i32>)], nalt: usize) -> Option<String> {
     let (mut two, mut one, mut none) = (0f64, 0f64, 0f64);
     let mut called = 0;
     for (g0, g1, _, pl) in gts {

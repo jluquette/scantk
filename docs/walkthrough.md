@@ -48,8 +48,8 @@ ignored.
 ## 1. Bulks: hc, then pack --is-bulk
 
 `pack --is-bulk` stores the GVCF in the bulk's CREV (`hc/22.g.vcf.gz`; GVCF pieces given as several `-g`
-are joined). While it reads the CRAM, it also runs GenotypeGVCFs on that GVCF and stores three
-members:
+are joined). While it reads the CRAM, it also genotypes that GVCF (GATK's GenotypeGVCFs, ported to Rust:
+same records, no JVM) and stores three members:
 - `bulk/22.genotyped.vcf.gz`, used by collate gather;
 - `bulk/22.forced.vcf.gz`, the sites each cell's `hc --bulk` forces;
 - `bulk/22.interval.txt`.

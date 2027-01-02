@@ -51,5 +51,9 @@ extern int pack_gvcfs_from_hc;
 /* Set by scantk hcpileup: the GVCFs (-g crev:OUT.tmp!/hc/CHROM.g.vcf.gz, one per chromosome) are already
  * members of OUT.tmp, the CREV being built, with their indexes; pack adds its members to that file. */
 extern int pack_gvcfs_in_crev;
+/* Set by scantk hcpileup --is-bulk (with pack_gvcfs_in_crev): the bulk is genotyped already (scantk
+ * genotype-gvcfs on the GVCF members): OUT.tmp.bulk.CHROM.genotyped.vcf.gz and .forced.vcf.gz (with .tbi)
+ * exist; pack adds them as the bulk/ members and removes them. */
+extern int pack_bulk_genotyped;
 
 #endif

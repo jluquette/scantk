@@ -118,7 +118,8 @@ hc's I-read BAM, plus XI/XE).
 the hc's downsampling and MAPQ filter: pack counts every MAPQ-60 read, the hc keeps at most 50 per start). The
 second pass goes away. Check: CREV identical to stage A; CPU and RSS measured.
 
-**C. Bulk genotyping.** `pack --is-bulk` runs GATK GenotypeGVCFs on the bulk's GVCF (libexec/scantk-bulk-genotype,
+**C. Bulk genotyping.** Done 2027-01-02: docs/notes/genotype-gvcfs.md (GenotypeGVCFs ported to Rust, identical
+records; hcpileup --is-bulk genotypes in-process and writes straight into the CREV). The original plan: `pack --is-bulk` runs GATK GenotypeGVCFs on the bulk's GVCF (libexec/scantk-bulk-genotype,
 through `scantk gatk`, a JVM). Until this stage, hcpileup --is-bulk starts that as a child process, so a bulk run is
 not yet one binary. Stage C ports the single-sample GenotypeGVCFs SCAN2 needs (genotype + QUAL from the GVCF, the
 non-reference sites) to Rust, exact against GATK (question 2).
