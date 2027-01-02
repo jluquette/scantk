@@ -2941,6 +2941,10 @@ public final class ScantkCombine extends GATKTool {
                 }
             }
             if ("stage5".equals(stage)) {
+                // GATK's java.util.Random as stage 6 starts (QualByDepth's jitter draws from it)
+                try (java.io.PrintWriter rw = new java.io.PrintWriter(d + ".random.tsv")) {
+                    rw.println(RandomState.describe());
+                }
                 for (final Cell c : cells) {
                     final VCFHeader h = new VCFHeader(c.reader.getFileHeader().getMetaDataInInputOrder(), Collections.singletonList(c.sample));
                     try (VariantContextWriter vw = new htsjdk.variant.variantcontext.writer.VariantContextWriterBuilder()

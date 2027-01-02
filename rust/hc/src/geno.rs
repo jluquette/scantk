@@ -682,6 +682,7 @@ fn log10_one_minus_pow10(a: f64) -> f64 {
 
 /// Genotyping settings (GenotypeCalculationArgumentCollection, StandardCallerArgumentCollection, HC's
 /// reference-confidence mode).
+#[derive(Clone)]
 pub struct CallArgs {
     pub snp_het: f64, pub indel_het: f64, pub het_sd: f64, pub std_conf: f64,
     pub all_pls: bool, pub emit_all_active: bool, pub emit_all_confident: bool, pub keep_all: bool,
@@ -797,10 +798,21 @@ thread_local! {
 /// alleles: the merged site's alleles (reference first, <NON_REF> last if present); pls: per sample.
 pub fn calculate_genotypes(alleles: &[Vec<u8>], pls: &[Vec<i32>], given: &[Event], start: i64, a: &CallArgs)
         -> Result<Option<Call>, String> {
+    let o: Vec<Option<&[i32]>> = pls.iter().map(|p| Some(p.as_slice())).collect();
+    calculate_genotypes_opt(alleles, &o, &vec![false; pls.len()], given, start, a)
+}
+
+/// calculate_genotypes with samples that may lack likelihoods (None: left out of the allele-frequency
+/// calculation, a no-call; GenotypeGVCFs' merged genotypes) and no-data samples (nodata[i]: the merged
+/// genotype had GQ 0 and DP 0, so makeGenotypeCall leaves a bare no-call). Such samples get GT -1/-1, GQ -1
+/// and no PLs in Call.gts.
+pub fn calculate_genotypes_opt(alleles: &[Vec<u8>], pls: &[Option<&[i32]>], nodata: &[bool], given: &[Event], start: i64,
+                               a: &CallArgs) -> Result<Option<Call>, String> {
     let n = alleles.len();
-    if n > 50 || pls.is_empty() { return Ok(None); }
-    for p in pls { if p.len() != n * (n + 1) / 2 { return Err("PLs do not match the alleles".into()); } }
-    let gls: Vec<Vec<f64>> = pls.iter().map(|p| p.iter().map(|&x| x as f64 / -10.0).collect()).collect();
+    if n > 50 || pls.iter().all(|p| p.is_none()) { return Ok(None); }
+    for p in pls.iter().flatten() { if p.len() != n * (n + 1) / 2 { return Err("PLs do not match the alleles".into()); } }
+    let all_gls: Vec<Option<Vec<f64>>> = pls.iter().map(|p| p.map(|p| p.iter().map(|&x| x as f64 / -10.0).collect())).collect();
+    let gls: Vec<Vec<f64>> = all_gls.iter().flatten().cloned().collect();
     let nonref = alleles.iter().position(|x| x == NON_REF);
     // maxAlternateAlleles: calculateMostLikelyAlleles (likelihood sums; samples in name order ignored)
     let mut red: Vec<usize> = (0..n).collect();
@@ -861,9 +873,10 @@ pub fn calculate_genotypes(alleles: &[Vec<u8>], pls: &[Vec<i32>], given: &[Event
     if keep.len() == 1 { return Err("reference-only call (subsetToRefOnly) not ported".into()); }
     // AlleleSubsettingUtils.subsetAlleles + makeGenotypeCall (USE_PLS_TO_ASSIGN)
     let np = diploid(keep.len());
-    let mut gts = Vec::with_capacity(gls.len());
+    let mut gts = Vec::with_capacity(all_gls.len());
     let mut an = 0i64;
-    for gl in &gls {
+    for (si, gl) in all_gls.iter().enumerate() {
+        let Some(gl) = gl.as_ref().filter(|_| !nodata[si]) else { gts.push((-1, -1, -1, Vec::new())); continue };
         let lk = subset_gls(gl, &keep);
         let mut pl = gls_to_pls(&lk);
         let b = max_index(&lk);

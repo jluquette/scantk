@@ -311,15 +311,18 @@ fn excess_het_test(het: i32, refc: i32, hom: i32) -> f64 {
 /// MathUtils.fastRound
 fn fast_round(d: f64) -> i64 { if d > 0.0 { (d + 0.5) as i64 } else { (d - 0.5) as i64 } }
 
-/// ExcessHet.annotate over the call's genotypes (GT allele indices, PLs), nalt alternates (<NON_REF> included).
-pub fn excess_het(gts: &[(i32, i32, i32, Vec<i32>)], nalt: usize) -> Option<String> {
+/// GenotypeUtils.computeDiploidGenotypeCounts over genotypes (GT allele indices, -1 no-call; GQ, -1 for none;
+/// PLs, empty for none), nalt alternates (<NON_REF> included): (two refs, one ref, no refs). round: ExcessHet's
+/// rounded contributions; otherwise InbreedingCoeff's.
+pub fn genotype_counts(gts: &[(i32, i32, i32, Vec<i32>)], nalt: usize, round: bool) -> (f64, f64, f64) {
     let (mut two, mut one, mut none) = (0f64, 0f64, 0f64);
-    let mut called = 0;
-    for (g0, g1, _, pl) in gts {
-        if *g0 >= 0 { called += 1; }
+    for (g0, g1, gq, pl) in gts {
         if pl.is_empty() {
-            // GenotypeUtils: without likelihoods only a called hom-ref genotype counts (rounded)
-            if *g0 == 0 && *g1 == 0 { two += 1.0; }
+            // without likelihoods only a called hom-ref genotype with GQ counts (isCalledAndDiploidWithLikelihoodsOrWithGQ)
+            if !(*g0 == 0 && *g1 == 0 && *gq >= 0) { continue; }
+            if round { two += 1.0; }
+            else if *gq == 0 { two += 1.0 / 3.0; one += 1.0 / 3.0; none += 1.0 / 3.0; }
+            else { let p = 1.0 - 10f64.powf(*gq as f64 / -10.0); two += p; one += 1.0 - p; }
             continue;
         }
         // normalizeFromLog10ToLinearSpace(PL / -10)
@@ -344,14 +347,39 @@ pub fn excess_het(gts: &[(i32, i32, i32, Vec<i32>)], nalt: usize) -> Option<Stri
             let sum = v[0] + v[1] + v[2];
             v.iter().map(|&x| x / sum).collect()
         } else { norm };
-        two += fast_round(bi[0]) as f64;
-        if bi[0] != bi[1] { one += fast_round(bi[1]) as f64; }
-        if bi[2] != bi[1] { none += fast_round(bi[2]) as f64; }
+        if round {
+            two += fast_round(bi[0]) as f64;
+            if bi[0] != bi[1] { one += fast_round(bi[1]) as f64; }
+            if bi[2] != bi[1] { none += fast_round(bi[2]) as f64; }
+        } else {
+            two += bi[0];
+            one += bi[1];
+            none += bi[2];
+        }
     }
+    (two, one, none)
+}
+
+/// ExcessHet.annotate over the call's genotypes (as genotype_counts'), nalt alternates (<NON_REF> included).
+pub fn excess_het(gts: &[(i32, i32, i32, Vec<i32>)], nalt: usize) -> Option<String> {
+    let called = gts.iter().filter(|g| g.0 >= 0).count();
     if gts.is_empty() || called < 1 { return None; }
+    let (two, one, none) = genotype_counts(gts, nalt, true);
     let p = excess_het_test(one as i32, two as i32, none as i32);
     let eh = if p < 10e-60 { -10.0 * 1.0E-16f64.log10() } else { -10.0 * p.log10() + 0.0 };
     Some(jfmt(eh, 4))
+}
+
+/// InbreedingCoeff.annotate (at least 10 samples with data), genotypes as genotype_counts'.
+pub fn inbreeding_coeff(gts: &[(i32, i32, i32, Vec<i32>)], nalt: usize) -> Option<String> {
+    if gts.len() < 10 { return None; }
+    let n = gts.iter().filter(|g| !g.3.is_empty() || (g.0 >= 0 && g.2 >= 0)).count();
+    if n < 10 { return None; }
+    let (r, h, v) = genotype_counts(gts, nalt, false);
+    let p = (2.0 * r + h) / (2.0 * (r + h + v));
+    let q = 1.0 - p;
+    let f = 1.0 - (h / (2.0 * p * q * n as f64));
+    Some(jfmt(f, 4))
 }
 
 /// One sample's evidence at a site: reads (kept, then filterNonPassingReads' overlapping reads) and the

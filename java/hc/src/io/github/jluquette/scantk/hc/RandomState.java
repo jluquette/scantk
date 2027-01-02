@@ -46,6 +46,15 @@ final class RandomState {
         return ((AtomicLong) seed).get();
     }
 
+    /** java.util.Random's state for SCANTK_COMBINE_DUMP: seed, haveNextNextGaussian, nextNextGaussian's bits. */
+    static String describe() {
+        final Random r = Utils.getRandomGenerator();
+        final long seed = ((AtomicLong) get(r, "seed")).get();
+        final boolean have = (Boolean) get(r, "haveNextNextGaussian");
+        final double next = (Double) get(r, "nextNextGaussian");
+        return seed + "\t" + have + "\t" + Double.doubleToRawLongBits(next);
+    }
+
     /** Put the generators back in this state. */
     void restore() {
         for (final Object[] e : saved) {

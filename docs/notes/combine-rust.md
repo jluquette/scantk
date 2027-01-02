@@ -79,3 +79,17 @@ are not ported: they stay runnable through Java combine until Java is removed.
   kept/dropped (13,055 and 17,641 rows), indel intervals with their assembling cells (2,359 and 3,083), per
   sample candidates, pileups, lacking positions and windows (158,159 and 233,838 rows). CPU: Rust 33.5 and
   41.7 s (one thread, including reading); Java's stages 1-3 took 57 s of wall time on region 1.
+- 2027-01-02: step 2 done: rust/hc/src/combine6.rs, stage 6 (the GVCF merge and GenotypeGVCFs' regenotypeVC
+  and annotations, then the AD_MMQ1/DP_MMQ1 pass). Test mode: SCANTK_COMBINE_FROM=DIR (a Java
+  SCANTK_COMBINE_DUMP) takes Java's stage 1-5 results (kept/dropped positions, indel intervals, rescored
+  records, indel calls) and GATK's java.util.Random state at stage 6 (Java dump stage5.random.tsv, new:
+  QualByDepth's jitter draws from it after stage 5's draws). combine.vcf record text equals Java's on both
+  regions (9,327 and 11,384 records; every field, QUAL, ID, INFO). Found on the way: Java builds the merger
+  with callGTAlleles, so informative GVCF genotypes keep their call through the merge (best match to the
+  original alleles) and a GQ-0 hom-ref without depth is left bare. GVCFs are read through tabix 100 kb at a
+  time (the slices are per base: 5 M records per sample per 5 Mb); 1.5 GB peak. CPU: stage 6 about 45-50 s
+  per region (Java reports 41-43 s): not faster yet; per-base GVCF parsing is the likely cost (step 5).
+  Not exact yet: the header (step 5). InbreedingCoeff (10+ samples) is ported but untested (6 samples).
+  geno::calculate_genotypes_opt (samples without likelihoods) and annot::genotype_counts (shared by
+  ExcessHet and the new InbreedingCoeff); make test and make e2e pass. To do with step 4: stage 5 and
+  stage 6 need separate GenotypingEngine deletion memory (geno::upstream_save/restore).

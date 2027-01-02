@@ -44,12 +44,12 @@ extern "C" {
 type R<T> = Result<T, String>;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Ty { Int, Float, Flag, Str }
+pub(crate) enum Ty { Int, Float, Flag, Str }
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Cnt { A, R, G, Fixed(i32), Var }
+pub(crate) enum Cnt { A, R, G, Fixed(i32), Var }
 
 /// One INFO or FORMAT definition: (Number, Type).
-fn parse_def(line: &str) -> Option<(String, Cnt, Ty)> {
+pub(crate) fn parse_def(line: &str) -> Option<(String, Cnt, Ty)> {
     let body = line.split_once("=<")?.1;
     let (mut id, mut cnt, mut ty) = (None, Cnt::Var, Ty::Str);
     for kv in body.split(',') {
@@ -65,9 +65,10 @@ fn parse_def(line: &str) -> Option<(String, Cnt, Ty)> {
 }
 
 /// java.util.Random (seeded as GATK's Utils.getRandomGenerator) and its nextGaussian.
-struct JRandom { seed: i64, next_g: Option<f64> }
+#[derive(Clone)]
+pub(crate) struct JRandom { pub(crate) seed: i64, pub(crate) next_g: Option<f64> }
 impl JRandom {
-    fn new(s: i64) -> JRandom { JRandom { seed: (s ^ 0x5DEECE66D) & ((1i64 << 48) - 1), next_g: None } }
+    pub(crate) fn new(s: i64) -> JRandom { JRandom { seed: (s ^ 0x5DEECE66D) & ((1i64 << 48) - 1), next_g: None } }
     fn next(&mut self, bits: u32) -> i32 {
         self.seed = self.seed.wrapping_mul(0x5DEECE66D).wrapping_add(0xB) & ((1i64 << 48) - 1);
         (self.seed >> (48 - bits)) as i32
@@ -76,7 +77,7 @@ impl JRandom {
         let hi = (self.next(26) as i64) << 27;
         (hi + self.next(27) as i64) as f64 * (1.0 / (1u64 << 53) as f64)
     }
-    fn next_gaussian(&mut self) -> f64 {
+    pub(crate) fn next_gaussian(&mut self) -> f64 {
         if let Some(g) = self.next_g.take() { return g; }
         loop {
             let v1 = 2.0 * self.next_double() - 1.0;
@@ -186,7 +187,7 @@ fn fisher_two_sided(t: [[i32; 2]; 2]) -> R<f64> {
     Ok(p.min(1.0))
 }
 
-fn fs_value(sb: [i32; 4]) -> R<String> {
+pub(crate) fn fs_value(sb: [i32; 4]) -> R<String> {
     let d = if sb.iter().sum::<i32>() > 2 { sb } else { [0; 4] };
     let mut t = [[d[0], d[1]], [d[2], d[3]]];
     let sum = d[0] + d[1] + d[2] + d[3];
@@ -199,7 +200,7 @@ fn fs_value(sb: [i32; 4]) -> R<String> {
     Ok(jfmt((-10.0 * p.log10()).abs(), 3))
 }
 
-fn sor_value(sb: [i32; 4]) -> String {
+pub(crate) fn sor_value(sb: [i32; 4]) -> String {
     let d = if sb.iter().sum::<i32>() > 0 { sb } else { [0; 4] };
     let (t00, t01, t10, t11) = (d[0] as f64 + 1.0, d[1] as f64 + 1.0, d[2] as f64 + 1.0, d[3] as f64 + 1.0);
     let ratio = (t00 / t01) * (t11 / t10) + (t01 / t00) * (t10 / t11);
@@ -387,7 +388,7 @@ const TOOL_LINES: &[&str] = &[
 
 /// The output header: the GVCF's lines less GVCFBlock, with GenotypeGVCFs' definitions (they replace the
 /// GVCF's of the same ID) and this command line; sorted as htsjdk writes them (contigs in input order).
-fn out_header(input: &[String], sample: &str, cmdline: &str) -> String {
+pub(crate) fn out_header(input: &[String], sample: &str, cmdline: &str) -> String {
     let id_of = |l: &str| -> Option<String> {
         let (k, rest) = l.trim_start_matches("##").split_once("=<")?;
         let id = rest.split(',').next()?.strip_prefix("ID=")?;

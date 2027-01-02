@@ -182,7 +182,7 @@ pub struct Work {
     pub screen: Vec<BTreeSet<String>>,
 }
 
-fn real_alt(a: &str) -> bool { !a.starts_with('<') && a != "*" && !a.contains('[') && !a.contains(']') && a != "." }
+pub(crate) fn real_alt(a: &str) -> bool { !a.starts_with('<') && a != "*" && !a.contains('[') && !a.contains(']') && a != "." }
 
 fn ints(field: &str) -> Option<Vec<i32>> {
     if field.is_empty() || field == "." { return None; }
@@ -190,7 +190,7 @@ fn ints(field: &str) -> Option<Vec<i32>> {
 }
 
 /// A tabix-indexed file's lines overlapping contig:beg-end (1-based, inclusive).
-fn tbx_lines(path: &str, contig: &str, beg: i64, end: i64) -> R<Vec<String>> {
+pub(crate) fn tbx_lines(path: &str, contig: &str, beg: i64, end: i64) -> R<Vec<String>> {
     let p = cstr(path)?;
     let h = unsafe { sk_tbx_open(p.as_ptr()) };
     if h.is_null() { return Err(format!("{}: cannot open it with its tabix index", path)); }
@@ -618,6 +618,14 @@ pub fn combine_mode(a: &[String]) -> ! {
     let mut c = Combine::new(o).unwrap_or_else(|e| die(e));
     c.stages123().unwrap_or_else(|e| die(e));
     c.dump("stage3").unwrap_or_else(|e| die(e));
+    if let Ok(dir) = std::env::var("SCANTK_COMBINE_FROM") {
+        // step 2: stage 6 on Java's stage 1-5 results
+        let (text, n) = crate::combine6::stage6_from(&c, &dir).unwrap_or_else(|e| die(e));
+        std::fs::write(&c.o.output, text).unwrap_or_else(|e| die(format!("{}: {}", c.o.output, e)));
+        eprintln!("scantk-hc-rs combine: stage 6 from {}: {} positions genotyped, {} skipped (alleles all dropped), low-pass allele mismatches {}",
+                  dir, n.genotyped, n.dropped_skipped, n.low_mismatch);
+        std::process::exit(0)
+    }
     eprintln!("scantk-hc-rs combine: stages 1-3 done; union alleles {} (dropped by --min-cell-alt-reads {}), {} indel intervals, \
                carriers added {}; stages 4-6 are not ported yet",
               c.works.iter().map(|w| w.union.values().map(|x| x.len()).sum::<usize>()).sum::<usize>(), c.locus_dropped,
