@@ -2897,3 +2897,11 @@ region assembly (AssemblyRegionIterator's read cache) is a separate later step.
   (fastGHQuad::gaussHermiteData(128), LAPACK eigen), and Linux's nodes differ from the Mac-made table in
   c/rough/gh128.h in the last bits; with Linux's nodes the check matches r-scan2 on Linux 25 of 25 (asked
   Joe how to resolve). The Java trace line is now printed only when the JVM runs.
+- 2027-01-01 (cont.): libscantk-check: per-platform expected values (Joe). Joe keeps fixed Gauss-Hermite
+  nodes (gh128.h) for scantk and does not want r-scan2 changed. The Linux x86_64 values are r-scan2's own
+  compute_pvs_and_betas_r() on O2 with its ghd swapped for gh128.h's nodes in the R session (no package
+  change): 25 of 25 equal to scantk's. Regenerate: in R, unlockBinding("ghd", ns <- asNamespace("scantk"));
+  assign("ghd", list(x = <gh128_x>, w = <gh128_w>), envir = ns); then scantk:::compute_pvs_and_betas_r()
+  on the check's five sites, printed with sprintf("%a"), column by column. Other platforms print their
+  values and fail. Consequence: on Linux, scantk's mutation-model p-values can differ from r-scan2's (and
+  classic SCAN2's) in the last bits, because those compute their nodes at load time.
