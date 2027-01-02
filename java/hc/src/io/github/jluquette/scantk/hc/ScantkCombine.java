@@ -2871,6 +2871,105 @@ public final class ScantkCombine extends GATKTool {
         }
     }
 
+    /**
+     * SCANTK_COMBINE_DUMP=DIR (tests of the Rust port, docs/notes/combine-rust.md): the state after stage 3
+     * (DIR/stage3.*) and after stages 4-5 (DIR/stage5.*), as sorted text tables; stage 5 also writes each
+     * sample's rescored records and the indel-stage calls as VCF.
+     */
+    private static final String DUMP = System.getenv("SCANTK_COMBINE_DUMP");
+
+    private void dump(final String stage, final List<Work> works, final List<Cell> cells) {
+        if (DUMP == null) {
+            return;
+        }
+        final String d = DUMP + "/" + stage;
+        try {
+            Files.createDirectories(Paths.get(DUMP));
+            try (java.io.PrintWriter u = new java.io.PrintWriter(d + ".union.tsv");
+                 java.io.PrintWriter iv = new java.io.PrintWriter(d + ".intervals.tsv");
+                 java.io.PrintWriter sh = new java.io.PrintWriter(d + ".shared.tsv")) {
+                u.println("contig\tpos\tref\talt\tstatus");
+                iv.println("contig\tstart\tend\tassemblers");
+                sh.println("contig\tid\tstart\tend\tpad_start\tpad_end\tloci\tparticipants\tfinders\tscored\tfallback");
+                for (final Work w : works) {
+                    final String ct = w.iv.getContig();
+                    final TreeSet<Integer> ps = new TreeSet<>(w.union.keySet());
+                    ps.addAll(w.dropped.keySet());
+                    for (final int p : ps) {
+                        final TreeSet<String> all = new TreeSet<>(w.union.getOrDefault(p, new TreeSet<>()));
+                        final Set<String> dr = w.dropped.getOrDefault(p, Collections.emptySet());
+                        all.addAll(dr);
+                        for (final String a : all) {
+                            u.println(ct + "\t" + p + "\t" + w.refs.getOrDefault(p, ".") + "\t" + a + "\t"
+                                    + (dr.contains(a) ? "dropped" : "kept"));
+                        }
+                    }
+                    for (int i = 0; i < w.indelIntervals.size(); i++) {
+                        final SimpleInterval x = w.indelIntervals.get(i);
+                        iv.println(ct + "\t" + x.getStart() + "\t" + x.getEnd() + "\t"
+                                + (i < w.screen.size() ? String.join(",", new TreeSet<>(w.screen.get(i))) : "."));
+                    }
+                    for (final Shared s : w.shared) {
+                        sh.println(ct + "\t" + s.id + "\t" + s.span.getStart() + "\t" + s.span.getEnd() + "\t"
+                                + s.padded.getStart() + "\t" + s.padded.getEnd() + "\t"
+                                + s.loci.stream().map(String::valueOf).collect(Collectors.joining(",")) + "\t"
+                                + String.join(",", new TreeSet<>(s.participants)) + "\t" + String.join(",", new TreeSet<>(s.finders))
+                                + "\t" + String.join(",", s.scored) + "\t" + s.fallback);
+                    }
+                }
+            }
+            try (java.io.PrintWriter c1 = new java.io.PrintWriter(d + ".cells.tsv")) {
+                c1.println("sample\tkind\tpos\tvalue");
+                for (final Cell c : cells) {
+                    for (final Map.Entry<Integer, Cand> e : c.cands.entrySet()) {
+                        c1.println(c.sample + "\tcand\t" + e.getKey() + "\t" + e.getValue().ref + ":" + String.join(",", e.getValue().alts)
+                                + ":" + e.getValue().pl0 + ":" + e.getValue().ads.stream().map(String::valueOf).collect(Collectors.joining(",")));
+                    }
+                    for (final int p : new TreeSet<>(c.pile.keySet())) {
+                        final TreeMap<String, Integer> m = new TreeMap<>(c.pile.get(p));
+                        c1.println(c.sample + "\tpile\t" + p + "\t" + m.entrySet().stream().map(e -> e.getKey() + "=" + e.getValue())
+                                .collect(Collectors.joining(",")));
+                    }
+                    for (final int p : c.lack) {
+                        c1.println(c.sample + "\tlack\t" + p + "\t.");
+                    }
+                    final List<int[]> ws = new ArrayList<>(c.windows);
+                    ws.sort(Comparator.<int[]>comparingInt(x -> x[0]).thenComparingInt(x -> x[1]));
+                    for (final int[] x : ws) {
+                        c1.println(c.sample + "\twindow\t" + x[0] + "\t" + x[1]);
+                    }
+                }
+            }
+            if ("stage5".equals(stage)) {
+                for (final Cell c : cells) {
+                    final VCFHeader h = new VCFHeader(c.reader.getFileHeader().getMetaDataInInputOrder(), Collections.singletonList(c.sample));
+                    try (VariantContextWriter vw = new htsjdk.variant.variantcontext.writer.VariantContextWriterBuilder()
+                            .setOutputFile(d + ".override." + c.sample + ".vcf").unsetOption(htsjdk.variant.variantcontext.writer.Options.INDEX_ON_THE_FLY)
+                            .setOption(htsjdk.variant.variantcontext.writer.Options.ALLOW_MISSING_FIELDS_IN_HEADER).build()) {
+                        vw.writeHeader(h);
+                        for (final int p : new TreeSet<>(c.override.keySet())) {
+                            vw.add(c.override.get(p));
+                        }
+                    }
+                }
+                final VCFHeader h = new VCFHeader(cells.get(0).reader.getFileHeader().getMetaDataInInputOrder(),
+                        cells.stream().map(c -> c.sample).collect(Collectors.toList()));
+                try (VariantContextWriter vw = new htsjdk.variant.variantcontext.writer.VariantContextWriterBuilder()
+                        .setOutputFile(d + ".indelcalls.vcf").unsetOption(htsjdk.variant.variantcontext.writer.Options.INDEX_ON_THE_FLY)
+                        .setOption(htsjdk.variant.variantcontext.writer.Options.ALLOW_MISSING_FIELDS_IN_HEADER).build()) {
+                    vw.writeHeader(h);
+                    for (final Work w : works) {
+                        final List<VariantContext> v = new ArrayList<>(w.indelCalls);
+                        v.sort(Comparator.comparingInt(VariantContext::getStart));
+                        v.forEach(vw::add);
+                    }
+                }
+            }
+        } catch (final IOException ex) {
+            throw new UserException.CouldNotCreateOutputFile(d, ex);
+        }
+    }
+
     @Override
     public void traverse() {
         org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkPanel.set(panelSamples);
@@ -2977,6 +3076,7 @@ public final class ScantkCombine extends GATKTool {
             for (final Cell c : cells) {
                 lack += c.lack.size();
             }
+            dump("stage3", works, cells);
             logger.info(String.format("scantk combine: union alleles %d -> %d after the read filter; lacking positions per cell %.1f; "
                     + "%d indel intervals, cells kept per interval %.2f of %d; QUAL bound dropped %d", before, after, lack / (double) cells.size(),
                     nIndel, kept / (double) Math.max(1, nIndel), cells.size(), qualPruned)
@@ -3094,6 +3194,9 @@ public final class ScantkCombine extends GATKTool {
             }
         }
 
+        if (full) {
+            dump("stage5", works, cells);
+        }
         final Collection<Annotation> annotations = makeVariantAnnotations();
         final VariantAnnotatorEngine annotationEngine = new VariantAnnotatorEngine(annotations, dbsnp.dbsnp,
                 Collections.emptyList(), false, keepCombined, Collections.emptySet());

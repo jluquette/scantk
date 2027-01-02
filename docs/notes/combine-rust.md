@@ -1,0 +1,73 @@
+# scantk combine in Rust (collate's joint reassembly)
+
+Started 2027-01-02. `scantk combine` (java/hc/src/io/github/jluquette/scantk/hc/ScantkCombine.java,
+GATK's HaplotypeCaller and GenotypeGVCFs engines) is the last Java in the pipeline. collate region
+runs it as a separate, single-threaded process for its joint reassembly (C4, rust/collate/src/reassembly.rs).
+Whole chr22 with 2 samples: stages 1-3 about 100 s, rescoring + indel stage about 400 s (indel
+regions 231 s), genotyping several minutes more, all on one thread.
+
+## Decisions (Joe, 2027-01-02)
+
+- **Exact.** The Rust port must give the same per-allele results as Java combine. Where a difference
+  comes from math libraries (JVM vs libm), use lookup tables as for the hc (jvm_math.rs); they can be
+  removed later.
+- **Order: least development risk first**, not the biggest speedup first. Each step is checked
+  against Java before the next starts; Java stays the production path until the port is complete.
+- **Scope**: see "What is ported" below.
+
+## What combine does (collate's default, --reassembly s1)
+
+Inputs from collate (OUT.collate.reassembly.d/): per sample a GVCF slice (region +- 1 kb, copied out
+of the CREV), its reads (CRAM, or the CREV's reads), the reference, dbSNP, and extra_alleles.vcf
+(the sharing test's indel gains, forced in two rounds). Outputs read back by collate: combine.vcf
+(per-sample AD, AD_MMQ1, DP, DP_MMQ1, GT, SCR per allele), indel_intervals.tsv, locus_metrics.tsv
+(the bulk's counts after rescoring), combine.log.
+
+1. candidates: every alt allele in any GVCF, normalized (the union)
+2. pileup: per sample, reads showing each candidate; indel evidence windows from read CIGARs
+3. filter: kept alleles (finder PL, reads in another cell, --min-cell-alt-reads 2 with the bulk
+   exempt); each sample's lacking positions; indel intervals and which cells assemble in each
+4. shared rescoring: one assembly per region (bulk + top --rescore-finders finders, --max-haplotypes
+   32, branch pruning SCANTK_PRUNE=1 with the bulk exempt); each lacking sample scored against it;
+   its records replace the sample's GVCF records there
+5. indel stage: one multi-sample HaplotypeCaller pass over the indel intervals (screened assembly,
+   every sample genotyped, a MAPQ >= 1 scoring for AD_MMQ1)
+6. genotyping: CombineGVCFs merge + multi-sample GenotypeGVCFs of the patched records, stage 5's
+   calls added
+
+Stages 4 and 5 share one pass over the reads ("decode once").
+
+## What is ported
+
+Only what collate's default path runs. s0, s1 and s2 differ only in --rescore-finders (0, 1, 2
+finder cells added to the bulk's reads for each shared assembly); the port takes that number as a
+parameter, so all three come along. The other collate modes (all, maxc, default, h2, e1-e3) and the
+combine options only they or old experiments use (--indel-events, activity sidecars, pooled
+rescoring, --screen-ref-gq, --exclude-positions, diagnostics, decode-once off, per-region queries)
+are not ported: they stay runnable through Java combine until Java is removed.
+
+## Steps
+
+0. Reference outputs and a checker. Java combine runs kept (SCANTK_COLLATE_KEEP=1) on the walkthrough's
+   two 5 Mb regions (6 samples, CRAM and I-read CREV read sources) and the e2e NA12878 slice; a PTA
+   region later. The checker compares what collate uses: per allele and sample the six counts and GT,
+   the indel intervals, the bulk's post-rescoring counts. Java dumps of stages 1-3 (union, lacking
+   positions, intervals, screens) and of stage 4's patched records, for the steps below.
+1. Stages 1-3 in Rust, checked against the Java dump.
+2. Stage 6 on the Java stage 1-5 results (dumped), checked against combine.vcf.
+3. Stage 4, checked against the dumped patched records.
+4. Stage 5, checked against the indel-interval calls in combine.vcf.
+5. In collate, in process: CREV members and reads read in place, one pass over each sample's reads,
+   no temporary files; windows cut where no indel interval or rescoring region crosses, run in
+   parallel with -@; output independent of -@. Java combine kept behind a test switch until Joe signs off.
+6. Java removal (needs Joe): scantk combine, scantk gatk, the Java hc path, the GATK jar and the
+   GATK/htsjdk copies.
+
+## Log
+
+- 2027-01-02: step 0 started: runs/combine_rs/ref (walkthrough regions, Java combine files kept).
+  Java combine got SCANTK_COMBINE_DUMP=DIR (test only): stage3.* after the filter, stage5.* after rescoring
+  and the indel stage (union with kept/dropped, intervals with assembling cells, shared regions, per-sample
+  candidates/pileups/lacking/windows, rescored records and indel calls as VCF). With it on, both regions'
+  .collate files equal the walkthrough check's member for member (locus metrics: only the timing columns).
+  Java: part1 456 CPU s, 2.4 GB; part2 556 CPU s, 3.1 GB (whole collate region, -@ 2).
