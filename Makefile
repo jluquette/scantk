@@ -41,7 +41,7 @@ else
   PLUGIN_LDFLAGS := -shared
 endif
 CREV_SRC := c/crev/zipmember.c c/crev/hfile_crev.c
-TOOLS_SRC := c/tools/main.c c/tools/tool_err.c c/tools/crev_make.c c/tools/crev_info.c c/tools/crev_add.c c/tools/crev_meta.c c/tools/crev_inspect.c c/tools/count_cigars.c c/tools/hc_sites.c c/tools/gvcf_pile.c c/tools/pack.c c/tools/pack_bg.c c/tools/depth_track.c c/tools/hc_score.c c/rough/hc_score_core.c \
+TOOLS_SRC := c/tools/main.c c/tools/tool_err.c c/tools/crev_make.c c/tools/crev_info.c c/tools/crev_add.c c/tools/crev_meta.c c/tools/crev_inspect.c c/tools/count_cigars.c c/tools/hc_sites.c c/tools/gvcf_pile.c c/tools/pack.c c/tools/pack_scan.c c/tools/pack_bg.c c/tools/depth_track.c c/tools/hc_score.c c/rough/hc_score_core.c \
 	c/tools/libscantk_check.c c/crev/zipwrite.c $(CREV_SRC)
 C_HDR := $(wildcard c/crev/*.h c/tools/*.h c/rough/*.h)
 
@@ -88,7 +88,7 @@ build/scantk-collate: build/libscantkcollate.a $(wildcard rust/collate/src/*.rs)
 
 # Rust scantk hc, stage 1 prototype (docs/notes/rust-hc.md): htslib reads into an embedded JVM.
 # pack's pass (scantk hcpileup runs it in the same process): these C files, linked into scantk-hc-rs
-HCRS_PACK_SRC := c/tools/pack.c c/tools/pack_bg.c c/tools/depth_track.c c/tools/crev_make.c c/tools/crev_meta.c \
+HCRS_PACK_SRC := c/tools/pack.c c/tools/pack_scan.c c/tools/pack_bg.c c/tools/depth_track.c c/tools/crev_make.c c/tools/crev_meta.c \
 	c/tools/tool_err.c c/tools/gvcf_pile.c c/crev/zipwrite.c c/crev/zipmember.c
 # Intel GKL 0.9.1's PairHMM and Smith-Waterman kernels (the ones GATK 4.7.0.0 runs): the git submodule
 # third_party/gkl (tag 0.9.1), copied to build/gkl with patches/gkl/*.patch applied. scantk's own C entry points

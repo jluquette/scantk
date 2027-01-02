@@ -2940,3 +2940,14 @@ region assembly (AssemblyRegionIterator's read cache) is a separate later step.
   Checked first: GKL ships no C library (JNI-only exports, no package); fgkl (Fulcrum's Rust rewrite) is not
   GKL-exact in float mode, noted for the macOS work.
 
+- hcpileup stage B (docs/notes/ireads-plan.md, "B as built"): pack's GVCF scan runs on the hc's lines as they
+  are written (c/tools/pack_scan.c), and the hc writes one GVCF per contig that pack hard-links as the member
+  (no rewrite, re-index or re-check). The planned single CRAM decode was dropped for now: the second decode is
+  only ~3.5 of pack's ~16 CPU s per 10 Mb. 10 Mb: 83.8 -> 74.6 CPU s. Whole chr22 (-@ 4): 297.2 -> 280.5 CPU s,
+  RSS 977 -> 992 MB; an allocator-arena guess for the extra RSS was wrong (MALLOC_ARENA_MAX=2: same RSS, +69 CPU s).
+  Two contigs of the Lodato WGS CRAMs: cell and bulk CREVs equal hc + pack. The manifest says gvcfs_from instead
+  of naming temporary files; hcpileup passes --java-options to the bulk's GenotypeGVCFs. tests/hc/hcpileup.sh
+  covers two contigs with a bulk, SCANTK_PK_CHECK=1 and SCANTK_PK=0. Left for later: writing the GVCFs straight
+  into the CREV (~0.5 CPU s per chr22 copy; needs a streaming zip member API).
+- Feature requests added (Joe): GVCF writing through htslib once Java is gone; remove the Java-exactness bridges
+  (jacobian_delta.bin and the like) when exactness is dropped.

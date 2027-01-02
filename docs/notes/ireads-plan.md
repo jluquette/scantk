@@ -57,16 +57,34 @@ decode that stage B removes.
 
 ## Stages
 
-Status (2027-01-02): A built as below with one deviation, D done; B next, then E; C after A, B, D.
-- A as built: the hc writes its GVCF and I reads to OUT.crev.tmp.hc.g.vcf.gz and OUT.crev.tmp.ireads.bam next to
-  the output, then pack's pass (linked in, `pack -s I --i-reads`) writes the CREV; both are removed on success
-  (kept, with a message, if pack fails). Writing the members straight into the CREV waits for stage B, which
-  restructures the pass anyway. The GVCF header records the hcpileup command line; the manifest's
-  pack.gvcf_sources still names the temporary GVCF. tests/hc/hcpileup.sh (make e2e): members equal hc +
+Status (2027-01-02): A built as below with one deviation, D done, B built in another form (below); E next; C after A, B, D.
+- A as built: the hc writes its GVCF and I reads to temporary files next to the output (since B:
+  OUT.crev.tmp.gvcf.CHROM.g.vcf.gz, one per contig, and OUT.crev.tmp.ireads.bam), then pack's pass (linked in,
+  `pack -s I --i-reads`) writes the CREV; both are removed on success (kept, with a message, if pack fails). The
+  GVCF header records the hcpileup command line; since B the manifest says `pack.gvcfs_from: "scantk hcpileup"`
+  instead of naming the temporary GVCFs (gvcf_sources). tests/hc/hcpileup.sh (make e2e): members equal hc +
   `scantk-tools pack -s I` (CRAM up to its file id), reads = the hc's I reads with XI, scheme I + count.
   10 Mb (4643_neuron1, --bulk 4643_liver): 84.0 CPU s, 0.62 GB; --is-bulk (4643_liver): 235.8 CPU s, 2.3 GB.
 - D: collate refuses a panel CREV whose reads are not scheme I unless READS is given (W, W0, K), and a run
   sample's I reads; tests in tests/hc/hc_sites.sh.
+- B as built (not the planned single CRAM decode): profiling showed the second CRAM decode is only about 3.5 of
+  pack's ~16 CPU s per 10 Mb; the rest was pack reading the GVCF text back, re-joining and re-indexing it, and
+  re-checking it before deleting it. So instead:
+  - pack's GVCF scan (the noise/germline tables and the positions to pile up) runs on the hc's lines as the hc
+    writes them (c/tools/pack_scan.c; one counting table per hc thread, summed at the end). The positions are kept
+    in a compact per-contig encoding, about 1.2 MB for whole chr22; pack takes them instead of reading the GVCF.
+  - the hc writes one GVCF per contig (`--per-contig-output true`, with its own index); pack hard-links each one
+    as the contig's member instead of rewriting and re-indexing it, and skips the delete check on a linked file.
+  - measured: 10 Mb 83.8 -> 74.6 CPU s; whole chr22 (4643_neuron1, 4643_liver bulk, -@ 4) 297.2 -> 280.5 CPU s,
+    peak RSS 977 -> 992 MB (the scan's memory does not grow with the region). Two contigs (21, 22, 2 Mb each,
+    Lodato WGS CRAMs): cell and --is-bulk CREVs equal hc + pack member by member.
+  - SCANTK_PK=0 turns the scan off (pack reads the GVCFs back; tests); SCANTK_PK_CHECK=1 checks the scan's fast
+    reference-block parser against pack's general one on every line.
+  - Left out: writing the GVCFs straight into the CREV. Copying them in costs about 0.5 CPU s per chr22 GVCF
+    (241 MB, CRC included), but needs a streaming zip member API and the CREV open across both passes; the bulk's
+    GenotypeGVCFs (Java) also reads the GVCF as a file. The temporary files stay until a later change makes it
+    worth it (it would halve the transient disk use while a CREV is built).
+  - The single CRAM decode (the original B) stays optional: about 3.5 CPU s per 10 Mb.
 
 **A. One binary, two passes (exact against hc + pack).** scantk-hc-rs gains the hcpileup mode: the hc writes the
 GVCF members and the I reads into a new CREV (zip writer from c/crev, linked in), then pack's C code, linked into the
@@ -75,7 +93,7 @@ needs from the open CREV). No temp files. Check: every member except reads.cram 
 `scantk hc` + `scantk pack` on the same inputs; reads.cram = the I reads (same records as `crev make -s W` on the
 hc's I-read BAM, plus XI/XE).
 
-**B. One CRAM decode.** pack's pileup, background and depth counting take reads from the hc's read stream (before
+**B. One CRAM decode (as planned; built differently, see Status).** pack's pileup, background and depth counting take reads from the hc's read stream (before
 the hc's downsampling and MAPQ filter: pack counts every MAPQ-60 read, the hc keeps at most 50 per start). The
 second pass goes away. Check: CREV identical to stage A; CPU and RSS measured.
 

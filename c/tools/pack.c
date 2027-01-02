@@ -50,6 +50,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <getopt.h>
@@ -71,6 +72,7 @@
 
 #include "../crev/zipmember.h"
 #include "crev_build.h"
+#include "pack_scan.h"
 #include "crev_meta.h"
 #include "gvcf_pile.h"
 #include "pack_bg.h"
@@ -249,6 +251,9 @@ static int remove_gvcfs(const pack_t *P, const char *crev)
         kputs(".tbi", &name); kputs(".tbi", &jp);
         if (member_matches(cfd, crev, name.s, jp.s) < 0) { ret = -1; break; }
         jp.l -= 4; jp.s[jp.l] = 0;
+        struct stat sj, sp;
+        if (j->nparts == 1 && stat(jp.s, &sj) == 0 && stat(j->parts[0].path, &sp) == 0 && sj.st_dev == sp.st_dev && sj.st_ino == sp.st_ino)
+            continue;   /* the joined GVCF is the part itself (linked): its records are the part's */
         htsFile *jf = hts_open(jp.s, "r");
         tbx_t *jt = jf ? tbx_index_load(jp.s) : NULL;
         hts_itr_t *ji = jt ? tbx_itr_querys(jt, j->chrom) : NULL;
@@ -320,8 +325,21 @@ static int part_cmp(const void *a, const void *b)
 }
 
 /* A worker's job: read a chromosome's GVCF parts in order, find the positions to pile up. */
+static int check_cover(pack_t *P, job_t *j);
+
+/* scantk hcpileup: the hc scanned its own GVCF lines (pack_scan.c); only the result is taken here */
+static int take_job(pack_t *P, job_t *j)
+{
+    int r = pk_take_contig(pack_prescanned, j->chrom, &j->cov_first, &j->cov_last, &j->T, &j->pv);
+    if (r < 0) return -1;
+    if (r > 0) { tool_err(TOOL, "the hc wrote no records for %s", j->chrom); return -1; }
+    j->T.m = j->T.n;
+    return check_cover(P, j);
+}
+
 static int scan_job(pack_t *P, job_t *j)
 {
+    if (pack_prescanned) return take_job(P, j);
     long long expect = -1, prevpos = -1;
     kstring_t prev = {0};
     int ret = 0;
@@ -374,19 +392,26 @@ static int scan_job(pack_t *P, job_t *j)
         if (r < 0) ret = -1;
         gvcf_close(&g);
     }
-    if (ret == 0 && (j->cov_first != j->idx_first || j->cov_last != j->idx_last)) {
-        tool_err(TOOL, "%s: the GVCF records cover %lld-%lld, but their indexes said %lld-%lld (reads were read for the latter)",
-                 j->chrom, j->cov_first, j->cov_last, j->idx_first, j->idx_last);
-        ret = -1;
-    }
-    if (ret == 0 && (j->cov_first != 1 || j->cov_last != j->length))
-        fprintf(stderr, "scantk pack: WARNING: the GVCFs cover only %s:%lld-%lld of %s (%lld positions). collate regions "
-                "must lie inside it; refine's AB model and phasing use whole chromosomes, so use whole chromosomes for "
-                "real runs.\n", j->chrom, j->cov_first, j->cov_last, j->chrom, j->length);
+    if (ret == 0) ret = check_cover(P, j);
     free(prev.s);
     if (ret == 0) { pthread_mutex_lock(&P->mu); bg_acc_add(&P->bg, &acc); pthread_mutex_unlock(&P->mu); }
     bg_acc_free(&acc); bg_scan_free(&bs);
     return ret;
+}
+
+static int check_cover(pack_t *P, job_t *j)
+{
+    (void)P;
+    if (j->cov_first != j->idx_first || j->cov_last != j->idx_last) {
+        tool_err(TOOL, "%s: the GVCF records cover %lld-%lld, but their indexes said %lld-%lld (reads were read for the latter)",
+                 j->chrom, j->cov_first, j->cov_last, j->idx_first, j->idx_last);
+        return -1;
+    }
+    if (j->cov_first != 1 || j->cov_last != j->length)
+        fprintf(stderr, "scantk pack: WARNING: the GVCFs cover only %s:%lld-%lld of %s (%lld positions). collate regions "
+                "must lie inside it; refine's AB model and phasing use whole chromosomes, so use whole chromosomes for "
+                "real runs.\n", j->chrom, j->cov_first, j->cov_last, j->chrom, j->length);
+    return 0;
 }
 
 static void *worker(void *arg)
@@ -644,6 +669,18 @@ static int join_part(BGZF *out, const char *path, const char *chrom, int header)
 }
 
 /* join chromosome k's parts into its joined file and index it */
+/* 1 if the tabix-indexed GVCF `path` holds records of `chrom` only */
+static int only_chrom(const char *path, const char *chrom)
+{
+    int ns = 0, r = 0;
+    tbx_t *tbx = tbx_index_load(path);
+    const char **names = tbx ? tbx_seqnames(tbx, &ns) : NULL;
+    if (names && ns == 1 && strcmp(names[0], chrom) == 0) r = 1;
+    free(names);
+    if (tbx) tbx_destroy(tbx);
+    return r;
+}
+
 static int join_chrom(pack_t *P, int k)
 {
     job_t *j = &P->J[k];
@@ -655,6 +692,16 @@ static int join_chrom(pack_t *P, int k)
         if (chrom_line(j->parts[q].path, &other) < 0 || strcmp(first.s, other.s) != 0) {
             tool_err(TOOL, "%s and %s have different samples (or no #CHROM line)", j->parts[0].path, j->parts[q].path); goto done;
         }
+    if (j->nparts == 1 && only_chrom(j->parts[0].path, j->chrom)) {
+        /* one part holding only this chromosome (scantk hcpileup's per-contig GVCFs): it is the joined GVCF, and
+         * its index (the hc's equals a rebuilt one) is the joined index; linked, not copied */
+        kstring_t a = {0}, b = {0};
+        ksprintf(&a, "%s.tbi", j->parts[0].path); ksprintf(&b, "%s.tbi", path.s);
+        int ok = access(a.s, R_OK) == 0 && link(j->parts[0].path, path.s) == 0;
+        if (ok && link(a.s, b.s) != 0) { unlink(path.s); ok = 0; }
+        free(a.s); free(b.s);
+        if (ok) { ret = 0; goto done; }
+    }
     BGZF *out = bgzf_open(path.s, "w");
     if (!out) { tool_err(TOOL, "cannot create %s", path.s); goto done; }
     for (int q = 0; q < j->nparts; q++)
@@ -784,14 +831,18 @@ static int on_done(void *ctx, const sam_hdr_t *hdr, kstring_t *m)
         ksprintf(m, "%s\"%s\": [", k ? ", " : "", P->J[k].chrom);
         ksprintf(m, "\"hc/%s.g.vcf.gz\"]", P->J[k].chrom);
     }
-    ksprintf(m, "}, \"gvcf_sources\": {");
-    for (int k = 0; k < P->nj; k++) {
-        ksprintf(m, "%s\"%s\": [", k ? ", " : "", P->J[k].chrom);
-        for (int q = 0; q < P->J[k].nparts; q++) ksprintf(m, "%s\"%s\"", q ? ", " : "", base_name(P->J[k].parts[q].path));
-        kputc(']', m);
+    if (pack_gvcfs_from_hc) ksprintf(m, "}, \"gvcfs_from\": \"scantk hcpileup\"");
+    else {
+        ksprintf(m, "}, \"gvcf_sources\": {");
+        for (int k = 0; k < P->nj; k++) {
+            ksprintf(m, "%s\"%s\": [", k ? ", " : "", P->J[k].chrom);
+            for (int q = 0; q < P->J[k].nparts; q++) ksprintf(m, "%s\"%s\"", q ? ", " : "", base_name(P->J[k].parts[q].path));
+            kputc(']', m);
+        }
     }
-    ksprintf(m, "}, \"evidence\": {\"member\": \"evidence.tsv.gz\", \"positions\": %lld, \"rows\": %lld, \"snv\": %lld, "
-             "\"indel\": %lld, \"left_out_in_gvcf\": %lld}", P->n_pos, P->n_rows, P->n_snv, P->n_indel, P->n_in_gvcf);
+    ksprintf(m, "%s\"evidence\": {\"member\": \"evidence.tsv.gz\", \"positions\": %lld, \"rows\": %lld, \"snv\": %lld, "
+             "\"indel\": %lld, \"left_out_in_gvcf\": %lld}", pack_gvcfs_from_hc ? ", " : "}, ", P->n_pos, P->n_rows, P->n_snv, P->n_indel, P->n_in_gvcf);
+    if (pack_prescanned && pk_acc(pack_prescanned, &P->bg) < 0) return -1;
     if (bg_write(TOOL, &P->bg, P->noise_path, P->nbulk ? P->germ_path : NULL) < 0) return -1;
     ksprintf(m, ", \"background\": {\"noise\": \"stats/noise.tsv.gz\", \"germline\": %s, \"bulks\": [",
              P->nbulk ? "\"stats/germline.tsv.gz\"" : "null");
@@ -1113,6 +1164,11 @@ int pack_main(int argc, char **argv)
         P.join_started = 1;
     }
     if (bg_acc_init(&P.bg) < 0) { tool_err(TOOL, "out of memory"); goto done; }
+    if (pack_prescanned && (pk_pmin(pack_prescanned) != P.pmin || pk_nbulk(pack_prescanned) != P.nbulk)) {
+        tool_err(TOOL, "the hc's scan used other settings (--pileup-min-alt %d, %d bulks) than pack (%d, %d)",
+                 pk_pmin(pack_prescanned), pk_nbulk(pack_prescanned), P.pmin, P.nbulk);
+        goto done;
+    }
     {
         kstring_t t = {0};
         ksprintf(&t, "%s.tmp.noise.tsv.gz", out); P.noise_path = t.s;

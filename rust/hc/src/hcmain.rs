@@ -19,6 +19,38 @@ extern "C" {
     fn sk_tbx_idx_new(off0: u64) -> *mut c_void;
     fn sk_tbx_idx_push(idx: *mut c_void, tid: c_int, beg: i64, end: i64, off: u64) -> c_int;
     fn sk_tbx_idx_save(idx: *mut c_void, final_off: u64, names: *const c_char, l_nm: c_int, path: *const c_char) -> c_int;
+    fn pk_unit_new(s: *mut c_void) -> *mut c_void;
+    fn pk_unit_line(u: *mut c_void, line: *const u8, len: usize) -> c_int;
+    fn pk_unit_done(u: *mut c_void) -> c_int;
+    fn pk_commit(s: *mut c_void, u: *mut c_void) -> c_int;
+    fn pk_unit_free(u: *mut c_void);
+}
+
+/// scantk hcpileup: pack's scan of the GVCF lines (c/tools/pack_scan.c), run on each unit's final lines as
+/// the workers write them, the units committed in output order by the writer; null for a plain hc
+static PK: std::sync::atomic::AtomicPtr<c_void> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+pub fn set_pack_scan(s: *mut c_void) { PK.store(s, std::sync::atomic::Ordering::SeqCst); }
+
+/// a unit's scan (pk_unit_t), moved from its worker to the writer
+struct PkUnit(*mut c_void);
+unsafe impl Send for PkUnit {}
+impl Default for PkUnit { fn default() -> Self { PkUnit(std::ptr::null_mut()) } }
+impl Drop for PkUnit { fn drop(&mut self) { if !self.0.is_null() { unsafe { pk_unit_free(self.0) } } } }
+impl PkUnit {
+    fn new() -> PkUnit {
+        let s = PK.load(std::sync::atomic::Ordering::SeqCst);
+        if s.is_null() { return PkUnit::default(); }
+        let u = unsafe { pk_unit_new(s) };
+        if u.is_null() { die("out of memory (the pack scan)"); }
+        PkUnit(u)
+    }
+    /// in output order (the writer)
+    fn commit(&mut self) -> Result<(), String> {
+        if self.0.is_null() { return Ok(()); }
+        let u = std::mem::replace(&mut self.0, std::ptr::null_mut());
+        if unsafe { pk_commit(PK.load(std::sync::atomic::Ordering::SeqCst), u) } != 0 { return Err("the pack scan failed".into()); }
+        Ok(())
+    }
 }
 
 fn put_varint(v: &mut Vec<u8>, mut x: u64) {
@@ -165,7 +197,7 @@ fn unit_bytes(o: &UnitOut, g: &GzOut) -> usize {
 /// compressed bytes and no unit's text is held whole.
 /// Also each line's tabix interval (parsed here, in the worker) and length, for the writer's index.
 #[derive(Default)]
-struct Gz { text: Vec<u8>, comp: usize, scanned: usize, last_beg: i64, out: GzOut }
+struct Gz { text: Vec<u8>, comp: usize, scanned: usize, last_beg: i64, out: GzOut, pk: PkUnit }
 
 /// the current output is uncompressed (set per output, before its traversal)
 static PLAIN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -173,7 +205,7 @@ static PLAIN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new
 /// A unit's BGZF blocks: bytes, each block's (compressed, uncompressed) size, and per line the varints
 /// zigzag(begin - previous begin), zigzag(end - begin), length with the newline.
 #[derive(Default)]
-struct GzOut { bytes: Vec<u8>, blocks: Vec<(u32, u32)>, lines: Vec<u8>, nlines: usize }
+struct GzOut { bytes: Vec<u8>, blocks: Vec<(u32, u32)>, lines: Vec<u8>, nlines: usize, pk: PkUnit }
 
 impl Gz {
     fn push(&mut self, t: &str) -> Result<(), String> {
@@ -181,6 +213,9 @@ impl Gz {
         let n = self.text.len();
         while let Some(i) = self.text[self.scanned..n].iter().position(|&c| c == b'\n') {
             let le = self.scanned + i;
+            if !self.pk.0.is_null() && unsafe { pk_unit_line(self.pk.0, self.text[self.scanned..].as_ptr(), le - self.scanned) } != 0 {
+                return Err("the pack scan failed".into());
+            }
             let (b, e) = parse_line(&mut self.text, self.scanned, le)?;
             put_varint(&mut self.out.lines, zz(b - self.last_beg));
             put_varint(&mut self.out.lines, zz(e - b));
@@ -217,7 +252,10 @@ impl Gz {
     fn finish(mut self) -> Result<GzOut, String> {
         if self.scanned != self.text.len() { return Err("a unit's text does not end with a newline".into()); }
         if self.text.len() > self.comp { let (a, n) = (self.comp, self.text.len() - self.comp); self.block(a, n)?; }
-        Ok(self.out)
+        if !self.pk.0.is_null() { unsafe { pk_unit_done(self.pk.0) }; }
+        let mut o = std::mem::take(&mut self.out);
+        o.pk = std::mem::take(&mut self.pk);
+        Ok(o)
     }
 }
 
@@ -334,6 +372,7 @@ pub fn hc_run(a: &[String], cmd: Option<String>) {
     crate::prof::start();
     unsafe { sk_set_ftz() };   // as GKL's PairHMM init sets it for GATK (per thread)
     let (mut settings, mut refp, mut reads, mut outp, mut dbsnp, mut alleles) = (None, None, None, None, None, None);
+    let mut per_contig = false;
     let mut iout: Option<String> = None;
     let mut mmq_outs: Vec<String> = Vec::new();
     let mut ivals: Vec<String> = Vec::new();
@@ -384,6 +423,8 @@ pub fn hc_run(a: &[String], cmd: Option<String>) {
             "--alleles" => alleles = Some(match alleles { Some(a) => format!("{}\n{}", a, v), None => v }),   // repeatable: the union
             "--i-reads-output" => iout = Some(v),
             "--mmq-output" => mmq_outs.push(v),
+            // scantk hcpileup: one GVCF per contig, OUT.CHROM.g.vcf.gz (pack then links each as its member)
+            "--per-contig-output" => per_contig = v == "true",
             x => die(&format!("unknown option {}\n{}", x, USAGE)),
         }
         i += 2;
@@ -456,8 +497,10 @@ pub fn hc_run(a: &[String], cmd: Option<String>) {
     // plain text (GATK would add a Tribble .idx, which nothing in scantk reads; not written)
     let plain = !(outp.ends_with(".gz") || outp.ends_with(".bgz"));
     if outp.ends_with(".bcf") { die(&format!("{}: BCF output is not supported (use .g.vcf.gz)", outp)); }
+    if per_contig && (plain || many) { die("--per-contig-output needs one .g.vcf.gz output"); }
     PLAIN.store(plain, std::sync::atomic::Ordering::Relaxed);
-    let (w, mut ix) = if plain {
+    let contig_path = |c: &str| format!("{}.{}.g.vcf.gz", outp.trim_end_matches(".gz").trim_end_matches(".bgz").trim_end_matches(".g.vcf").trim_end_matches(".vcf"), c);
+    let open_out = |outp: &str| -> (*mut c_void, Ix) { if plain {
         use std::io::Write;
         let mut f = std::fs::File::create(&outp).unwrap_or_else(|e| die(&format!("cannot write {}: {}", outp, e)));
         f.write_all(h.as_bytes()).unwrap_or_else(|e| die(&format!("writing {} failed: {}", outp, e)));
@@ -472,7 +515,8 @@ pub fn hc_run(a: &[String], cmd: Option<String>) {
         if unsafe { bgzf_flush(w) } != 0 { die(&format!("writing {} failed", outp)); }
         let a = unsafe { sk_bgzf_tell(w) } >> 16;
         (w, Ix::new(a))
-    };
+    } };
+    let mut cur: Option<(*mut c_void, Ix)> = if per_contig { None } else { Some(open_out(&outp)) };
     // --i-reads-output: BAM through the same BGZF writer (no index, as ScantkHC)
     let iw = iout.as_ref().map(|p| {
         let c = cs(p);
@@ -497,6 +541,9 @@ pub fn hc_run(a: &[String], cmd: Option<String>) {
     let mut nu_all = 0;
     let mut forced_reader = alleles.as_ref().map(|p| crate::dbsnp::Forced::open(p).unwrap_or_else(|e| die(&e)));
     for (contig, civs) in &contigs {
+        let outp = if per_contig { contig_path(contig) } else { outp.clone() };
+        if per_contig { cur = Some(open_out(&outp)); }
+        let (w, ix) = { let c = cur.as_mut().unwrap(); (c.0, &mut c.1) };
         // forced-allele spans (ScantkHC.rustShard / forcedSpans)
         let (lo, hi) = (civs[0].0, civs[civs.len() - 1].1);
         let forced = match forced_reader.as_mut() {
@@ -514,7 +561,7 @@ pub fn hc_run(a: &[String], cmd: Option<String>) {
             // one unit: its text straight to the writer
             let sp = open_source(&reads, &refp, &r, dbsnp.as_deref(), alleles.as_deref(), iout.is_some()).unwrap_or_else(|e| die(&e));
             // streamed: blocks compressed here and written raw as they fill (about 1 MB at a time)
-            let mut gz = Gz::default();
+            let mut gz = Gz { pk: PkUnit::new(), ..Default::default() };
             let mut fresh = true;
             let mut f = |t: &str| {
                 gz.push(t).unwrap_or_else(|e| die(&e));
@@ -527,11 +574,13 @@ pub fn hc_run(a: &[String], cmd: Option<String>) {
             crate::progress::unit_start(0, lo, hi);
             let mut o = drive_unit(unsafe { &mut *sp }, contig, &units[0], None, &forced, Some(&mut f)).unwrap_or_else(|e| die(&e));
             crate::progress::unit_done();
-            let g = gz.finish().unwrap_or_else(|e| die(&e));
+            let mut g = gz.finish().unwrap_or_else(|e| die(&e));
+            g.pk.commit().unwrap_or_else(|e| die(&e));
             ix.feed(w, contig, g, fresh).unwrap_or_else(|e| die(&format!("writing {}: {}", outp, e)));
             rs_close(sp);
             iflush(&mut o.ireads);
             add(&mut total, &o.stats);
+            if per_contig { let (w, ix) = cur.take().unwrap(); close_out(w, ix, &outp); }
             continue;
         }
         // workers take units in order, at most 4 x threads ahead of the writer, or up to 64 x threads ahead
@@ -567,7 +616,7 @@ pub fn hc_run(a: &[String], cmd: Option<String>) {
                         let i = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         if i >= nu { break; }
                         let u0 = t0.elapsed().as_secs_f64();
-                        let mut gz = Gz::default();
+                        let mut gz = Gz { pk: PkUnit::new(), ..Default::default() };
                         let mut gerr: Option<String> = None;
                         let mut f = |t: &str| if let Err(e) = gz.push(t) { gerr.get_or_insert(e); };
                         let (pa, pb) = uspan(i);
@@ -595,7 +644,8 @@ pub fn hc_run(a: &[String], cmd: Option<String>) {
                         g = cv.wait(g).unwrap();
                     }
                 };
-                let (mut o, gzb) = o.unwrap_or_else(|e| die(&e));
+                let (mut o, mut gzb) = o.unwrap_or_else(|e| die(&e));
+                gzb.pk.commit().unwrap_or_else(|e| die(&e));
                 held.fetch_sub(unit_bytes(&o, &gzb), std::sync::atomic::Ordering::SeqCst);
                 if let Some(p) = &prev { check_handover(p, &o, &units[i], contig).unwrap_or_else(|e| die(&e)); }
                 cir.merge(std::mem::take(&mut o.ireads));
@@ -615,6 +665,7 @@ pub fn hc_run(a: &[String], cmd: Option<String>) {
             let mut o = std::fs::OpenOptions::new().create(true).append(true).open(f).unwrap_or_else(|e| die(&format!("{}: {}", f, e)));
             o.write_all(txt.as_bytes()).unwrap_or_else(|e| die(&format!("{}: {}", f, e)));
         }
+        if per_contig { let (w, ix) = cur.take().unwrap(); close_out(w, ix, &outp); }
     }
     if let (Some(w), Some(p)) = (iw, iout.as_ref()) {
         if unsafe { sk_bgzf_close(w) } != 0 { die(&format!("closing {} failed", p)); }
@@ -624,7 +675,8 @@ pub fn hc_run(a: &[String], cmd: Option<String>) {
     let names: Vec<&str> = contigs.iter().map(|c| c.0.as_str()).collect();
     let label = if many { format!("{} (MAPQ {}+: {})", names.join(","), opts.call_mmq, outp) } else { names.join(",") };
     crate::progress::stop();
-    finish(w, ix, &outp, &label, nu_all, total, t0, t1, positions);
+    if let Some((w, ix)) = cur.take() { close_out(w, ix, &outp); }
+    report(&label, nu_all, total, t0, t1, positions);
     }
 }
 
@@ -749,10 +801,16 @@ fn intervals(ivals: &[String], refp: &str) -> Result<Vec<(String, Vec<(i64, i64)
 
 /// Closes and indexes the output and reports.
 #[allow(clippy::too_many_arguments)]
-fn finish(w: *mut c_void, ix: Ix, outp: &str, contig: &str, nu: usize, total: DriveStats, t0: std::time::Instant,
-          t1: std::time::Instant, positions: i64) {
+/// the outputs written, in order (scantk hcpileup takes its per-contig GVCFs from here)
+pub static WRITTEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+fn close_out(w: *mut c_void, ix: Ix, outp: &str) {
     if !w.is_null() && unsafe { sk_bgzf_close(w) } != 0 { die(&format!("closing {} failed", outp)); }
     ix.save(outp);   // hts_idx_save_as adds .tbi (none for plain output)
+    WRITTEN.lock().unwrap().push(outp.to_string());
+}
+
+fn report(contig: &str, nu: usize, total: DriveStats, t0: std::time::Instant, t1: std::time::Instant, positions: i64) {
     eprintln!("scantk-hc-rs hc: {} in {} units, {} regions ({} active), {} lines; setup {:.2} s, traversal {:.2} s (wall)",
         contig, nu, total.regions, total.active, total.lines, (t1 - t0).as_secs_f64(), t1.elapsed().as_secs_f64());
     if total.lines as i64 != positions { die(&format!("{} lines for {} positions", total.lines, positions)); }
