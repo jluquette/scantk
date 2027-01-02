@@ -557,67 +557,100 @@ pub struct ScoreStats { pub scorings: usize, pub overrides: usize,
 pub fn score_all(c: &Combine, all: &[Vec<Shared>]) -> R<(Vec<BTreeMap<i64, String>>, ScoreStats)> {
     let mut st = ScoreStats::default();
     st.per = all.iter().map(|x| vec![(0, 0, 0); x.len()]).collect();
-    let mut over: Vec<BTreeMap<i64, String>> = vec![BTreeMap::new(); c.cells.len()];
     let min_bq = match hc_arg(&c.o.hc_args, "--min-base-quality-score") { Some(v) => v.parse().map_err(|_| "--hc-args: --min-base-quality-score")?, None => 10 };
-    crate::geno::set_nhap(false);
-    for (ci, cell) in c.cells.iter().enumerate() {
-        let probe = Reads::open(&cell.reads, &c.o.reference)?;
-        let mut rg: Vec<String> = probe.rg_sample.keys().map(|k| String::from_utf8_lossy(k).into_owned()).collect();
-        rg.sort();
-        drop(probe);
-        let o = crate::settings::Opts { min_bq, call_mmq: c.o.mmq, low_mmq: c.o.low_mmq.unwrap_or(-1), pairs: false, low_min: 20, max_start: 50 };
-        let mut rec = crate::settings::build(&o, &rg);
-        let mut ai = rec.ints("asm", 0)?;
-        ai[9] = c.o.max_haplotypes;
-        let l10 = rec.doubles("asm", 1)?;
-        rec.0.insert("asm".into(), vec![crate::rec::i32s(&ai), crate::rec::f64s(&l10)]);
-        let sp = crate::hcmain::open_source(&cell.reads, &c.o.reference, &rec, c.o.dbsnp.as_deref(), None, false)?;
-        let s = unsafe { &mut *sp };
-        // each cell's engine keeps its own upstream-deletion state, from empty
-        let mut upstream: (i32, Vec<(i64, i64)>) = (-1, Vec::new());
-        let r = (|| -> R<()> {
-            for (wi, (w, shared)) in c.works.iter().zip(all).enumerate() {
-                let mine: Vec<&Shared> = shared.iter().filter(|x| x.scored.contains(&ci)).collect();
-                let Some(first) = mine.first() else { continue };
-                // the given alleles: the union
-                let mut recs = Vec::new();
-                for (p, al) in &w.union {
-                    let r = w.refs.get(p).ok_or("union position without a reference allele")?;
-                    recs.push((*p, p + r.len() as i64 - 1, false, r.as_bytes().to_vec(), al.iter().map(|a| a.as_bytes().to_vec()).collect()));
-                }
-                crate::source::set_forced(s, crate::dbsnp::Forced::from_records(&w.contig, recs));
-                let rd = Reads::open(&cell.reads, &c.o.reference)?;
-                let clen = rd.tid(&w.contig).map(|t| rd.contig_len[t]).ok_or_else(|| format!("{}: not in {}", w.contig, cell.reads))?;
-                let lo = (first.padded.0 - TAPE_SAFETY).max(1);
-                let hi = (mine.last().unwrap().padded.1 + TAPE_SAFETY).min(clen);
-                let mut cr = CellReads::new(rd, &w.contig, lo, hi, first.padded.0, c.o.mmq, c.o.low_mmq, 50)?;
-                for sh in mine {
-                    let (hi_r, lo_r) = cr.overlapping(sh.padded.0, sh.padded.1)?;
-                    crate::geno::upstream_restore(upstream.clone());
-                    let t_sc = std::time::Instant::now();
-                    let text = crate::source::score_region(s, &w.contig, sh.span, sh.padded, &hi_r, &lo_r, sh.rec.as_ref().map(|x| x.haps.as_slice()));
-                    upstream = crate::geno::upstream_save();
-                    let text = text?;
-                    st.scorings += 1;
-                    let pr = &mut st.per[wi][sh.id];
-                    pr.0 += 1; pr.1 += hi_r.len(); pr.2 += t_sc.elapsed().as_nanos() as u64;
-                    for line in text.lines() {
-                        let p: i64 = line.split('\t').nth(1).and_then(|x| x.parse().ok()).ok_or("a record without POS")?;
-                        if sh.loci.contains(&p) && cell.lack.contains(&p) && !over[ci].contains_key(&p) {
-                            over[ci].insert(p, line.to_string());
-                            st.overrides += 1;
-                        }
+    // cells in parallel (--threads): each has its own engine and upstream-deletion state, the geno
+    // settings are thread-local, and the results are gathered in cell order
+    let n = c.cells.len();
+    let nt = c.o.threads.min(n).max(1);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let slots: Vec<std::sync::Mutex<Option<R<CellScore>>>> = (0..n).map(|_| std::sync::Mutex::new(None)).collect();
+    let work = || {
+        crate::geno::set_nhap(false);
+        loop {
+            let ci = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if ci >= n { break; }
+            crate::geno::upstream_restore((-1, Vec::new()));
+            let r = score_cell(c, all, ci, min_bq);
+            *slots[ci].lock().unwrap() = Some(r);
+        }
+        crate::geno::upstream_restore((-1, Vec::new()));
+        crate::geno::set_nhap(true);
+    };
+    if nt <= 1 { work(); } else {
+        std::thread::scope(|sc| { for _ in 0..nt { sc.spawn(|| { unsafe { sk_set_ftz() }; work() }); } });
+    }
+    let mut over = Vec::with_capacity(n);
+    for m in slots {
+        let x = m.into_inner().unwrap().unwrap_or_else(|| Err("score_all: a cell was not run".into()))?;
+        st.scorings += x.scorings;
+        st.overrides += x.over.len();
+        for (w, v) in x.per.iter().enumerate() { for (i, y) in v.iter().enumerate() { let t = &mut st.per[w][i]; t.0 += y.0; t.1 += y.1; t.2 += y.2; } }
+        over.push(x.over);
+    }
+    Ok((over, st))
+}
+
+extern "C" { fn sk_set_ftz(); }
+
+/// One cell's stage 4c: its overrides, scorings and per-region (samples, reads, ns) counts.
+struct CellScore { over: BTreeMap<i64, String>, scorings: usize, per: Vec<Vec<(usize, usize, u64)>> }
+
+fn score_cell(c: &Combine, all: &[Vec<Shared>], ci: usize, min_bq: i32) -> R<CellScore> {
+    let cell = &c.cells[ci];
+    let mut cs = CellScore { over: BTreeMap::new(), scorings: 0, per: all.iter().map(|x| vec![(0, 0, 0); x.len()]).collect() };
+    let probe = Reads::open(&cell.reads, &c.o.reference)?;
+    let mut rg: Vec<String> = probe.rg_sample.keys().map(|k| String::from_utf8_lossy(k).into_owned()).collect();
+    rg.sort();
+    drop(probe);
+    let o = crate::settings::Opts { min_bq, call_mmq: c.o.mmq, low_mmq: c.o.low_mmq.unwrap_or(-1), pairs: false, low_min: 20, max_start: 50 };
+    let mut rec = crate::settings::build(&o, &rg);
+    let mut ai = rec.ints("asm", 0)?;
+    ai[9] = c.o.max_haplotypes;
+    let l10 = rec.doubles("asm", 1)?;
+    rec.0.insert("asm".into(), vec![crate::rec::i32s(&ai), crate::rec::f64s(&l10)]);
+    let sp = crate::hcmain::open_source(&cell.reads, &c.o.reference, &rec, c.o.dbsnp.as_deref(), None, false)?;
+    let s = unsafe { &mut *sp };
+    // each cell's engine keeps its own upstream-deletion state, from empty
+    let mut upstream: (i32, Vec<(i64, i64)>) = (-1, Vec::new());
+    let r = (|| -> R<()> {
+        for (wi, (w, shared)) in c.works.iter().zip(all).enumerate() {
+            let mine: Vec<&Shared> = shared.iter().filter(|x| x.scored.contains(&ci)).collect();
+            let Some(first) = mine.first() else { continue };
+            // the given alleles: the union
+            let mut recs = Vec::new();
+            for (p, al) in &w.union {
+                let r = w.refs.get(p).ok_or("union position without a reference allele")?;
+                recs.push((*p, p + r.len() as i64 - 1, false, r.as_bytes().to_vec(), al.iter().map(|a| a.as_bytes().to_vec()).collect()));
+            }
+            crate::source::set_forced(s, crate::dbsnp::Forced::from_records(&w.contig, recs));
+            let rd = Reads::open(&cell.reads, &c.o.reference)?;
+            let clen = rd.tid(&w.contig).map(|t| rd.contig_len[t]).ok_or_else(|| format!("{}: not in {}", w.contig, cell.reads))?;
+            let lo = (first.padded.0 - TAPE_SAFETY).max(1);
+            let hi = (mine.last().unwrap().padded.1 + TAPE_SAFETY).min(clen);
+            let mut cr = CellReads::new(rd, &w.contig, lo, hi, first.padded.0, c.o.mmq, c.o.low_mmq, 50)?;
+            for sh in mine {
+                let (hi_r, lo_r) = cr.overlapping(sh.padded.0, sh.padded.1)?;
+                crate::geno::upstream_restore(upstream.clone());
+                let t_sc = std::time::Instant::now();
+                let text = crate::source::score_region(s, &w.contig, sh.span, sh.padded, &hi_r, &lo_r, sh.rec.as_ref().map(|x| x.haps.as_slice()));
+                upstream = crate::geno::upstream_save();
+                let text = text?;
+                cs.scorings += 1;
+                let pr = &mut cs.per[wi][sh.id];
+                pr.0 += 1; pr.1 += hi_r.len(); pr.2 += t_sc.elapsed().as_nanos() as u64;
+                for line in text.lines() {
+                    let p: i64 = line.split('\t').nth(1).and_then(|x| x.parse().ok()).ok_or("a record without POS")?;
+                    if sh.loci.contains(&p) && cell.lack.contains(&p) && !cs.over.contains_key(&p) {
+                        cs.over.insert(p, line.to_string());
                     }
                 }
             }
-            Ok(())
-        })();
-        crate::source::rs_close(sp);
-        r?;
-    }
-    crate::geno::upstream_restore((-1, Vec::new()));
-    crate::geno::set_nhap(true);
-    Ok((over, st))
+        }
+        Ok(())
+    })();
+    crate::source::rs_close(sp);
+    r?;
+    Ok(cs)
 }
 
 /// 3c's check: the overrides against Java's stage5.override.SAMPLE.vcf. Returns a summary line.

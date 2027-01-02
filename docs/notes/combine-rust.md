@@ -191,3 +191,7 @@ are not ported: they stay runnable through Java combine until Java is removed.
   (geno::set_lik_threads; hc stays at 1), gathered in sample order. Nothing that draws from GATK's generator
   or carries state between regions runs in parallel, so output is independent of N. --threads 4: SAME;
   wall 108 -> 88 s / 168 -> 120 s, CPU 130 / 201 s. Limited by the bulk (most reads) being one sample.
+- 2027-01-02: step 5g: stage 4 scoring runs cells in parallel (combine4::score_cell; own engine and
+  upstream-deletion state per cell, thread-local geno settings, gathered in cell order). SAME at --threads
+  1 and 4. --threads 4: stage 4 20 -> 14 s; wall 81 / 110 s, CPU 129 / 200 s; peak 3.1 / 2.8 GB (several
+  cells' engines live at once).
