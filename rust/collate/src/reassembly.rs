@@ -165,14 +165,14 @@ pub fn run(cfg: &Cfg, reference: &str, chrom: &str, start: u32, end: u32, clen: 
         }
         let d1 = format!("{}/round1", dir);
         std::fs::create_dir_all(&d1).map_err(|e| format!("{}: {}", d1, e))?;
-        let o1 = combine(cfg, &forced, chrom, &w, clen, reference, inputs, &slices, &d1)?;
+        let o1 = combine(cfg, &forced, chrom, &w, clen, reference, inputs, &slices, &d1, threads)?;
         let cells: Vec<usize> = (0..inputs.len()).filter(|&i| !cfg.always.iter().any(|a| a == inputs[i].name)).collect();
         let n = forced.len();
         forced.retain(|(p, r, a)| o1.counts.get(&gvcf::normalize(*p, r, a))
             .map_or(false, |v| cells.iter().any(|&i| v[i].map_or(false, |x| x[3] != NA && x[3] >= cfg.min_alt.max(1)))));
         round1 = Some((n, forced.len(), o1.command, t1.elapsed().as_secs_f64()));
     }
-    let mut o = combine(cfg, &forced, chrom, &[(start, end)], clen, reference, inputs, &slices, dir)?;
+    let mut o = combine(cfg, &forced, chrom, &[(start, end)], clen, reference, inputs, &slices, dir, threads)?;
     o.round1 = round1;
     o.seconds = t0.elapsed().as_secs_f64();
     Ok(o)
@@ -180,7 +180,7 @@ pub fn run(cfg: &Cfg, reference: &str, chrom: &str, start: u32, end: u32, clen: 
 
 /// One combine run over the windows (within one region), forcing `extra`.
 fn combine(cfg: &Cfg, extra: &[(u32, String, String)], chrom: &str, windows: &[(u32, u32)], clen: u32, reference: &str,
-           inputs: &[Input], slices: &[String], dir: &str) -> R<Out> {
+           inputs: &[Input], slices: &[String], dir: &str, threads: usize) -> R<Out> {
     let t0 = std::time::Instant::now();
     let (start, end) = (windows.first().map_or(0, |x| x.0), windows.last().map_or(0, |x| x.1));
     let ivf = format!("{}/indel_intervals.tsv", dir);
@@ -225,6 +225,7 @@ fn combine(cfg: &Cfg, extra: &[(u32, String, String)], chrom: &str, windows: &[(
         let s = std::path::Path::new(&scantk()?).parent().and_then(|p| p.parent()).ok_or("scantk's root")?.join("build").join("scantk-hc-rs");
         s.to_string_lossy().into_owned()
     } else { scantk()? };
+    if rust { args.extend(["--threads".into(), threads.to_string()]); }
     let command = std::iter::once(exe.clone()).chain(args.iter().map(|a| if a.contains(' ') { format!("'{}'", a) } else { a.clone() }))
         .collect::<Vec<_>>().join(" ");
     let lf = std::fs::File::create(&log).map_err(|e| format!("{}: {}", log, e))?;

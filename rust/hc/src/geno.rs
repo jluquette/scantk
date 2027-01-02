@@ -1214,8 +1214,10 @@ fn region_lik(haps: &[(&[u8], i64, Cig)], is_ref: &[bool], reads: &[Vec<&crate::
     let prio: Vec<f64> = (0..nh).map(|h| (if is_ref[h] { 1 } else { 0 } + (1 - haps[h].2.len() as i32)) as f64).collect();
     let rhap = crate::realign::Hap { bases: haps[rh].0, start_wrt_ref: haps[rh].1, cigar: haps[rh].2.clone() };
     let _ = rhap.start_wrt_ref;
-    let mut smps = Vec::with_capacity(reads.len());
-    for (si, rs) in reads.iter().enumerate() {
+    // one sample's likelihoods, realignment and output block (None: not possible in Rust)
+    let one = |si: usize| -> Result<Option<(SampleLk, Vec<i32>)>, String> {
+        let rs = &reads[si];
+        let mut out: Vec<i32> = Vec::new();
         let nr = rs.len();
         let mut ints = Vec::with_capacity(4 * nr);
         let (mut bases, mut quals) = (Vec::new(), Vec::new());
@@ -1295,10 +1297,53 @@ fn region_lik(haps: &[(&[u8], i64, Cig)], is_ref: &[bool], reads: &[Vec<&crate::
             let end = w.start + sw::ref_len(&cg) as i64 - 1;
             crate::annot::ARead { name: w.name.clone(), start: w.start, end, cig: cg, rev: w.flag() & 0x10 != 0, mapq: w.mapq, quals: w.quals.clone() }
         }).collect();
-        smps.push(SampleLk { span, lk, reads: areads, filt, wreads });
+        Ok(Some((SampleLk { span, lk, reads: areads, filt, wreads }, out)))
+    };
+    // samples in parallel (set_lik_threads; combine's -@), gathered in sample order: the same output and
+    // the same first failure as one sample after another
+    let nt = LIK_THREADS.load(std::sync::atomic::Ordering::Relaxed).min(reads.len()).max(1);
+    let res: Vec<Result<Option<(SampleLk, Vec<i32>)>, String>> = if nt <= 1 {
+        let mut v = Vec::with_capacity(reads.len());
+        for si in 0..reads.len() {
+            let r = one(si);
+            let stop = !matches!(r, Ok(Some(_)));
+            v.push(r);
+            if stop { break; }
+        }
+        v
+    } else {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let slots: Vec<std::sync::Mutex<Option<Result<Option<(SampleLk, Vec<i32>)>, String>>>> =
+            (0..reads.len()).map(|_| std::sync::Mutex::new(None)).collect();
+        std::thread::scope(|sc| {
+            for _ in 0..nt {
+                sc.spawn(|| {
+                    unsafe { sk_set_ftz() };
+                    loop {
+                        let si = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if si >= reads.len() { break; }
+                        let r = one(si);
+                        *slots[si].lock().unwrap() = Some(r);
+                    }
+                });
+            }
+        });
+        slots.into_iter().map(|m| m.into_inner().unwrap().unwrap_or_else(|| Err("region_lik: a sample was not run".into()))).collect()
+    };
+    let mut smps = Vec::with_capacity(reads.len());
+    for r in res {
+        match r? {
+            Some((sl, o)) => { smps.push(sl); out.extend_from_slice(&o); }
+            None => return Ok(None),
+        }
     }
     Ok(Some(smps))
 }
+
+/// Threads for region_lik's samples (1: one after another). combine sets it from -@; hc leaves it at 1.
+static LIK_THREADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+pub fn set_lik_threads(n: usize) { LIK_THREADS.store(n.max(1), std::sync::atomic::Ordering::Relaxed); }
+extern "C" { fn sk_set_ftz(); }
 
 /// gls_ffi, or with region (4c's kept reads with their sample indices, and the settings) the same from
 /// Rust's own reads: out then starts with nsamples and region_lik's block ([-3]: not possible in Rust).

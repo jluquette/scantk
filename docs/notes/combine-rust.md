@@ -187,3 +187,7 @@ are not ported: they stay runnable through Java combine until Java is removed.
   text is never held whole) and splits only lines with a real ALT. Candidates 18.5 -> 9.3 s; output SAME;
   combine CPU 139 / 218 s (Java 359 / 489). Stage times now (part 1): stages 1-3 18 s, stage 4 20 s,
   stage 5 59 s (likelihoods 41 s), stage 6 15 s.
+- 2027-01-02: step 5f: combine --threads N (collate passes its -@): region_lik runs samples on scoped threads
+  (geno::set_lik_threads; hc stays at 1), gathered in sample order. Nothing that draws from GATK's generator
+  or carries state between regions runs in parallel, so output is independent of N. --threads 4: SAME;
+  wall 108 -> 88 s / 168 -> 120 s, CPU 130 / 201 s. Limited by the bulk (most reads) being one sample.

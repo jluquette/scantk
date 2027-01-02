@@ -59,6 +59,8 @@ pub struct Opts {
     pub output: String,
     /// the command line, for the output header
     pub cmdline: String,
+    /// worker threads (--threads; output independent of it)
+    pub threads: usize,
 }
 
 fn parse_interval(s: &str) -> R<(String, i64, i64)> {
@@ -73,7 +75,7 @@ pub fn parse(a: &[String]) -> R<Opts> {
                        min_cell_alt_reads: 0, always: vec![], panel: vec![], extra_alleles: None, locus_metrics: None,
                        indel_intervals_output: None, hc_args: "--dont-use-soft-clipped-bases --min-base-quality-score 10".into(),
                        dbsnp: None, intervals: vec![], reference: String::new(), output: String::new(),
-                       cmdline: std::iter::once("scantk-hc-rs combine".to_string()).chain(a.iter().map(|x| if x.contains(' ') { format!("'{}'", x) } else { x.clone() })).collect::<Vec<_>>().join(" ") };
+                       threads: 1, cmdline: std::iter::once("scantk-hc-rs combine".to_string()).chain(a.iter().map(|x| if x.contains(' ') { format!("'{}'", x) } else { x.clone() })).collect::<Vec<_>>().join(" ") };
     let mut rescore_assembly = String::from("none");
     let mut i = 0;
     while i < a.len() {
@@ -100,6 +102,7 @@ pub fn parse(a: &[String]) -> R<Opts> {
             "-R" | "--reference" => o.reference = v()?,
             "-O" | "--output" => o.output = v()?,
             "--java-options" => {}
+            "--threads" | "-@" => o.threads = (num(v()?)? as usize).max(1),
             _ => return Err(format!("{}: not supported by the Rust combine (collate's s0-s2 path only; \
                                      the Java combine keeps the other options)", k)),
         }
@@ -730,6 +733,7 @@ pub fn combine_mode(a: &[String]) -> ! {
     let o = parse(a).unwrap_or_else(|e| die(e));
     let mut c = Combine::new(o).unwrap_or_else(|e| die(e));
     unsafe { sk_set_ftz() };   // PairHMM under flush-to-zero, as GKL's init sets it for GATK (and scantk hc does)
+    crate::geno::set_lik_threads(c.o.threads);
     c.stages123().unwrap_or_else(|e| die(e));
     c.dump("stage3").unwrap_or_else(|e| die(e));
     if let Ok(dir) = std::env::var("SCANTK_COMBINE_FROM") {
