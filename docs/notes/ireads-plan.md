@@ -82,9 +82,7 @@ Status (2027-01-02): A built as below with one deviation, D done, B built in ano
     reference-block parser against pack's general one on every line.
   - The single CRAM decode (the original B) is not planned. The decode itself is threaded (htslib pool: 3.5 CPU
     s, 0.9 s wall per 10 Mb at 4 threads); the pass's main loop is not, so the pass takes about 1.5 s wall per
-    10 Mb at any -@ (about 7.5 min per genome). Next: split the pass by region across threads (each its own
-    CRAM iterator, depth, evidence and reads.cram slice, joined in order; Joe agreed 2027-01-02). Avoiding the
-    second decode would hold each unit's raw reads until its GVCF lines exist (about 0.5-1 GB at 8 threads).
+    10 Mb at any -@ (about 7.5 min per genome). Joe then chose the single pass (below) over threading the pass.
 - Direct to the CREV (Joe, 2027-01-02: one file for users, not efficiency). A cell's hcpileup writes its GVCF
   members (hc/CHROM.g.vcf.gz and .tbi) straight into OUT.crev.tmp as the hc produces them: an in-process htslib
   URL scheme "crevout:NAME" (c/crev/hfile_crevout.c) streams member NAME (crev_zip_begin/stream/end in
@@ -96,6 +94,18 @@ Status (2027-01-02): A built as below with one deviation, D done, B built in ano
   leaves Java (stage C): GATK reads them as files. Output identical to stage B (10 Mb; two contigs of the
   Lodato WGS CRAMs: equal to hc + pack); 10 Mb 74.7-75.0 CPU s, RSS 0.65-0.70 GB. Tests: tests/hc/hcpileup.sh
   (ZIP64 forced, both failures).
+- Per-contig members, CREV format 3 (Joe, 2027-01-02: "split the reads.cram file per contig"; the evidence table
+  too, "just for design consistency"). Every CREV pack makes (hcpileup, and scantk-tools pack with any scheme)
+  holds reads/CONTIG.cram(.crai) and evidence/CONTIG.tsv.gz(.tbi), one per contig of the pass (a contig without
+  reads gets a CRAM with only the header); the manifest's "reads" block lists the members and format_version is 3.
+  `crev make` (a test tool) still writes one reads.cram (format 2). collate reads either layout (per region, the
+  region's contig's members); `scantk crev url FILE.crev CONTIG` names a contig's reads. This is the layout the
+  single-pass hcpileup will flush contig by contig. Records identical to format 2 (tests/hc/hcpileup.sh,
+  hc_sites.sh, make test, make e2e).
+- Single pass (Joe chose it over threading the second pass, 2027-01-02; fall back to threading with per-contig
+  flushing if it gets too complicated): the hc workers see every decoded read (Source::see) and do pack's depth,
+  pileup and background counting for their unit; the existing writer thread, which already puts units in order,
+  also writes depth, reads and evidence and flushes them into the CREV at the end of each contig. Not started.
 
 **A. One binary, two passes (exact against hc + pack).** scantk-hc-rs gains the hcpileup mode: the hc writes the
 GVCF members and the I reads into a new CREV (zip writer from c/crev, linked in), then pack's C code, linked into the

@@ -112,7 +112,7 @@ typedef struct {
     int last_tid, jcur, jfin;
     long long last_pos;
     size_t lo;
-    BGZF *ev; char *ev_path;
+    BGZF *ev; char *ev_path;   /* ev_path: OUT.tmp.evidence; contig k's table is ev_path.CONTIG.tsv.gz (ev_file) */
     long long n_pos, n_rows, n_snv, n_indel, n_in_gvcf;
     const char **gvcf_paths; int ngvcf;
     /* background tables */
@@ -475,7 +475,38 @@ static int in_call(const char *pv, const char *ref, const char *alt)
     return 0;
 }
 
-/* A chromosome's rows, after its reads: written to the evidence table, then freed. */
+static void ev_file(const pack_t *P, int k, kstring_t *s) { ksprintf(s, "%s.%s.tsv.gz", P->ev_path, P->J[k].chrom); }
+
+/* contig k's evidence table (member evidence/CONTIG.tsv.gz): header, rows, then its tabix index */
+static int ev_open(pack_t *P, int k)
+{
+    kstring_t f = {0};
+    ev_file(P, k, &f);
+    P->ev = bgzf_open(f.s, "w");
+    const char *h = "#chr\tpos\trefnt\taltnt\tmuttype\tscref\tscalt\n";
+    int ok = P->ev && bgzf_write(P->ev, h, strlen(h)) >= 0;
+    if (!ok) tool_err(TOOL, "cannot create %s", f.s);
+    free(f.s);
+    return ok ? 0 : -1;
+}
+
+static int ev_close(pack_t *P, int k)
+{
+    kstring_t f = {0};
+    ev_file(P, k, &f);
+    int ok = bgzf_close(P->ev) >= 0;
+    P->ev = NULL;
+    if (ok) {
+        tbx_conf_t conf = tbx_conf_vcf;
+        conf.preset = TBX_GENERIC; conf.sc = 1; conf.bc = 2; conf.ec = 2; conf.meta_char = '#'; conf.line_skip = 0;
+        ok = tbx_index_build(f.s, 0, &conf) >= 0;
+    }
+    if (!ok) tool_err(TOOL, "cannot finish %s", f.s);
+    free(f.s);
+    return ok ? 0 : -1;
+}
+
+/* A contig's rows, after its reads: written to its evidence table, then freed. */
 static int finish_job(pack_t *P, int k)
 {
     if (wait_job(P, k) < 0) return -1;
@@ -485,6 +516,7 @@ static int finish_job(pack_t *P, int k)
     erow_t *R = NULL; size_t nr = 0, mr = 0;
     kstring_t o = {0};
     int ret = 0;
+    if (ev_open(P, k) < 0) return -1;
     P->n_pos += (long long)T->n;
     for (size_t ti = 0; ti < T->n; ti++) {
         trig_t *t = &T->v[ti];
@@ -513,11 +545,12 @@ static int finish_job(pack_t *P, int k)
         for (size_t x = i; x-- > 0 && R[x].pos == R[i].pos; )
             if (strcmp(R[x].ref, R[i].ref) == 0 && strcmp(R[x].alt, R[i].alt) == 0) { dup = 1; break; }
         if (dup) continue;
-        if (bgzf_write(P->ev, R[i].line, strlen(R[i].line)) < 0) { tool_err(TOOL, "cannot write %s", P->ev_path); ret = -1; goto out; }
+        if (bgzf_write(P->ev, R[i].line, strlen(R[i].line)) < 0) { tool_err(TOOL, "cannot write the evidence of %s", j->chrom); ret = -1; goto out; }
         P->n_rows++;
         if (strlen(R[i].ref) == 1 && strlen(R[i].alt) == 1) P->n_snv++; else P->n_indel++;
     }
  out:
+    if (ret == 0) ret = ev_close(P, k);
     for (size_t i = 0; i < nr; i++) { free(R[i].ref); free(R[i].alt); free(R[i].line); }
     free(R); free(o.s);
     for (size_t ti = 0; ti < T->n; ti++) {
@@ -815,11 +848,6 @@ static int on_done(void *ctx, const sam_hdr_t *hdr, kstring_t *m)
     if (finish_before(P, P->nj) < 0) return -1;
     if (P->join_started) { pthread_join(P->join_th, NULL); P->join_started = 0; }
     if (P->join_err) return -1;
-    if (bgzf_close(P->ev) < 0) { P->ev = NULL; tool_err(TOOL, "cannot finish %s", P->ev_path); return -1; }
-    P->ev = NULL;
-    tbx_conf_t conf = tbx_conf_vcf;
-    conf.preset = TBX_GENERIC; conf.sc = 1; conf.bc = 2; conf.ec = 2; conf.meta_char = '#'; conf.line_skip = 0;
-    if (tbx_index_build(P->ev_path, 0, &conf) < 0) { tool_err(TOOL, "cannot index %s", P->ev_path); return -1; }
     int whole = 1;
     for (int k = 0; k < P->nj; k++) if (P->J[k].cov_first != 1 || P->J[k].cov_last != P->J[k].length) whole = 0;
     ksprintf(m, "  \"pack\": {\"pileup_min_alt\": %d, \"whole_chromosomes\": %s, %s\"coverage\": {", P->pmin, whole ? "true" : "false",
@@ -872,11 +900,17 @@ static int add_members(void *ctx, crev_zip *z)
     pack_t *P = ctx;
     kstring_t a = {0}, b = {0};
     int ret = 0;
-    ksprintf(&a, "%s.tbi", P->ev_path);
-    if (crev_zip_add_file(z, "evidence.tsv.gz", P->ev_path) < 0 || crev_zip_add_file(z, "evidence.tsv.gz.tbi", a.s) < 0) ret = -1;
+    for (int k = 0; k < P->nj && ret == 0; k++) {   /* evidence/CONTIG.tsv.gz and its index */
+        a.l = 0; b.l = 0;
+        ksprintf(&a, "evidence/%s.tsv.gz", P->J[k].chrom); ev_file(P, k, &b);
+        if (crev_zip_add_file(z, a.s, b.s) < 0) ret = -1;
+        kputs(".tbi", &a); kputs(".tbi", &b);
+        if (ret == 0 && crev_zip_add_file(z, a.s, b.s) < 0) ret = -1;
+    }
     if (ret == 0 && crev_zip_add_file(z, "stats/noise.tsv.gz", P->noise_path) < 0) ret = -1;
     if (ret == 0 && P->nbulk && crev_zip_add_file(z, "stats/germline.tsv.gz", P->germ_path) < 0) ret = -1;
     if (ret == 0) {
+        b.l = 0;
         crev_meta_json(&b, P->sample, P->donor);
         if (crev_zip_add_bytes(z, CREV_META_MEMBER, b.s, b.l) < 0) ret = -1;
     }
@@ -1182,13 +1216,8 @@ int pack_main(int argc, char **argv)
         t.s = NULL; t.l = t.m = 0;
         ksprintf(&t, "%s.tmp.germline.tsv.gz", out); P.germ_path = t.s;
     }
-    ksprintf(&evp, "%s.tmp.evidence.tsv.gz", out);
+    ksprintf(&evp, "%s.tmp.evidence", out);
     P.ev_path = evp.s;
-    if (!(P.ev = bgzf_open(P.ev_path, "w"))) { tool_err(TOOL, "cannot create %s", P.ev_path); goto done; }
-    {
-        const char *h = "#chr\tpos\trefnt\taltnt\tmuttype\tscref\tscalt\n";
-        if (bgzf_write(P.ev, h, strlen(h)) < 0) { tool_err(TOOL, "cannot write %s", P.ev_path); goto done; }
-    }
     if (P.ireads_path) {
         P.gtid = -2; P.gpos = -2;
         if (!(P.ifp = sam_open(P.ireads_path, "r")) || !(P.ihdr = sam_hdr_read(P.ifp)) || !(P.irec = bam_init1())) {
@@ -1213,7 +1242,7 @@ int pack_main(int argc, char **argv)
     }
     if (started == nworkers) {
         crev_build_t o = {"pack", "scantk pack", in, ref, out, threads, scheme, 37, 0, on_read, on_done, add_members, &P,
-                          P.spans, P.nj, P.ireads_path ? select_iread : NULL, pack_gvcfs_in_crev};
+                          P.spans, P.nj, P.ireads_path ? select_iread : NULL, pack_gvcfs_in_crev, 1};
         ret = crev_build(&o);
     }
     pthread_mutex_lock(&P.mu); P.stop = 1; pthread_cond_broadcast(&P.cv); pthread_mutex_unlock(&P.mu);
@@ -1228,9 +1257,8 @@ int pack_main(int argc, char **argv)
     if (fin) sam_close(fin);
     if (hdr) sam_hdr_destroy(hdr);
     if (P.ev) bgzf_close(P.ev);
-    if (P.ev_path) {
-        unlink(P.ev_path);
-        kstring_t t = {0}; ksprintf(&t, "%s.tbi", P.ev_path); unlink(t.s); free(t.s);
+    for (int k = 0; P.ev_path && k < P.nj; k++) {
+        kstring_t t = {0}; ev_file(&P, k, &t); unlink(t.s); kputs(".tbi", &t); unlink(t.s); free(t.s);
     }
     joiner_stop(&P);   /* pack failed while the joiner ran: stop its genotyping */
     for (int k = 0; k < P.nj && (P.join_prefix || P.geno_prefix); k++) {

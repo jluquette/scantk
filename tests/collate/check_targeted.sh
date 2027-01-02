@@ -15,9 +15,12 @@ W=$(mktemp -d); trap 'rm -rf "${W:?}"' EXIT
 "$SCANTK" collate view "$cf" | awk -F'\t' '!/^#/ {print $1 "\t" $2}' | uniq > "$W/sites.tab"
 bgzip -c "$W/sites.tab" > "$W/sites.tab.gz" && tabix -s1 -b2 -e2 "$W/sites.tab.gz"
 cig=0 ev=0
+# CREVs from scantk hcpileup keep their reads per contig (reads/CONTIG.cram): the sites must be on one contig
+ctg=$(cut -f1 "$W/sites.tab" | uniq)
+[ "$(printf '%s\n' "$ctg" | wc -l)" -eq 1 ] || { echo "check_targeted: the sites are on several contigs"; exit 2; }
 for spec in "$@"; do
     name=${spec%%=*} crev=${spec#*=}
-    "$SCANTK" count-cigars ${COUNT_CIGARS_ARGS:-} -T "$ref" "$("$SCANTK" crev url "$crev")" "$W/sites.tab.gz" "$W/cc.$name" >/dev/null
+    "$SCANTK" count-cigars ${COUNT_CIGARS_ARGS:-} -T "$ref" "$("$SCANTK" crev url "$crev" "$ctg")" "$W/sites.tab.gz" "$W/cc.$name" >/dev/null
     # collate's block: one row per site (several alleles may share a position; their CIGAR counts are equal)
     "$SCANTK" collate view --sample "$name" "$cf" | awk -F'\t' '!/^#/ {print $1 "\t" $2 "\t" $12 "\t" $13 "\t" $14 "\t" $15 "\t" $16}' | uniq > "$W/cg.$name"
     [ "$(cut -f1,2 "$W/cg.$name" | uniq -d | wc -l)" -eq 0 ] || { echo "check_targeted: $name: alleles at one position have different CIGAR counts"; exit 1; }

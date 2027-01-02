@@ -2958,3 +2958,12 @@ region assembly (AssemblyRegionIterator's read cache) is a separate later step.
   nothing is left. --is-bulk keeps file GVCFs until GenotypeGVCFs leaves Java. Output identical to stage B.
 - The second CRAM pass: the decode is threaded, the pass's main loop is not (about 1.5 s wall per 10 Mb at any
   -@, about 7.5 min per genome). Next: split the pass by region across threads (Joe agreed).
+- CREV format 3 (Joe: reads and evidence per contig). Decisions made while Joe was away (2027-01-02):
+  - every CREV that pack makes is format 3, whatever the scheme (not only hcpileup's): one layout for pack's
+    output; `crev make` stays format 2 (single reads.cram), since it is a test tool for K/W CREVs.
+  - a contig of the pass without reads still gets reads/CONTIG.cram (header only) and evidence/CONTIG.tsv.gz
+    (header only), so readers can count on a member per contig.
+  - `scantk crev url FILE.crev [CONTIG]`: CONTIG is required for format 3, ignored for format 2.
+  - collate keeps reading format 2; tests/collate/check_targeted.sh now needs the sites on one contig.
+  - format_version is still not checked by any reader (they look for the members).
+

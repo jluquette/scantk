@@ -58,7 +58,7 @@ for f in $m1; do
             || fail "$f differs beyond the command line"
         zcat one/m/$f | grep '^##scantkCommandLine=.*CommandLine="scantk-hc-rs hcpileup ' > /dev/null \
             || fail "$f does not record the hcpileup command line" ;;
-    ./reads.cram)   # bytes 7-26 are the CRAM file id (from the output path)
+    ./reads/*.cram)   # bytes 7-26 are the CRAM file id (from the output path)
         cmp -s <(tail -c +27 one/m/$f) <(tail -c +27 two/m/$f) || fail "$f differs beyond its file id" ;;
     *) cmp -s one/m/$f two/m/$f || fail "$f differs" ;;
     esac
@@ -80,10 +80,10 @@ EOF
 # the reads: the hc's I reads, each with XI; the manifest's scheme and count
 key() { awk -F'\t' '{ print $1 "\t" $2 "\t" $3 "\t" $4 }' | sort; }
 samtools view two/ireads.bam | key > want.reads
-samtools view -T ref.fa one/m/reads.cram | key > got.reads
+for c in one/m/reads/*.cram; do samtools view -T ref.fa $c; done | key > got.reads
 [ -s want.reads ] || fail "the hc kept no I reads: the test cannot see them"
 cmp -s want.reads got.reads || { diff want.reads got.reads | head -5 >&2; fail "the CREV's reads are not the hc's I reads"; }
-noxi=$(samtools view -T ref.fa one/m/reads.cram | grep -vc $'\tXI:i:' || true)
+noxi=$(for c in one/m/reads/*.cram; do samtools view -T ref.fa $c; done | grep -vc $'\tXI:i:' || true)
 [ "$noxi" = 0 ] || fail "$noxi reads without an XI tag"
 python3 - one/m/manifest.json "$(wc -l < want.reads)" <<'EOF' || fail "the manifest's scheme or I-read count is wrong"
 import json, sys
@@ -155,7 +155,7 @@ EOF
         *.vcf.gz.tbi)
             unzip -p $x ${m%.tbi} > t.vcf.gz && unzip -p $x $m > t.vcf.gz.tbi.got && tabix -f -p vcf t.vcf.gz \
                 && cmp -s t.vcf.gz.tbi t.vcf.gz.tbi.got || fail "$x: $m is not the index tabix builds" ;;
-        reads.cram) cmp -s <(unzip -p $x $m | tail -c +27) <(unzip -p $y $m | tail -c +27) || fail "$x, $y: $m differs" ;;
+        reads/*.cram) cmp -s <(unzip -p $x $m | tail -c +27) <(unzip -p $y $m | tail -c +27) || fail "$x, $y: $m differs" ;;
         *) cmp -s <(unzip -p $x $m) <(unzip -p $y $m) || fail "$x, $y: $m differs" ;;
         esac
     done
@@ -172,8 +172,12 @@ SCANTK_PK=0 "$S" hcpileup "${MC[@]}" -I cell.bam --bulk bulk.crev -O cell0.crev 
 "$ROOT/build/scantk-tools" pack -T ref.fa -g cell2.g.vcf.gz -o cell2.crev -s I --i-reads cell2.ireads.bam -b bulk.crev \
     cell.bam > cell2p.log 2>&1 || { tail -20 cell2p.log >&2; fail "pack -b failed"; }
 [ "$(unzip -Z1 cell.crev | grep -c '^hc/2[12]\.g\.vcf\.gz$')" = 2 ] || fail "the cell's CREV lacks a GVCF per contig"
-[ "$(unzip -p cell.crev evidence.tsv.gz | zcat | grep -v '^#' | cut -f1 | sort -u | tr '\n' ' ')" = "21 22 " ] \
-    || fail "the cell's evidence does not cover both contigs"
+[ "$(unzip -Z1 cell.crev | grep -c -e '^evidence/2[12]\.tsv\.gz$' -e '^reads/2[12]\.cram$')" = 4 ] \
+    || fail "the cell's CREV lacks reads and an evidence table per contig"
+for c in 21 22; do
+    [ "$(unzip -p cell.crev evidence/$c.tsv.gz | zcat | grep -v '^#' | cut -f1 | sort -u)" = $c ] \
+        || fail "evidence/$c.tsv.gz is empty or holds other contigs"
+done
 same cell.crev cell2.crev
 same cell.crev cell0.crev
 left=$(ls | grep '\.tmp' || true)
@@ -193,7 +197,7 @@ SCANTK_CREV_FORCE_ZIP64=1 "$S" hcpileup "${HC[@]}" -O z64/cell.crev > z64/log 2>
 unzip -tq z64/cell.crev > /dev/null || fail "unzip -t: the ZIP64 CREV is not valid"
 cmp -s <(unzip -p z64/cell.crev hc/22.g.vcf.gz | zcat | grep -v '^##scantkCommandLine=') \
        <(unzip -p one/cell.crev hc/22.g.vcf.gz | zcat | grep -v '^##scantkCommandLine=') || fail "the ZIP64 CREV's GVCF differs"
-cmp -s <(unzip -p z64/cell.crev evidence.tsv.gz | zcat) <(unzip -p one/cell.crev evidence.tsv.gz | zcat) || fail "the ZIP64 CREV's evidence differs"
+cmp -s <(unzip -p z64/cell.crev evidence/22.tsv.gz | zcat) <(unzip -p one/cell.crev evidence/22.tsv.gz | zcat) || fail "the ZIP64 CREV's evidence differs"
 # pack fails after the hc (it refuses --pileup-min-alt 0): one file, OUT.crev.partial, holds the hc's output
 "$S" hcpileup "${HC[@]}" --pileup-min-alt 0 -O fails/a.crev > fails/a.log 2>&1 && fail "--pileup-min-alt 0 was accepted"
 grep -q 'kept in fails/a.crev.partial' fails/a.log || { tail -5 fails/a.log >&2; fail "a failed pack does not say where the hc's output is"; }

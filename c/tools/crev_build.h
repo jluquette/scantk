@@ -30,6 +30,9 @@ typedef struct {
     /* 1: OUT.tmp already exists (a CREV holding members written before, e.g. scantk hcpileup's GVCFs): add to
      * it (crev_zip_append) instead of creating it. On failure it is put back as it was, not removed. */
     int append;
+    /* 1 (needs spans): the reads go to one CRAM per span's contig, members reads/CONTIG.cram and .crai (CREV
+     * format 3); 0: one reads.cram (format 2) */
+    int per_contig;
 } crev_build_t;
 
 int crev_build(const crev_build_t *o);

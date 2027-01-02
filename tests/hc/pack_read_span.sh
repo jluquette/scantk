@@ -38,8 +38,8 @@ span=$(unzip -p cell.crev manifest.json | python3 -c 'import json,sys; print(jso
 # reads: crev make's filters (no unmapped, secondary, QC-fail, duplicate or MAPQ 0 reads), overlapping the span
 key() { awk -F'\t' '{ print $1 "\t" $2 "\t" $3 "\t" $4 }' | sort; }
 samtools view -F 0x704 -q 1 "$B" 22:$span | key > want.reads
-unzip -o -q cell.crev reads.cram reads.cram.crai
-samtools view -T ref.fa reads.cram | key > got.reads
+unzip -o -q cell.crev reads/22.cram reads/22.cram.crai
+samtools view -T ref.fa reads/22.cram | key > got.reads
 cmp -s want.reads got.reads || { diff want.reads got.reads | head -5 >&2; fail "the CREV's reads differ from the input's reads over the span"; }
 all=$(samtools view -c -F 0x704 -q 1 "$B")
 n=$(wc -l < got.reads)

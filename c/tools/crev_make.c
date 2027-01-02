@@ -228,12 +228,100 @@ int crev_make_main(int argc, char **argv)
     }
     if (!ref || !out || optind != argc - 1) { usage(stderr); return 2; }
     crev_build_t o = {"crev make", "scantk crev make", argv[optind], ref, out, threads, (int)sch, strong, ghosts,
-                      NULL, NULL, NULL, NULL, NULL, 0, NULL, 0};
+                      NULL, NULL, NULL, NULL, NULL, 0, NULL, 0, 0};
     return crev_build(&o);
 }
 
 /* Write a CREV file: the reads of o->in that SCAN2 uses, as crev make does, with hooks
  * for tools that do more in the same pass (scantk pack). */
+/* per_contig: the reads of span i go to OUT.tmp.reads.CONTIG.cram (member reads/CONTIG.cram); each file is
+ * opened when the first read of its span comes (or empty, when a later span's read or the end comes) */
+typedef struct {
+    const char *T, *out, *ref;
+    const sam_hdr_t *hdr;
+    htsThreadPool *pool;
+    int threads, nspans, cur;
+    const crev_span_t *spans;
+    samFile *f;
+    char **paths;   /* per span: the CRAM path (NULL: not written yet) */
+} pcw_t;
+
+static int pcw_close(pcw_t *w)
+{
+    if (!w->f) return 0;
+    int ok = sam_close(w->f) >= 0;
+    w->f = NULL;
+    if (!ok) { tool_err(w->T, "cannot finish %s", w->paths[w->cur]); return -1; }
+    kstring_t i = {0};
+    ksprintf(&i, "%s.crai", w->paths[w->cur]);
+    ok = sam_index_build3(w->paths[w->cur], i.s, 0, w->threads) >= 0;
+    if (!ok) tool_err(w->T, "cannot index %s", w->paths[w->cur]);
+    free(i.s);
+    return ok ? 0 : -1;
+}
+
+/* opens the next span's file */
+static int pcw_next(pcw_t *w)
+{
+    if (pcw_close(w) < 0) return -1;
+    w->cur++;
+    kstring_t p = {0};
+    ksprintf(&p, "%s.tmp.reads.%s.cram", w->out, sam_hdr_tid2name(w->hdr, w->spans[w->cur].tid));
+    w->paths[w->cur] = p.s;
+    if (!(w->f = sam_open(p.s, "wc"))) { tool_err(w->T, "cannot create %s: %s", p.s, strerror(errno)); return -1; }
+    if (hts_set_fai_filename(w->f, w->ref) < 0 || hts_set_opt(w->f, CRAM_OPT_VERSION, "3.1") < 0) {
+        tool_err(w->T, "cannot set up CRAM 3.1 output against %s", w->ref); return -1;
+    }
+    if (w->pool && w->pool->pool) hts_set_opt(w->f, HTS_OPT_THREAD_POOL, w->pool);
+    if (sam_hdr_write(w->f, w->hdr) < 0) { tool_err(w->T, "cannot write the header of %s", p.s); return -1; }
+    return 0;
+}
+
+/* the file for a read on contig tid (the spans are in the reads' order) */
+static samFile *pcw_for(pcw_t *w, int tid)
+{
+    while (w->cur < 0 || w->spans[w->cur].tid != tid) {
+        if (w->cur + 1 >= w->nspans) { tool_err(w->T, "a read on %s is outside the spans", sam_hdr_tid2name(w->hdr, tid)); return NULL; }
+        if (pcw_next(w) < 0) return NULL;
+    }
+    return w->f;
+}
+
+/* after the last read: the remaining spans' (empty) files, then close */
+static int pcw_finish(pcw_t *w)
+{
+    while (w->cur + 1 < w->nspans) if (pcw_next(w) < 0) return -1;
+    return pcw_close(w);
+}
+
+/* the members reads/CONTIG.cram.crai and reads/CONTIG.cram, in span order */
+static int pcw_add(pcw_t *w, crev_zip *z)
+{
+    int ret = 0;
+    kstring_t m = {0}, c = {0};
+    for (int i = 0; i < w->nspans && ret == 0; i++) {
+        const char *ctg = sam_hdr_tid2name(w->hdr, w->spans[i].tid);
+        m.l = 0; c.l = 0;
+        ksprintf(&m, "reads/%s.cram.crai", ctg); ksprintf(&c, "%s.crai", w->paths[i]);
+        if (crev_zip_add_file(z, m.s, c.s) < 0) ret = -1;
+        m.l = 0; ksprintf(&m, "reads/%s.cram", ctg);
+        if (ret == 0 && crev_zip_add_file(z, m.s, w->paths[i]) < 0) ret = -1;
+    }
+    free(m.s); free(c.s);
+    return ret;
+}
+
+static void pcw_free(pcw_t *w)
+{
+    if (w->f) sam_close(w->f);
+    for (int i = 0; w->paths && i < w->nspans; i++) {
+        if (!w->paths[i]) continue;
+        kstring_t c = {0}; ksprintf(&c, "%s.crai", w->paths[i]);
+        unlink(w->paths[i]); unlink(c.s); free(c.s); free(w->paths[i]);
+    }
+    free(w->paths);
+}
+
 int crev_build(const crev_build_t *o)
 {
     const char *in = o->in, *ref = o->ref, *out = o->out, *T = o->tool;
@@ -244,7 +332,8 @@ int crev_build(const crev_build_t *o)
     ksprintf(&tmp_cram, "%s.tmp.reads.cram", out);
     ksprintf(&tmp_crai, "%s.crai", tmp_cram.s);
     ksprintf(&tmp_out, "%s.tmp", out);
-    int ret = 1;
+    int ret = 1, pc = o->per_contig;
+    pcw_t pw = {0};
     samFile *fin = NULL, *fout = NULL;
     sam_hdr_t *hdr = NULL;
     hts_idx_t *idx = NULL;
@@ -264,16 +353,24 @@ int crev_build(const crev_build_t *o)
     if (!(fin = sam_open(in, "r"))) { tool_err(T, "cannot open %s: %s", in, strerror(errno)); goto done; }
     if (hts_set_fai_filename(fin, ref) < 0) { tool_err(T, "cannot use reference %s", ref); goto done; }
     if (!(hdr = sam_hdr_read(fin))) { tool_err(T, "cannot read the header of %s", in); goto done; }
-    if (!(fout = sam_open(tmp_cram.s, "wc"))) { tool_err(T, "cannot create %s: %s", tmp_cram.s, strerror(errno)); goto done; }
-    if (hts_set_fai_filename(fout, ref) < 0 || hts_set_opt(fout, CRAM_OPT_VERSION, "3.1") < 0) {
-        tool_err(T, "cannot set up CRAM 3.1 output against %s", ref); goto done;
+    if (pc && !o->spans) { tool_err(T, "one CRAM per contig needs the spans"); goto done; }
+    if (!pc) {
+        if (!(fout = sam_open(tmp_cram.s, "wc"))) { tool_err(T, "cannot create %s: %s", tmp_cram.s, strerror(errno)); goto done; }
+        if (hts_set_fai_filename(fout, ref) < 0 || hts_set_opt(fout, CRAM_OPT_VERSION, "3.1") < 0) {
+            tool_err(T, "cannot set up CRAM 3.1 output against %s", ref); goto done;
+        }
     }
     if (threads > 0) {
         if (!(pool.pool = hts_tpool_init(threads))) { tool_err(T, "cannot start threads"); goto done; }
         hts_set_opt(fin, HTS_OPT_THREAD_POOL, &pool);
-        hts_set_opt(fout, HTS_OPT_THREAD_POOL, &pool);
+        if (fout) hts_set_opt(fout, HTS_OPT_THREAD_POOL, &pool);
     }
-    if (sam_hdr_write(fout, hdr) < 0) { tool_err(T, "cannot write the header"); goto done; }
+    if (fout && sam_hdr_write(fout, hdr) < 0) { tool_err(T, "cannot write the header"); goto done; }
+    if (pc) {
+        pw.T = T; pw.out = out; pw.ref = ref; pw.hdr = hdr; pw.pool = &pool; pw.threads = threads;
+        pw.nspans = o->nspans; pw.spans = o->spans; pw.cur = -1;
+        if (!(pw.paths = calloc((size_t)(o->nspans > 0 ? o->nspans : 1), sizeof *pw.paths))) { tool_err(T, "out of memory"); goto done; }
+    }
     if (o->spans) {
         if (!(idx = sam_index_load(fin, in))) { tool_err(T, "cannot load the index of %s (.crai, .bai or .csi): it is read by region", in); goto done; }
         char **regs = calloc((size_t)(o->nspans > 0 ? o->nspans : 1), sizeof *regs);
@@ -302,7 +399,9 @@ int crev_build(const crev_build_t *o)
             n[drop]++;
             if (!ghosts || b->core.tid < 0) continue;   /* no position: never returned by a region query */
             if (make_ghost(g, b) < 0) { tool_err(T, "out of memory"); goto done; }
-            if (sam_write1(fout, hdr, g) < 0) { tool_err(T, "cannot write %s", tmp_cram.s); goto done; }
+            samFile *gf = pc ? pcw_for(&pw, b->core.tid) : fout;
+            if (!gf) goto done;
+            if (sam_write1(gf, hdr, g) < 0) { tool_err(T, "cannot write the reads"); goto done; }
             n[N_GHOST]++;
             continue;
         }
@@ -330,17 +429,23 @@ int crev_build(const crev_build_t *o)
             n[N_EXACT] += e;
             n[N_BASES] += b->core.l_qseq;
         }
-        if (sam_write1(fout, hdr, b) < 0) { tool_err(T, "cannot write %s", tmp_cram.s); goto done; }
+        samFile *wf = pc ? pcw_for(&pw, b->core.tid) : fout;
+        if (!wf) goto done;
+        if (sam_write1(wf, hdr, b) < 0) { tool_err(T, "cannot write the reads"); goto done; }
         n[N_KEPT]++;
     }
     if (r < -1) { tool_err(T, "error reading %s (record %lld)", in, n[N_INPUT] + 1); goto done; }
     if (o->on_done && o->on_done(o->ctx, hdr, &manifest_extra) < 0) goto done;
     if (dtrack_finish(&dt) < 0) goto done;
     dtrack_manifest(&dt, &manifest_extra);
-    if (sam_close(fout) < 0) { fout = NULL; tool_err(T, "cannot finish %s", tmp_cram.s); goto done; }
-    fout = NULL;
-    if (sam_index_build3(tmp_cram.s, tmp_crai.s, 0, threads) < 0) {
-        tool_err(T, "cannot index %s", tmp_cram.s); goto done;
+    if (pc) {
+        if (pcw_finish(&pw) < 0) goto done;
+    } else {
+        if (sam_close(fout) < 0) { fout = NULL; tool_err(T, "cannot finish %s", tmp_cram.s); goto done; }
+        fout = NULL;
+        if (sam_index_build3(tmp_cram.s, tmp_crai.s, 0, threads) < 0) {
+            tool_err(T, "cannot index %s", tmp_cram.s); goto done;
+        }
     }
 
     /* manifest.json */
@@ -352,7 +457,7 @@ int crev_build(const crev_build_t *o)
     struct tm tm;
     gmtime_r(&now, &tm);
     strftime(when, sizeof(when), "%Y-%m-%dT%H:%M:%SZ", &tm);
-    kputs("{\n  \"format\": \"crev\",\n  \"format_version\": 2,\n  \"scheme\": ", &manifest);
+    ksprintf(&manifest, "{\n  \"format\": \"crev\",\n  \"format_version\": %d,\n  \"scheme\": ", pc ? 3 : 2);
     json_str(&manifest, scheme_name[sch]);
     kputs(",\n", &manifest);
     if (sch != SCHEME_K)
@@ -376,7 +481,12 @@ int crev_build(const crev_build_t *o)
         o->select ? "" : "},\n");
     if (o->select) ksprintf(&manifest, ", \"not_i_reads\": %lld},\n", n[N_NOTSEL]);
     kputs(o->select ? "  \"tags_kept\": [\"RG\", \"XI\", \"XE\"],\n" : "  \"tags_kept\": [\"RG\"],\n", &manifest);
-    kputs("  \"members\": {\"reads\": \"reads.cram\", \"reads_index\": \"reads.cram.crai\"},\n", &manifest);
+    if (pc) {   /* format 3: one CRAM per contig */
+        kputs("  \"members\": {\"reads\": \"reads/CONTIG.cram\", \"reads_index\": \"reads/CONTIG.cram.crai\", \"reads_contigs\": [", &manifest);
+        for (int i = 0; i < o->nspans; i++) { if (i) kputs(", ", &manifest); json_str(&manifest, sam_hdr_tid2name(hdr, o->spans[i].tid)); }
+        kputs("]},\n", &manifest);
+    } else
+        kputs("  \"members\": {\"reads\": \"reads.cram\", \"reads_index\": \"reads.cram.crai\"},\n", &manifest);
     if (manifest_extra.l) kputsn(manifest_extra.s, manifest_extra.l, &manifest);
     kputs("  \"cram_version\": \"3.1\"\n}\n", &manifest);
     free(ain); free(aref);
@@ -386,8 +496,8 @@ int crev_build(const crev_build_t *o)
     if (crev_zip_add_bytes(z, "manifest.json", manifest.s, manifest.l) < 0 ||
         (o->add_members && o->add_members(o->ctx, z) < 0) ||
         dtrack_add_members(&dt, z) < 0 ||
-        crev_zip_add_file(z, "reads.cram.crai", tmp_crai.s) < 0 ||
-        crev_zip_add_file(z, "reads.cram", tmp_cram.s) < 0) {
+        (pc ? pcw_add(&pw, z) < 0 :
+         (crev_zip_add_file(z, "reads.cram.crai", tmp_crai.s) < 0 || crev_zip_add_file(z, "reads.cram", tmp_cram.s) < 0))) {
         tool_err(T, "cannot write %s: %s", tmp_out.s, strerror(errno));
         crev_zip_abort(z);
         goto done;
@@ -425,6 +535,7 @@ int crev_build(const crev_build_t *o)
     free(rc.seq);
     unlink(tmp_cram.s);
     unlink(tmp_crai.s);
+    if (pc) pcw_free(&pw);
     if (ret != 0 && !o->append) unlink(tmp_out.s);
     free(tmp_cram.s); free(tmp_crai.s); free(tmp_out.s); free(manifest.s); free(manifest_extra.s);
     return ret;

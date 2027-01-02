@@ -154,14 +154,14 @@ pack() { "$ROOT/bin/scantk" pack -T ref.fa "$@"; }
 # K: the reads are compared with crev make's below, and collate reads the run's samples from K CREVs here
 pack -@ 2 -s K -b bulk.crev -g cell.g.vcf.gz -o pack.crev cell.bam > pack.log 2>&1 || { cat pack.log; fail "scantk pack"; }
 pack -s K -b bulk.crev -g cellpart.g.vcf.gz -g cellpart2.g.vcf.gz -o pack2.crev cell.bam > pack2.log 2>&1 || { cat pack2.log; fail "scantk pack on two parts"; }
-for m in manifest.json reads.cram reads.cram.crai evidence.tsv.gz evidence.tsv.gz.tbi hc/mini.g.vcf.gz hc/mini.g.vcf.gz.tbi; do
+for m in manifest.json reads/mini.cram reads/mini.cram.crai evidence/mini.tsv.gz evidence/mini.tsv.gz.tbi hc/mini.g.vcf.gz hc/mini.g.vcf.gz.tbi; do
     unzip -l pack.crev | awk '{print $4}' | grep -qx "$m" || fail "pack.crev has no $m"
 done
-cmp -s <(samtools view -T ref.fa <(unzip -p pack.crev reads.cram)) <(samtools view -T ref.fa <(unzip -p cell.crev reads.cram)) \
+cmp -s <(samtools view -T ref.fa <(unzip -p pack.crev reads/mini.cram)) <(samtools view -T ref.fa <(unzip -p cell.crev reads.cram)) \
     || fail "pack's reads differ from crev make's"
-ne=$(($(unzip -p pack.crev evidence.tsv.gz | gzip -dc | wc -l) - 1))
+ne=$(($(unzip -p pack.crev evidence/mini.tsv.gz | gzip -dc | wc -l) - 1))
 [ "$ne" -gt 0 ] || fail "pack's evidence table is empty"
-cmp -s <(unzip -p pack.crev evidence.tsv.gz | gzip -dc) <(unzip -p pack2.crev evidence.tsv.gz | gzip -dc) \
+cmp -s <(unzip -p pack.crev evidence/mini.tsv.gz | gzip -dc) <(unzip -p pack2.crev evidence/mini.tsv.gz | gzip -dc) \
     || fail "pack on two GVCF parts differs from pack on the whole GVCF"
 # the hc pieces are joined into one member with the whole GVCF's records (headers differ only in hc's
 # command line) and the index tabix would build
@@ -185,7 +185,7 @@ for c in mini mini2; do
 # every evidence row is a pileup row of hc-sites --reads, with the same counts, unless the GVCF names it
 # (hc-sites does not match padded GVCF alleles) or it is at or next to an hSNP (hc-sites piles up elsewhere)
 gzip -dc pile.tsv.gz | awk -F'\t' 'NR > 1 && $10 == 2 {print $2"\t"$4"\t"$5"\t"$8"\t"$9}' | sort > hs_pile.txt
-unzip -p pack.crev evidence.tsv.gz | gzip -dc | awk -F'\t' 'NR > 1 {print $2"\t"$3"\t"$4"\t"$6"\t"$7}' | sort > pk.txt
+unzip -p pack.crev evidence/mini.tsv.gz | gzip -dc | awk -F'\t' 'NR > 1 {print $2"\t"$3"\t"$4"\t"$6"\t"$7}' | sort > pk.txt
 gzip -dc phased.tsv.gz | awk 'NR > 1 {print $2}' > hpos.txt
 extra=$(comm -13 hs_pile.txt pk.txt | awk -F'\t' 'NR == FNR {h[$1] = 1; next} !(($1 in h) || (($1 + 1) in h))' hpos.txt - | wc -l)
 [ "$extra" -eq 0 ] || fail "pack has $extra evidence rows hc-sites --reads does not explain"
@@ -233,7 +233,7 @@ grep -q "has no bulk/mini.genotyped.vcf.gz" packbad.log || { cat packbad.log; fa
 # the default scheme, W: everything but the reads comes from the BAM, so it equals the K CREV's
 pack -b bulk.crev -g cell.g.vcf.gz -o packw.crev cell.bam > packw.log 2>&1 || { cat packw.log; fail "scantk pack (W)"; }
 unzip -p packw.crev manifest.json | tr -d ' \n' | grep -q '"scheme":"W"' || fail "pack: the default scheme is not W"
-for m in evidence.tsv.gz stats/noise.tsv.gz hc/mini.g.vcf.gz hc/mini.g.vcf.gz.tbi; do
+for m in evidence/mini.tsv.gz stats/noise.tsv.gz hc/mini.g.vcf.gz hc/mini.g.vcf.gz.tbi; do
     cmp -s <(unzip -p packw.crev $m) <(unzip -p pack.crev $m) || fail "pack W: $m differs from pack K"; done
 echo "pack: PASS ($ne evidence rows; reads as crev make; two parts == whole; truncated GVCF refused; --partial ok;"
 echo "      background tables: $(cut -d'(' -f2 bgcheck.log | tr -d ')'); totals consistent; bulk without genotyped sites refused)"
@@ -327,7 +327,7 @@ if [ -x "$ROOT/build/scantk-collate" ]; then
     if clt region --reassembly none -T ref.fa -r mini -o panw.collate $B --sample pcell.crev --sample pack.crev > panw.log 2>&1; then
         fail "collate read a panel sample from W reads without READS"; fi
     grep -q "make its CREV with scantk hcpileup" panw.log || { cat panw.log; fail "collate's panel W refusal: wrong message"; }
-    clt region --reassembly none -T ref.fa -r mini -o panw.collate $B --sample 'pcell.crev,crev:pcell.crev!/reads.cram' --sample pack.crev 2> panw.log \
+    clt region --reassembly none -T ref.fa -r mini -o panw.collate $B --sample 'pcell.crev,crev:pcell.crev!/reads/mini.cram' --sample pack.crev 2> panw.log \
         || { cat panw.log; fail "collate with a panel sample's W reads given explicitly"; }
     cmp -s <(clt view panw.collate) <(clt view whole.collate) || fail "collate: a panel sample (W reads) changed the sites"
     if [ -x "$ROOT/build/scantk-hc-rs" ]; then
