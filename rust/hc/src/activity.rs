@@ -24,6 +24,27 @@ pub struct Consts {
 }
 
 impl Consts {
+    /// rs_set_consts' input: 256 qual-to-prob values, the Jacobian table (nj), then the scalars; 3 ints.
+    pub fn from_parts(d: &[f64], nj: usize, b: &[i32]) -> Consts {
+        let mut i = 256 + nj;
+        let mut nx = || { let v = d[i]; i += 1; v };
+        Consts {
+            qual_to_prob_log10: d[..256].to_vec(),
+            jacobian: d[256..256 + nj].to_vec(),
+            jacobian_max_tolerance: nx(),
+            jacobian_inv_step: nx(),
+            log10_one_third: nx(),
+            log10_ploidy: nx(),
+            log10_1: nx(),
+            prior: [nx(), nx(), nx()],
+            alt_weight: nx(),
+            hq_softclip_mean: nx(),
+            min_base_qual: b[0] as u8,
+            del_qual: b[1] as u8,
+            hq_softclip_qual: b[2] as u8,
+        }
+    }
+
     fn qual_to_error_prob_log10(q: u8) -> f64 { (q as f64) * -0.1 }
 
     pub(crate) fn approx_log10_sum_log10(&self, a: f64, b: f64) -> f64 {
@@ -77,6 +98,7 @@ struct Cursor {
     end: i64,            // 1-based last aligned reference position
     hq_clips: i32,       // AlignmentUtils.countHighQualitySoftClips, computed when first needed (-1)
     adaptor: Option<(bool, i64)>,   // (reverse strand, ReadUtils.getAdaptorBoundary) when the read has one that counts
+    sample: u32,         // combine's joint isActive: the read's sample (0 otherwise)
 }
 
 /// What LocusIteratorByState needs of ReadUtils.isBaseInsideAdaptor: None if no base is ever inside.
@@ -111,7 +133,7 @@ impl Cursor {
         let start = r.start();
         let rl: i64 = cig.iter().filter(|e| consumes_ref(e.0)).map(|e| e.1 as i64).sum();
         let end = start + rl - 1;
-        let mut c = Cursor { off, cig, ci: 0, ref_at: start, read_at: 0, end, hq_clips: -1, adaptor: adaptor(r, end) };
+        let mut c = Cursor { off, cig, ci: 0, ref_at: start, read_at: 0, end, hq_clips: -1, adaptor: adaptor(r, end), sample: 0 };
         c.skip_non_ref();
         c
     }
@@ -144,6 +166,25 @@ pub struct ActivityState {
     pub mean_clips: f64,       // the result value (average HQ soft clips)
 }
 
+/// combine's joint isActive (every sample's reads in one stream): each read's sample, and what GATK's
+/// isActive needs of the samples.
+pub struct MultiSample {
+    pub sample: Vec<u32>,              // per read index (the kept list's values)
+    pub hash: Vec<i32>,                // per sample (samples numbered in name order): Java's String.hashCode of the name
+    pub call: crate::geno::CallArgs,   // the active-region genotyping engine's settings (confidence 4)
+}
+
+/// The order of a Java HashMap<String, _>'s entries: by bucket of the final table (16, doubled while more than 3/4
+/// full), then in insertion order (here: `present`'s order).
+pub fn java_hashmap_order(present: &[usize], hash: &[i32]) -> Vec<usize> {
+    let mut cap = 16usize;
+    while present.len() > cap / 4 * 3 { cap *= 2; }
+    let bucket = |h: i32| ((h ^ ((h as u32) >> 16) as i32) as u32 as usize) & (cap - 1);
+    let mut v = present.to_vec();
+    v.sort_by_key(|&s| bucket(hash[s]));
+    v
+}
+
 /// The pileup window of one branch, moved forward position by position.
 pub struct Pileup {
     window: Vec<Cursor>,
@@ -163,19 +204,30 @@ impl Pileup {
     /// store offset of read i.
     pub fn at(&mut self, p: i64, ref_base: u8, kept: &Seq<u32>, store: &Store, store_off: &dyn Fn(u32) -> usize,
               k: &Consts) -> ActivityState {
+        self.at_ms(p, ref_base, kept, store, store_off, k, None).expect("single-sample isActive")
+    }
+
+    /// at(), over several samples' reads when `ms` is given (HaplotypeCallerEngine.isActive's multi-sample path).
+    #[allow(clippy::too_many_arguments)]
+    pub fn at_ms(&mut self, p: i64, ref_base: u8, kept: &Seq<u32>, store: &Store, store_off: &dyn Fn(u32) -> usize,
+                 k: &Consts, ms: Option<&MultiSample>) -> Result<ActivityState, String> {
         while self.next < kept.len() {
-            let off = store_off(kept[self.next]);
+            let ri = kept[self.next];
+            let off = store_off(ri);
             let (r, _) = Rec::at(&store[off..]);
             if r.start() > p { break; }
-            self.window.push(Cursor::new(off, &r));
+            let mut c = Cursor::new(off, &r);
+            if let Some(m) = ms { c.sample = m.sample[ri as usize]; }
+            self.window.push(c);
             self.next += 1;
         }
         self.window.retain(|c| c.end >= p);
 
-        let mut gl = [0.0f64; 3];
-        let mut read_count = 0i64;
-        let (mut n_clip, mut mean_clip) = (0i64, 0.0f64);
-        let mut nonempty = false;
+        let ns = ms.map_or(1, |m| m.hash.len());
+        let mut gls = vec![[0.0f64; 3]; ns];
+        let mut counts = vec![0i64; ns];
+        let mut nonempty = vec![false; ns];
+        let mut clips: Vec<(u32, i32)> = Vec::new();   // (sample, HQ soft clips), pileup order
         for c in self.window.iter_mut() {
             if c.ref_at > p { continue; }   // cannot happen for reads in order; kept for safety
             c.seek(p);
@@ -185,7 +237,8 @@ impl Pileup {
             if let Some((rev, b)) = c.adaptor {
                 if if rev { p <= b } else { p >= b } { continue; }   // LocusIteratorByState: base inside the adaptor
             }
-            nonempty = true;
+            let si = c.sample as usize;
+            nonempty[si] = true;
             let (r, _) = Rec::at(&store[c.off..]);
             let in_el = (p - c.ref_at) as usize;
             let is_del = op == D;
@@ -218,7 +271,8 @@ impl Pileup {
                           p, String::from_utf8_lossy(r.name()), op, in_el, base as char, ref_base as char, qual, is_alt,
                           is_del, before_del_start, after_del_end, before_ins, after_ins, next_to_clip);
             }
-            read_count += 1;
+            counts[si] += 1;
+            let gl = &mut gls[si];
             let (refl, nonrefl) = if is_alt {
                 (Consts::qual_to_error_prob_log10(qual) + k.log10_one_third, k.qual_to_prob_log10[qual as usize])
             } else {
@@ -230,25 +284,51 @@ impl Pileup {
             gl[1] += w * k.approx_log10_sum_log10(refl + k.log10_1, nonrefl + k.log10_1);
             if is_alt && next_to_clip {
                 if c.hq_clips < 0 { c.hq_clips = hq_soft_clips(&r, &c.cig, k.hq_softclip_qual); }
-                n_clip += 1;
-                mean_clip += (c.hq_clips as f64 - mean_clip) / n_clip as f64;
+                clips.push((c.sample, c.hq_clips));
             }
         }
-        if !nonempty {
-            return ActivityState { prob: 0.0, hq_soft_clips: false, mean_clips: 0.0 };
+        let present: Vec<usize> = (0..ns).filter(|&s| nonempty[s]).collect();
+        if present.is_empty() {
+            return Ok(ActivityState { prob: 0.0, hq_soft_clips: false, mean_clips: 0.0 });
         }
-        if debug_pos() == p { eprintln!("RSDEBUG {} gl before den {:?} count {}", p, gl, read_count); }
-        let den = read_count as f64 * k.log10_ploidy;
-        for g in gl.iter_mut() { *g -= den; }
-        // isActive stores them as a Genotype's PL (GenotypeBuilder.PL(double[])) and reads them back
-        // (getLikelihoods().getAsVector()): integer PLs, then PL / -10.
-        let max = gl.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-        for g in gl.iter_mut() {
-            let pl = java_round((-10.0 * (*g - max)).min(i32::MAX as f64)) as i32;
-            *g = pl as f64 / -10.0;
+        // each sample's likelihoods: isActive stores them as a Genotype's PL (GenotypeBuilder.PL(double[])) and reads
+        // them back (getLikelihoods().getAsVector()): integer PLs, then PL / -10
+        let mut pls = vec![[0i32; 3]; ns];
+        for &s in &present {
+            let gl = &mut gls[s];
+            if debug_pos() == p { eprintln!("RSDEBUG {} sample {} gl before den {:?} count {}", p, s, gl, counts[s]); }
+            let den = counts[s] as f64 * k.log10_ploidy;
+            for g in gl.iter_mut() { *g -= den; }
+            let max = gl.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+            for (i, g) in gl.iter_mut().enumerate() {
+                let pl = java_round((-10.0 * (*g - max)).min(i32::MAX as f64)) as i32;
+                pls[s][i] = pl;
+                *g = pl as f64 / -10.0;
+            }
         }
-        let prob = posterior(&gl, k);
-        ActivityState { prob, hq_soft_clips: mean_clip > k.hq_softclip_mean, mean_clips: mean_clip }
+        // the samples in splitContextBySampleName's order; the HQ soft clips' running average over them
+        let order = match ms { Some(m) => java_hashmap_order(&present, &m.hash), None => present };
+        let (mut n_clip, mut mean_clip) = (0i64, 0.0f64);
+        for &s in &order {
+            for &(cs, v) in &clips {
+                if cs as usize == s { n_clip += 1; mean_clip += (v as f64 - mean_clip) / n_clip as f64; }
+            }
+        }
+        let prob = if order.len() == 1 { posterior(&gls[order[0]], k) } else {
+            // calculateGenotypes on (N, <FAKE_ALT>) with the samples' PLs; its own engine (no deletion memory)
+            let m = ms.unwrap();
+            let alleles = vec![b"N".to_vec(), b"<FAKE_ALT>".to_vec()];
+            let refs: Vec<Option<&[i32]>> = order.iter().map(|&s| Some(&pls[s][..])).collect();
+            let saved = crate::geno::upstream_save();
+            let r = crate::geno::calculate_genotypes_opt(&alleles, &refs, &vec![false; order.len()], &[], p, &m.call);
+            crate::geno::upstream_restore(saved);
+            match r? {
+                None => 0.0,
+                // VariantContext.getPhredScaledQual (log10PError * -10), QualityUtils.qualToProb
+                Some(c) => { let q = c.log10_err * (-10.0); 1.0 - 10f64.powf(q / -10.0) }
+            }
+        };
+        Ok(ActivityState { prob, hq_soft_clips: mean_clip > k.hq_softclip_mean, mean_clips: mean_clip })
     }
 }
 

@@ -643,6 +643,18 @@ pub fn combine_mode(a: &[String]) -> ! {
         // step 3b: the shared rescoring's pooled assemblies, checked against Java's recorded haplotypes
         let t0 = std::time::Instant::now();
         let e = crate::combine4::Engine::new(&c).unwrap_or_else(|e| die(e));
+        if std::env::var("SCANTK_COMBINE_STAGE5").ok().as_deref() == Some("regions") {
+            // step 4b: the indel stage's regions and screens against Java's
+            let (n, d) = crate::combine5::check_regions(&c, &e, &format!("{}/stage5.indelregions.tsv", dir)).unwrap_or_else(|e| die(e));
+            eprintln!("scantk-hc-rs combine: stage 5 regions: {} regions, {} differences from Java; {:.1} s", n, d, t0.elapsed().as_secs_f64());
+            std::process::exit(if d == 0 { 0 } else { 1 });
+        }
+        if std::env::var("SCANTK_COMBINE_STAGE5").ok().as_deref() == Some("haps") {
+            // step 4c: the indel stage's screened assemblies against Java's
+            let (a, same, d) = crate::combine5::check_indel_haps(&c, &e, &dir).unwrap_or_else(|e| die(e));
+            eprintln!("scantk-hc-rs combine: stage 5 assemblies: {} assembled; regions {} identical, {} differ; {:.1} s", a, same, d, t0.elapsed().as_secs_f64());
+            std::process::exit(if d == 0 { 0 } else { 1 });
+        }
         let (shared, st) = crate::combine4::assemble_all(&c, &e).unwrap_or_else(|e| die(e));
         let pc: Vec<u64> = crate::asm::PRUNE_COUNTS.iter().map(|x| x.load(std::sync::atomic::Ordering::Relaxed)).collect();
         eprintln!("scantk-hc-rs combine: stage 4 assembly: {} regions, {} shared, {} recorded, {} haplotypes; merge ties {}, \

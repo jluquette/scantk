@@ -313,24 +313,7 @@ pub extern "C" fn rs_set_consts(s: *mut Source, d: *const f64, nd: c_int, nj: c_
     let d = unsafe { std::slice::from_raw_parts(d, nd as usize) };
     let b = unsafe { std::slice::from_raw_parts(b, 3) };
     crate::rec::record("consts", &[&crate::rec::f64s(d), &crate::rec::i32s(&[nj]), &crate::rec::i32s(b)]);
-    let nj = nj as usize;
-    let mut i = 256 + nj;
-    let mut nx = || { let v = d[i]; i += 1; v };
-    let c = Consts {
-        qual_to_prob_log10: d[..256].to_vec(),
-        jacobian: d[256..256 + nj].to_vec(),
-        jacobian_max_tolerance: nx(),
-        jacobian_inv_step: nx(),
-        log10_one_third: nx(),
-        log10_ploidy: nx(),
-        log10_1: nx(),
-        prior: [nx(), nx(), nx()],
-        alt_weight: nx(),
-        hq_softclip_mean: nx(),
-        min_base_qual: b[0] as u8,
-        del_qual: b[1] as u8,
-        hq_softclip_qual: b[2] as u8,
-    };
+    let c = Consts::from_parts(d, nj as usize, b);
     s.consts = Some(c);
 }
 

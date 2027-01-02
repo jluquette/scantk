@@ -208,6 +208,7 @@ pub struct Maker {
     fi: usize,
     pub window: Window,          // the region's reads
     pub low: Window,             // the lower-MAPQ branch's reads (lean mode)
+    pub ms: Option<crate::activity::MultiSample>,   // combine's joint isActive (None: one sample)
 }
 
 fn ref_len(r: &Rec) -> i64 {
@@ -220,6 +221,7 @@ impl Maker {
         Maker {
             ivs, iv: 0, p, prof: Profile { probs: Vec::new(), start: 0, stop: 0, contig_len }, pending: VecDeque::new(),
             pileup: Pileup::new(), ref_cache: RefCache::new(contig), forced, fi: 0, window: Window::new(), low: Window::new(),
+            ms: None,
         }
     }
 
@@ -248,7 +250,7 @@ impl Maker {
                 (1.0, None)
             } else {
                 let rb = self.ref_cache.get(fai, p, p)?[0];
-                let st = self.pileup.at(p, rb, kept, store, store_off, k);
+                let st = self.pileup.at_ms(p, rb, kept, store, store_off, k, self.ms.as_ref())?;
                 (st.prob, if st.hq_soft_clips { Some(st.mean_clips) } else { None })
             };
             self.prof.add(p, prob, hq, a)?;

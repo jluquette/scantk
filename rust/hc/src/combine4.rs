@@ -60,14 +60,14 @@ fn coord_cmp(a: &Rec, b: &Rec) -> std::cmp::Ordering {
 }
 
 /// Every cell's reads over one span, merged in htsjdk's order (one reads file per cell).
-struct Merged<'a> {
+pub(crate) struct Merged<'a> {
     files: &'a mut [Reads],
     heads: Vec<Option<Vec<u8>>>,
     ties: u64,
 }
 
 impl<'a> Merged<'a> {
-    fn new(files: &'a mut [Reads], contig: &str, beg: i64, end: i64) -> R<Merged<'a>> {
+    pub(crate) fn new(files: &'a mut [Reads], contig: &str, beg: i64, end: i64) -> R<Merged<'a>> {
         let mut heads = Vec::with_capacity(files.len());
         for f in files.iter_mut() {
             f.query(contig, beg, end)?;
@@ -97,11 +97,11 @@ impl<'a> Merged<'a> {
 }
 
 /// One read of the pooled stream: its cell, record, 1-based start and end (GATKRead's).
-struct PRead { cell: usize, rec: Vec<u8>, start: i64, end: i64 }
+pub(crate) struct PRead { pub cell: usize, pub rec: Vec<u8>, pub start: i64, pub end: i64 }
 
 /// The rescoring stream's reads (tapeRegionReads): those overlapping the padded intervals, through
 /// HaplotypeCaller's read filters (MAPQ >= --mmq) and one positional downsampler over all cells.
-struct Pooled<'a> {
+pub(crate) struct Pooled<'a> {
     src: Merged<'a>,
     contig_len: Vec<i64>,
     mmq: u8,
@@ -116,7 +116,7 @@ struct Pooled<'a> {
 }
 
 impl<'a> Pooled<'a> {
-    fn new(src: Merged<'a>, contig_len: Vec<i64>, mmq: i32, padded: &[(i64, i64)], max_per_start: usize) -> Pooled<'a> {
+    pub(crate) fn new(src: Merged<'a>, contig_len: Vec<i64>, mmq: i32, padded: &[(i64, i64)], max_per_start: usize) -> Pooled<'a> {
         // ReadTape.overlapping: the intervals sorted and merged where they overlap
         let mut m: Vec<(i64, i64)> = Vec::new();
         let mut v = padded.to_vec();
@@ -136,7 +136,7 @@ impl<'a> Pooled<'a> {
         for i in t { self.queue.push_back(self.held.remove(&i).expect("downsampler output")); }
     }
 
-    fn next(&mut self) -> R<Option<PRead>> {
+    pub(crate) fn next(&mut self) -> R<Option<PRead>> {
         loop {
             if let Some(r) = self.queue.pop_front() { return Ok(Some(r)); }
             if self.ended { return Ok(None); }
@@ -236,13 +236,14 @@ impl Regions {
 
 /// The engines' settings for combine's assembly (parseHcArgs: --hc-args and --max-num-haplotypes-in-population).
 pub struct Engine {
+    pub consts: crate::activity::Consts,
     pub rc: crate::refconf::RcConsts,
     pub asm: crate::asm::Params,
     pub rargs: RegionArgs,
     pub max_per_start: usize,
 }
 
-fn hc_arg(hc_args: &str, key: &str) -> Option<String> {
+pub(crate) fn hc_arg(hc_args: &str, key: &str) -> Option<String> {
     let v: Vec<&str> = hc_args.split_whitespace().collect();
     v.iter().position(|x| *x == key).and_then(|i| v.get(i + 1)).map(|x| x.to_string())
 }
@@ -261,6 +262,7 @@ impl Engine {
         let o = crate::settings::Opts { min_bq, call_mmq: c.o.mmq, low_mmq: -1, pairs: false, low_min: 20, max_start: 50 };
         let r = crate::settings::build(&o, &[]);
         let rc = crate::refconf::RcConsts::from_parts(&r.doubles("rc_consts", 0)?, &r.ints("rc_consts", 1)?, r.part("rc_consts", 2)?);
+        let consts = crate::activity::Consts::from_parts(&r.doubles("consts", 0)?, r.ints("consts", 1)?[0] as usize, &r.ints("consts", 2)?);
         let mut ai = r.ints("asm", 0)?;
         ai[9] = c.o.max_haplotypes;
         let mut asm = crate::asm::Params::from_ints(&ai, &r.doubles("asm", 1)?).ok_or("assembler settings")?;
@@ -269,7 +271,7 @@ impl Engine {
         let (b, th, k) = (r.ints("region_args", 0)?, r.doubles("region_args", 1)?, r.doubles("region_args", 2)?);
         let rargs = RegionArgs { padding: b[0] as i64, min_size: b[1] as i64, max_size: b[2] as i64, max_prop: b[3] as i64,
                                  filter_size: b[4] as i64, threshold: th[0], kernel: k };
-        Ok(Engine { rc, asm, rargs, max_per_start: 50 })
+        Ok(Engine { consts, rc, asm, rargs, max_per_start: 50 })
     }
 }
 
