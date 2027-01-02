@@ -71,3 +71,11 @@ are not ported: they stay runnable through Java combine until Java is removed.
   candidates/pileups/lacking/windows, rescored records and indel calls as VCF). With it on, both regions'
   .collate files equal the walkthrough check's member for member (locus metrics: only the timing columns).
   Java: part1 456 CPU s, 2.4 GB; part2 556 CPU s, 3.1 GB (whole collate region, -@ 2).
+- 2027-01-02: step 0 done: tools/combine_cmp.py (scan2/tools) compares a Java and a Rust run directory;
+  runs/combine_rs/ref/java{1,2} hold the reference (dumps + combine.vcf, indel_intervals.tsv,
+  locus_metrics.tsv), runs/combine_rs/rs.sh N runs the Rust combine on the same inputs.
+- 2027-01-02: step 1 done: rust/hc/src/combine.rs, `scantk-hc-rs combine` (the arguments collate gives
+  Java combine; s0-s2 only, other options refused). Stages 1-3 equal Java's on both regions: union with
+  kept/dropped (13,055 and 17,641 rows), indel intervals with their assembling cells (2,359 and 3,083), per
+  sample candidates, pileups, lacking positions and windows (158,159 and 233,838 rows). CPU: Rust 33.5 and
+  41.7 s (one thread, including reading); Java's stages 1-3 took 57 s of wall time on region 1.
