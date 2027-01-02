@@ -2911,3 +2911,15 @@ region assembly (AssemblyRegionIterator's read cache) is a separate later step.
   terminal: [scantk trace], [scantk preset: NAME], [scantk hc] (NO_COLOR turns color off). The Rust hc no
   longer needs the jar or GATK to be found (those checks moved to the JVM path). crev make / pack's
   summary line gives the kept percentage and what was dropped.
+
+## 2027-01-02: CI fixes; preset hook follows PATH
+
+- GitHub Linux e2e (gvcf_scantk, gvcf_crev): Illegal instruction in the Rust hc. GKL's PairWiseSW.h `inline`
+  functions (smithWatermanBackTrack, getCIGAR) were weak symbols in both the AVX2 and AVX-512 kernel objects; the
+  linker kept the AVX-512 copy, so the AVX2 kernel (runners without AVX-512) hit AVX-512 code. Now `static inline`.
+  O2 has AVX-512, so it never showed here. objdump: zmm only in the *_avx512 functions now. make e2e identical.
+- PR 14 (hc-threads) never had linux-build-fixes (grow8 -Werror), the bcftools CI install or the per-platform
+  libscantk-check values: merged / cherry-picked into hc-threads, then hc-threads merged into rust-hc (tree unchanged).
+- Joe's walkthrough hc failed with GATK's "-@ is not a recognized option": the ~/.bashrc preset hook pinned the
+  scantk-ireads (main) launcher. Joe: "make scantk preset look up scantk at call time". The hook now runs
+  `command scantk`; the init line falls back to the scantk on PATH. tests/preset covers both.

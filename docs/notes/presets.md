@@ -40,6 +40,10 @@ queued jobs keep their snapshot).
 
 A program cannot change its parent shell, so `activate`/`deactivate` are a shell function (the hook, as
 `conda init` installs). The binary refuses `scantk preset activate` with an error saying how to load the hook.
+The hook's `scantk` function wraps every scantk call, so it stores no launcher path: each call runs
+`command scantk`, the scantk on PATH at that moment (2027-01-02; the hook used to pin the checkout that ran
+`preset init`, so switching checkouts on PATH silently kept the old one). The ~/.bashrc line from `init` loads the
+hook from the scantk that wrote it, or from the one on PATH if that is gone.
 Activation exports SCANTK_PRESET (name), SCANTK_PRESET_SHA (snapshot) and SCANTK_PRESET_TIME. Scripts and
 SLURM jobs started from the shell inherit them.
 

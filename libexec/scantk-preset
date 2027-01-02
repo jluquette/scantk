@@ -187,19 +187,20 @@ hook() {
     local prompt=no
     while [ $# -gt 0 ]; do case $1 in --prompt) prompt=$2; shift 2 ;; *) die "hook: unknown argument $1" ;; esac; done
     cat <<EOF
-# scantk preset shell hook (scantk preset hook): activate/deactivate set this shell's preset
-__scantk_bin=$(printf '%q' "$SCANTK_BIN")
+# scantk preset shell hook (scantk preset hook): activate/deactivate set this shell's preset.
+# Every call runs the scantk found on PATH at that moment (command scantk), never a stored path.
+unset __scantk_bin
 scantk() {
     if [ "\${1:-}" = preset ]; then
         case "\${2:-}" in
             activate)
-                local __o; __o=\$("\$__scantk_bin" preset _activate "\${@:3}") || return \$?
+                local __o; __o=\$(command scantk preset _activate "\${@:3}") || return \$?
                 eval "\$__o"; return 0 ;;
             set|unset|edit)
-                "\$__scantk_bin" "\$@" || return \$?
+                command scantk "\$@" || return \$?
                 if [ -n "\${SCANTK_PRESET:-}" ] && [ "\${3:-}" = "\$SCANTK_PRESET" ]; then
                     echo "scantk: re-activating \$SCANTK_PRESET in this shell (it changed)" >&2
-                    local __o; __o=\$("\$__scantk_bin" preset _activate "\$SCANTK_PRESET") || return \$?
+                    local __o; __o=\$(command scantk preset _activate "\$SCANTK_PRESET") || return \$?
                     eval "\$__o"
                 fi
                 return 0 ;;
@@ -210,7 +211,7 @@ scantk() {
                 unset SCANTK_PRESET SCANTK_PRESET_SHA SCANTK_PRESET_TIME; return 0 ;;
         esac
     fi
-    "\$__scantk_bin" "\$@"
+    command scantk "\$@"
 }
 if [[ \$- == *i* ]] && [ -n "\${SCANTK_PRESET:-}" ]; then
     echo "scantk: preset \$SCANTK_PRESET active (activated \${SCANTK_PRESET_TIME:-earlier})" >&2
@@ -249,7 +250,10 @@ init() {
     [ -n "$prompt" ] || prompt=$(ask "Show the active scantk preset in your prompt, e.g. [hs37d5]?" yes)
     [ -n "$bashrc" ] || bashrc=$(ask "Add the scantk preset hook to ~/.bashrc (scantk preset activate needs it)?" yes)
     case "$bashrc $prompt" in yes\ yes|yes\ no|no\ yes|no\ no) ;; *) die "init: --bashrc and --prompt take yes or no" ;; esac
-    local line="[ -x $(printf '%q' "$SCANTK_BIN") ] && eval \"\$($(printf '%q' "$SCANTK_BIN") preset hook --prompt $prompt)\""
+    # This scantk prints the hook (or the one on PATH, if this one is gone); the hook itself runs whichever
+    # scantk is on PATH at each call.
+    local b; b=$(printf '%q' "$SCANTK_BIN")
+    local line="if [ -x $b ]; then eval \"\$($b preset hook --prompt $prompt)\"; elif command -v scantk > /dev/null; then eval \"\$(scantk preset hook --prompt $prompt)\"; fi"
     if [ "$bashrc" = no ]; then
         echo "Not changing ~/.bashrc. To use scantk preset activate, add this line to it yourself:"
         echo "  $line"
