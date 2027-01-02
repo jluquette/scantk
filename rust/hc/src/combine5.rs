@@ -74,17 +74,22 @@ fn regions_works(c: &Combine, e: &Engine, files: &mut [Reads], fai: *mut c_void,
         let merged = Merged::new(files, &w.contig, lo, hi)?;
         let mut pooled = Pooled::new(merged, contig_len.clone(), c.o.mmq, &padded, e.max_per_start);
         let mut maker = Maker::new(&w.contig, ivs.clone(), vec![], clen);
-        maker.ms = Some(MultiSample { sample: Vec::new(), hash: hash.clone(), call: active_call_args() });
+        maker.ms = Some(MultiSample { sample: Seq::new(), hash: hash.clone(), call: active_call_args() });
         let mut store = Store::new();
-        let mut offs: Vec<usize> = Vec::new();
-        let mut cell_of: Vec<usize> = Vec::new();
+        let mut offs: Seq<usize> = Seq::new();
+        let mut cell_of: Seq<usize> = Seq::new();
+        let mut pulls = 0usize;
         let mut kept: Seq<u32> = Seq::new();
         let mut ended = false;
         loop {
             let off = |i: u32| offs[i as usize];
             let step = maker.next(&e.rargs, &kept, ended, &store, &off, &e.consts, fai)?;
             match step {
-                Step::NeedMore => pull(&mut pooled, &mut store, &mut offs, &mut cell_of, &mut maker, &mut kept, &mut ended, &rank)?,
+                Step::NeedMore => {
+                    pull(&mut pooled, &mut store, &mut offs, &mut cell_of, &mut maker, &mut kept, &mut ended, &rank)?;
+                    pulls += 1;
+                    if pulls % 4096 == 0 { compact(&mut maker, &mut kept, &mut store, &mut offs, &mut cell_of); }
+                }
                 Step::End => break,
                 Step::Region(reg) => {
                     // the stream's reads up to the padded span's end (past the last interval, the maker stops asking)
@@ -107,6 +112,7 @@ fn regions_works(c: &Combine, e: &Engine, files: &mut [Reads], fai: *mut c_void,
                     }
                     n += 1;
                     each(wi, IndelRegion { reg, reads, keep })?;
+                    compact(&mut maker, &mut kept, &mut store, &mut offs, &mut cell_of);
                 }
             }
         }
@@ -114,9 +120,33 @@ fn regions_works(c: &Combine, e: &Engine, files: &mut [Reads], fai: *mut c_void,
     Ok(n)
 }
 
+/// Store compaction (as source.rs's lean mode): drop the reads neither the maker's isActive pileup nor its
+/// region window can still need. Exact: it only frees memory. The kept list's last entry stays (the
+/// driver and the maker read the last kept start).
+fn compact(maker: &mut Maker, kept: &mut Seq<u32>, store: &mut Store, offs: &mut Seq<usize>, cell_of: &mut Seq<usize>) {
+    let (n1, o1) = maker.pileup.needs();
+    let (n2, i2) = maker.window.needs();
+    let p = n1.min(n2).min(kept.len().saturating_sub(1));
+    // kept is in read-index order here (no reordering after the pooled stream)
+    let mut min_idx = i2;
+    if p < kept.len() { min_idx = min_idx.min(kept[p] as usize); }
+    kept.drop_before(p);
+    let min_idx = min_idx.min(offs.len());
+    let mut min_off = o1;
+    if min_idx < offs.len() { min_off = min_off.min(offs[min_idx]); }
+    let min_off = min_off.min(store.len());
+    let dead = min_off - store.base();
+    if dead >= (16 << 20) || (dead > 0 && 2 * dead >= store.held()) {
+        store.drop_before(min_off);
+        offs.drop_before(min_idx);
+        cell_of.drop_before(min_idx);
+        if let Some(m) = maker.ms.as_mut() { m.sample.drop_before(min_idx); }
+    }
+}
+
 /// One more read of the pooled stream into the store (or the stream's end).
 #[allow(clippy::too_many_arguments)]
-fn pull(pooled: &mut Pooled, store: &mut Store, offs: &mut Vec<usize>, cell_of: &mut Vec<usize>, maker: &mut Maker,
+fn pull(pooled: &mut Pooled, store: &mut Store, offs: &mut Seq<usize>, cell_of: &mut Seq<usize>, maker: &mut Maker,
         kept: &mut Seq<u32>, ended: &mut bool, rank: &[u32]) -> R<()> {
     match pooled.next()? {
         Some(r) => {

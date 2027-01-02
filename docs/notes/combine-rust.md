@@ -176,3 +176,7 @@ are not ported: they stay runnable through Java combine until Java is removed.
   locus metrics less timings); only the manifest's reassembly command/seconds and combine.log differ.
   Whole region CPU (user+sys): 254 / 343 s vs Java 456 / 556 s; peak 2.8 / 3.6 GB vs 2.4 / 3.1 GB.
   Next: in process and threaded (-@), store compaction (memory), then the GVCF slices (no temporary files).
+- 2027-01-02: step 5c: stage 5 store compaction (combine5::compact, as source.rs's lean mode: reads neither
+  the isActive pileup nor the region window can need are dropped; the kept list's last entry stays).
+  Output SAME (all three files, both regions); combine peak RSS 3.06 / 3.52 GB -> 2.44 / 2.57 GB
+  (Java 2.4 / 3.3 GB). CPU unchanged (189 / 274 s).

@@ -169,7 +169,7 @@ pub struct ActivityState {
 /// combine's joint isActive (every sample's reads in one stream): each read's sample, and what GATK's
 /// isActive needs of the samples.
 pub struct MultiSample {
-    pub sample: Vec<u32>,              // per read index (the kept list's values)
+    pub sample: crate::store::Seq<u32>,   // per read index (the kept list's values)
     pub hash: Vec<i32>,                // per sample (samples numbered in name order): Java's String.hashCode of the name
     pub call: crate::geno::CallArgs,   // the active-region genotyping engine's settings (confidence 4)
 }
