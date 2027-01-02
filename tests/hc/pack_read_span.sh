@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# scantk pack keeps only the reads within READ_PAD (10 kb) of the GVCFs' coverage, and counts its depth
+# scantk-tools pack keeps only the reads within READ_PAD (10 kb) of the GVCFs' coverage, and counts its depth
 # tracks only there:
 #
 #   tests/hc/pack_read_span.sh [OUTDIR]
@@ -28,18 +28,18 @@ samtools faidx ref.fa
     --dont-use-soft-clipped-bases --minimum-mapping-quality 1 --call-mmq 60 --min-base-quality-score 10 \
     --emit-ref-confidence BP_RESOLUTION -O cell.g.vcf.gz > hc.log 2>&1 \
     || { tail -20 hc.log >&2; echo "pack_read_span: scantk hc failed" >&2; exit 1; }
-"$S" pack -T ref.fa -g cell.g.vcf.gz -o cell.crev "$B" 2> pack.log \
-    || { tail -5 pack.log >&2; echo "pack_read_span: scantk pack failed" >&2; exit 1; }
+"$ROOT/build/scantk-tools" pack -T ref.fa -g cell.g.vcf.gz -o cell.crev "$B" 2> pack.log \
+    || { tail -5 pack.log >&2; echo "pack_read_span: scantk-tools pack failed" >&2; exit 1; }
 
 fail() { echo "pack_read_span: $*" >&2; exit 1; }
-span=$(unzip -p cell.crev manifest.json | python3 -c 'import json,sys; print(json.load(sys.stdin)["pack"]["read_span"]["22"])')
+span=$(unzip -p cell.crev manifest.json | python3 -c 'import json,sys; print(json.load(sys.stdin)["pileup"]["read_span"]["22"])')
 [ "$span" = 25300001-25322000 ] || fail "read_span is $span, not 25300001-25322000"
 
 # reads: crev make's filters (no unmapped, secondary, QC-fail, duplicate or MAPQ 0 reads), overlapping the span
 key() { awk -F'\t' '{ print $1 "\t" $2 "\t" $3 "\t" $4 }' | sort; }
 samtools view -F 0x704 -q 1 "$B" 22:$span | key > want.reads
-unzip -o -q cell.crev reads.cram reads.cram.crai
-samtools view -T ref.fa reads.cram | key > got.reads
+unzip -o -q cell.crev reads/22.cram reads/22.cram.crai
+samtools view -T ref.fa reads/22.cram | key > got.reads
 cmp -s want.reads got.reads || { diff want.reads got.reads | head -5 >&2; fail "the CREV's reads differ from the input's reads over the span"; }
 all=$(samtools view -c -F 0x704 -q 1 "$B")
 n=$(wc -l < got.reads)

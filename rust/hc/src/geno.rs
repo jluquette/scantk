@@ -361,7 +361,7 @@ fn overlapping(m: &[Event], loc: i64) -> Vec<&Event> {
     } else { v }
 }
 
-const SPAN_DEL: &[u8] = b"*";
+pub const SPAN_DEL: &[u8] = b"*";
 
 /// One event start's genotyping alleles: the reference allele, the alternates in merge order (span
 /// deletion "*" included), and per allele (the map's key order: reference, non-symbolic alternates, then
@@ -505,7 +505,7 @@ pub(crate) fn approx_sum2(a: f64, b: f64) -> f64 {
 fn jmax(a: f64, b: f64) -> f64 { if a.is_nan() || b.is_nan() { f64::NAN } else if a >= b { if a == 0.0 && b == 0.0 && a.is_sign_negative() { b } else { a } } else { b } }
 
 /// (int) Math.round(Math.min(x, Integer.MAX_VALUE))
-fn pl_round(x: f64) -> i32 {
+pub fn pl_round(x: f64) -> i32 {
     let m = if x.is_nan() { f64::NAN } else if x < i32::MAX as f64 { x } else { i32::MAX as f64 };
     if m.is_nan() { return 0; }
     let f = m.floor();
@@ -618,7 +618,7 @@ pub fn update_non_ref(lk: &mut [Vec<f64>], in_call: &[bool]) {
 
 // ---- 4d (iv): GenotypingEngine.calculateGenotypes (ploidy 2) ----
 
-const NON_REF: &[u8] = b"<NON_REF>";
+pub const NON_REF: &[u8] = b"<NON_REF>";
 
 /// htsjdk Allele.isSymbolic for an allele's bases.
 fn hts_symbolic(a: &[u8]) -> bool {
@@ -630,12 +630,12 @@ fn hts_symbolic(a: &[u8]) -> bool {
 fn allele_len(a: &[u8]) -> usize { if hts_symbolic(a) { 0 } else { a.len() } }
 
 /// Diploid genotypes in GATK's likelihood index order: (a, b), a <= b, index b(b+1)/2 + a.
-fn diploid(n: usize) -> Vec<(usize, usize)> {
+pub fn diploid(n: usize) -> Vec<(usize, usize)> {
     let mut v = Vec::with_capacity(n * (n + 1) / 2);
     for b in 0..n { for a in 0..=b { v.push((a, b)); } }
     v
 }
-fn gidx(a: usize, b: usize) -> usize { let (a, b) = if a <= b { (a, b) } else { (b, a) }; b * (b + 1) / 2 + a }
+pub fn gidx(a: usize, b: usize) -> usize { let (a, b) = if a <= b { (a, b) } else { (b, a) }; b * (b + 1) / 2 + a }
 
 /// Math.min(a, b)
 fn jmin(a: f64, b: f64) -> f64 {

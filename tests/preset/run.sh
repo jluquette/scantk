@@ -126,7 +126,7 @@ scantk hc -I x.bam --no-preset -O y.g.vcf.gz | tr '\n' ' ' > hc_np.args
 scantk collate region -r 22:1-10 -o o.collate --bulk b --sample b.crev --sample c.crev | tr '\n' ' ' > region.args
 scantk collate gather -o g.json r.collate | tr '\n' ' ' > gather.args
 scantk collate view r.collate | tr '\n' ' ' > view.args
-scantk pack -g g.vcf.gz -o c.crev c.bam | tr '\n' ' ' > pack.args
+scantk hcpileup -I c.cram -O c.crev | tr '\n' ' ' > hcpileup.args
 scantk crev make --reference my.fa -o c.crev c.bam | tr '\n' ' ' > crevmake.args
 scantk preset deactivate
 scantk hc -I x.bam -O y.g.vcf.gz | tr '\n' ' ' > hc_off.args
@@ -139,7 +139,7 @@ bash s1.sh 2> s1.err || { cat s1.err; fail "hook session"; }
 [ "$(cat gather.args)" = "collate gather --dbsnp $OUT/dbsnp.vcf.gz --eagle-ref $OUT/eagle/p_chr{chrom}.bcf --genetic-map $OUT/gmap.txt.gz -o g.json r.collate " ] \
     || fail "gather: $(cat gather.args)"
 [ "$(cat view.args)" = "collate view r.collate " ] || fail "view: $(cat view.args)"
-[ "$(cat pack.args)" = "pack -T $R -g g.vcf.gz -o c.crev c.bam " ] || fail "pack: $(cat pack.args)"
+[ "$(cat hcpileup.args)" = "hcpileup -R $R --dbsnp $OUT/dbsnp.vcf.gz -I c.cram -O c.crev " ] || fail "hcpileup: $(cat hcpileup.args)"
 [ "$(cat crevmake.args)" = "crev make --reference my.fa -o c.crev c.bam " ] || fail "crev make: $(cat crevmake.args)"
 [ "$(cat hc_off.args)" = "hc -I x.bam -O y.g.vcf.gz " ] || fail "after deactivate: $(cat hc_off.args)"
 grep -qF "[scantk preset: t1] -R $R --dbsnp" s1.err || fail "no stderr line saying what the preset added"
@@ -161,7 +161,7 @@ grep -q "edited after activation" s2.err || fail "no warning after editing the p
 grep -q -- "--dbsnp $OUT/dbsnp.vcf.gz" edited.args || fail "the edit leaked into the active preset: $(cat edited.args)"
 grep -q "changed since the preset was activated" changed.err || { cat changed.err; fail "changed file: wrong message"; }
 mv home/presets/t1.bak home/presets/t1
-SCANTK_PRESET=t1 SCANTK_PRESET_ECHO=1 "$SK" pack -o c.crev c.bam 2> /dev/null | grep -x -- "-T" > /dev/null || fail "one-off SCANTK_PRESET=t1"
+SCANTK_PRESET=t1 SCANTK_PRESET_ECHO=1 "$SK" hcpileup -I c.cram -O c.crev 2> /dev/null | grep -x -- "-R" > /dev/null || fail "one-off SCANTK_PRESET=t1"
 
 # init: one block in ~/.bashrc, backup, idempotent; refuses without answers when not a terminal
 echo "# my bashrc" > home/.bashrc

@@ -1,5 +1,5 @@
 #!/bin/bash
-# Recounts scantk pack's background tables from the GVCF, the reference and the bulk's genotyped
+# Recounts scantk-tools pack's background tables from the GVCF, the reference and the bulk's genotyped
 # VCF with awk, independently of pack, and compares them with the CREV's.
 # usage: pack_bg_check.sh CELL.crev CELL.g.vcf.gz REF.fa BULK.geno.vcf.gz   (one contig; small inputs)
 set -euo pipefail

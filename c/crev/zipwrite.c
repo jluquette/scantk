@@ -32,6 +32,9 @@ struct crev_zip {
     int force64;   /* ZIP64 records even when not needed (tests) */
     char *lock;    /* appending: the lock file, removed when done */
     uint64_t orig_size;
+    int streaming;       /* a member begun by crev_zip_begin, not yet ended */
+    uint64_t sdata;      /* where its data starts */
+    unsigned long scrc;  /* its CRC so far */
 };
 
 static unsigned char *put16(unsigned char *p, uint16_t v) { p[0] = v & 0xff; p[1] = v >> 8; return p + 2; }
@@ -141,9 +144,11 @@ crev_zip *crev_zip_append(const char *path)
     return NULL;
 }
 
-/* Writes a local header; the CRC is patched in by finish_entry(). */
-static int start_entry(crev_zip *z, const char *name, uint64_t size)
+/* Writes a local header; the CRC is patched in by finish_entry(). stream: the size is not known yet
+   (ZIP64 sizes reserved, patched by crev_zip_end). */
+static int start_entry_x(crev_zip *z, const char *name, uint64_t size, int stream)
 {
+    if (z->streaming) { errno = EBUSY; return -1; }
     if (z->n == z->cap) {
         size_t cap = z->cap ? 2 * z->cap : 8;
         entry *e = realloc(z->e, cap * sizeof(*e));
@@ -162,7 +167,7 @@ static int start_entry(crev_zip *z, const char *name, uint64_t size)
     e->dead = 0;
     z->n++;
     size_t nlen = strlen(name);
-    int z64 = z->force64 || size >= Z32;
+    int z64 = z->force64 || size >= Z32 || stream;
     unsigned char h[30 + 20], *p = h;
     p = put32(p, 0x04034b50u);
     p = put16(p, z64 ? 45 : 20);           /* version needed */
@@ -183,6 +188,42 @@ static int start_entry(crev_zip *z, const char *name, uint64_t size)
         if (write_all(z, h, 20) < 0) return -1;
     }
     return 0;
+}
+
+static int finish_entry(crev_zip *z, uint32_t crc);
+static int start_entry(crev_zip *z, const char *name, uint64_t size) { return start_entry_x(z, name, size, 0); }
+
+int crev_zip_begin(crev_zip *z, const char *name)
+{
+    if (start_entry_x(z, name, 0, 1) < 0) return -1;
+    z->streaming = 1;
+    z->sdata = z->pos;
+    z->scrc = crc32(0L, Z_NULL, 0);
+    return 0;
+}
+
+int crev_zip_stream(crev_zip *z, const void *data, size_t len)
+{
+    if (!z->streaming) { errno = EINVAL; return -1; }
+    const unsigned char *b = data;
+    for (size_t left = len; left > 0; ) {   /* crc32 takes a uInt length */
+        uInt k = left > (1u << 30) ? (1u << 30) : (uInt)left;
+        z->scrc = crc32(z->scrc, b, k);
+        b += k; left -= k;
+    }
+    return write_all(z, data, len);
+}
+
+int crev_zip_end(crev_zip *z)
+{
+    if (!z->streaming) { errno = EINVAL; return -1; }
+    z->streaming = 0;
+    entry *e = &z->e[z->n - 1];
+    e->size = z->pos - z->sdata;
+    unsigned char b[16];
+    put64(put64(b, e->size), e->size);   /* the local header's ZIP64 extra: after the 30 bytes, name, tag and length */
+    if (pwrite(z->fd, b, 16, (off_t)(e->offset + 30 + strlen(e->name) + 4)) != 16) return -1;
+    return finish_entry(z, (uint32_t)z->scrc);
 }
 
 static int finish_entry(crev_zip *z, uint32_t crc)
@@ -253,6 +294,7 @@ int crev_zip_close(crev_zip *z)
 {
     uint64_t cd_start = z->pos, nlive = 0;
     int ret = 0;
+    if (z->streaming) { crev_zip_abort(z); errno = EINVAL; return -1; }
     for (size_t i = 0; i < z->n; i++) nlive += !z->e[i].dead;
     for (size_t i = 0; i < z->n && ret == 0; i++) {
         entry *e = &z->e[i];

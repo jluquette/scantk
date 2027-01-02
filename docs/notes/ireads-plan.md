@@ -57,16 +57,65 @@ decode that stage B removes.
 
 ## Stages
 
-Status (2027-01-02): A built as below with one deviation, D done; B next, then E; C after A, B, D.
-- A as built: the hc writes its GVCF and I reads to OUT.crev.tmp.hc.g.vcf.gz and OUT.crev.tmp.ireads.bam next to
-  the output, then pack's pass (linked in, `pack -s I --i-reads`) writes the CREV; both are removed on success
-  (kept, with a message, if pack fails). Writing the members straight into the CREV waits for stage B, which
-  restructures the pass anyway. The GVCF header records the hcpileup command line; the manifest's
-  pack.gvcf_sources still names the temporary GVCF. tests/hc/hcpileup.sh (make e2e): members equal hc +
+Status (2027-01-02): A built as below with one deviation, D done, B built in another form (below), then the single pass (below); C done; E next.
+- A as built: the hc runs, then pack's pass (linked in, `pack -s I --i-reads`) finishes the CREV. Since the
+  direct-to-CREV change (below) a cell's GVCFs go straight into the CREV; the I reads go to
+  OUT.crev.tmp.ireads.bam (pack's pass reads them back), removed at the end. The
+  GVCF header records the hcpileup command line; since B the manifest says `pack.gvcfs_from: "scantk hcpileup"`
+  instead of naming the temporary GVCFs (gvcf_sources). tests/hc/hcpileup.sh (make e2e): members equal hc +
   `scantk-tools pack -s I` (CRAM up to its file id), reads = the hc's I reads with XI, scheme I + count.
   10 Mb (4643_neuron1, --bulk 4643_liver): 84.0 CPU s, 0.62 GB; --is-bulk (4643_liver): 235.8 CPU s, 2.3 GB.
 - D: collate refuses a panel CREV whose reads are not scheme I unless READS is given (W, W0, K), and a run
   sample's I reads; tests in tests/hc/hc_sites.sh.
+- B as built (not the planned single CRAM decode): profiling showed the second CRAM decode is only about 3.5 of
+  pack's ~16 CPU s per 10 Mb; the rest was pack reading the GVCF text back, re-joining and re-indexing it, and
+  re-checking it before deleting it. So instead:
+  - pack's GVCF scan (the noise/germline tables and the positions to pile up) runs on the hc's lines as the hc
+    writes them (c/tools/pack_scan.c; one counting table per hc thread, summed at the end). The positions are kept
+    in a compact per-contig encoding, about 1.2 MB for whole chr22; pack takes them instead of reading the GVCF.
+  - the hc writes one GVCF per contig (`--per-contig-output true`, with its own index); pack hard-links each one
+    as the contig's member instead of rewriting and re-indexing it, and skips the delete check on a linked file.
+  - measured: 10 Mb 83.8 -> 74.6 CPU s; whole chr22 (4643_neuron1, 4643_liver bulk, -@ 4) 297.2 -> 280.5 CPU s,
+    peak RSS 977 -> 992 MB (the scan's memory does not grow with the region). Two contigs (21, 22, 2 Mb each,
+    Lodato WGS CRAMs): cell and --is-bulk CREVs equal hc + pack member by member.
+  - SCANTK_PK=0 turns the scan off (pack reads the GVCFs back; tests); SCANTK_PK_CHECK=1 checks the scan's fast
+    reference-block parser against pack's general one on every line.
+  - The single CRAM decode (the original B) is not planned. The decode itself is threaded (htslib pool: 3.5 CPU
+    s, 0.9 s wall per 10 Mb at 4 threads); the pass's main loop is not, so the pass takes about 1.5 s wall per
+    10 Mb at any -@ (about 7.5 min per genome). Joe then chose the single pass (below) over threading the pass.
+- Direct to the CREV (Joe, 2027-01-02: one file for users, not efficiency). A cell's hcpileup writes its GVCF
+  members (hc/CHROM.g.vcf.gz and .tbi) straight into OUT.crev.tmp as the hc produces them: an in-process htslib
+  URL scheme "crevout:NAME" (c/crev/hfile_crevout.c) streams member NAME (crev_zip_begin/stream/end in
+  c/crev/zipwrite.c: ZIP64 local sizes reserved, size and CRC patched at the end). After the hc the file is
+  closed; pack reads the GVCF members in place (crev:OUT.crev.tmp!/hc/CHROM.g.vcf.gz##idx##...), adds its own
+  members to the same file (crev_build's append) and renames it OUT.crev. Failures: the hc fails, nothing is
+  left; pack fails, the hc's output is kept as one file, OUT.crev.partial (the GVCF members and
+  hc/ireads.bam). --is-bulk keeps the per-contig GVCF files next to the output until the bulk's GenotypeGVCFs
+  leaves Java (stage C): GATK reads them as files. Output identical to stage B (10 Mb; two contigs of the
+  Lodato WGS CRAMs: equal to hc + pack); 10 Mb 74.7-75.0 CPU s, RSS 0.65-0.70 GB. Tests: tests/hc/hcpileup.sh
+  (ZIP64 forced, both failures).
+- Per-contig members, CREV format 3 (Joe, 2027-01-02: "split the reads.cram file per contig"; the evidence table
+  too, "just for design consistency"). Every CREV pack makes (hcpileup, and scantk-tools pack with any scheme)
+  holds reads/CONTIG.cram(.crai) and evidence/CONTIG.tsv.gz(.tbi), one per contig of the pass (a contig without
+  reads gets a CRAM with only the header); the manifest's "reads" block lists the members and format_version is 3.
+  `crev make` (a test tool) still writes one reads.cram (format 2). collate reads either layout (per region, the
+  region's contig's members); `scantk crev url FILE.crev CONTIG` names a contig's reads. This is the layout the
+  single-pass hcpileup will flush contig by contig. Records identical to format 2 (tests/hc/hcpileup.sh,
+  hc_sites.sh, make test, make e2e).
+- Single pass: done 2027-01-02 (Joe chose it over threading the second pass). The reads' reader (c/hc/shim.c)
+  gives every record a worker decodes to the unit's pileup pass (c/tools/pack_scan.c, pk_unit_read): the reads
+  starting in the unit's core (to the next unit's core) are counted (input, drops, depth changes), and the unit
+  piles up its own GVCF lines' positions from every read of its query, keeping MAPQ-60 reads only until its output
+  has passed them. The writer commits units in order (counts, depth, evidence rows as their positions become final)
+  and, after each contig's GVCF member, writes the contig's depth/, evidence/ and reads/ members straight into the
+  CREV (pk_contig_close; indexes built while writing; members opened while another streams wait in memory,
+  c/crev/hfile_crevout.c). Partial contigs: the writer reads the padded span's edges beyond the hc's queries. The
+  I reads keep the input's order (each read's place among the reads at its start). pack_main then reads no reads
+  and writes the manifest and the small members (crev_build's external reads). No temporary files; one -L
+  interval per contig. SCANTK_HCPILEUP_TWO_PASS=1 (tests) keeps the second pass.
+  Identical CREVs (every member; CRAM up to its file id) to the two passes: tests/hc/hcpileup.sh (single unit);
+  whole chr22 at -@ 6, 4643_liver --is-bulk 595 vs 632.5 CPU s (1.5 GB RSS) and 4643_neuron1 --bulk 277.6 vs
+  288.1 CPU s (1.35 vs 1.27 GB); 22:25-35 Mb (edges) 87.2 vs 90.7 CPU s.
 
 **A. One binary, two passes (exact against hc + pack).** scantk-hc-rs gains the hcpileup mode: the hc writes the
 GVCF members and the I reads into a new CREV (zip writer from c/crev, linked in), then pack's C code, linked into the
@@ -75,11 +124,12 @@ needs from the open CREV). No temp files. Check: every member except reads.cram 
 `scantk hc` + `scantk pack` on the same inputs; reads.cram = the I reads (same records as `crev make -s W` on the
 hc's I-read BAM, plus XI/XE).
 
-**B. One CRAM decode.** pack's pileup, background and depth counting take reads from the hc's read stream (before
+**B. One CRAM decode (as planned; built differently, see Status).** pack's pileup, background and depth counting take reads from the hc's read stream (before
 the hc's downsampling and MAPQ filter: pack counts every MAPQ-60 read, the hc keeps at most 50 per start). The
 second pass goes away. Check: CREV identical to stage A; CPU and RSS measured.
 
-**C. Bulk genotyping.** `pack --is-bulk` runs GATK GenotypeGVCFs on the bulk's GVCF (libexec/scantk-bulk-genotype,
+**C. Bulk genotyping.** Done 2027-01-02: docs/notes/genotype-gvcfs.md (GenotypeGVCFs ported to Rust, identical
+records; hcpileup --is-bulk genotypes in-process and writes straight into the CREV). The original plan: `pack --is-bulk` runs GATK GenotypeGVCFs on the bulk's GVCF (libexec/scantk-bulk-genotype,
 through `scantk gatk`, a JVM). Until this stage, hcpileup --is-bulk starts that as a child process, so a bulk run is
 not yet one binary. Stage C ports the single-sample GenotypeGVCFs SCAN2 needs (genotype + QUAL from the GVCF, the
 non-reference sites) to Rust, exact against GATK (question 2).

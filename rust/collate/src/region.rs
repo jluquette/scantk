@@ -105,8 +105,11 @@ impl Spec {
 
 struct Sample { path: String, role: &'static str, name: String, donor: String, kind: &'static str, gvcfs: Vec<String>, evidence: Option<String>, size: u64, manifest_sha: String,
                 /// the sample's reads: for htslib (with ##idx##) and for scantk combine; the --cells-file/--bulks-file
-                /// override, if any (None: the CREV's reads.cram)
+                /// override, if any (None: the CREV's reads.cram, or reads/CONTIG.cram in a format 3 CREV)
                 reads_hts: String, reads_url: String, reads_override: Option<String>,
+                /// format 3 CREV: the reads are one CRAM per contig (reads/CONTIG.cram) and the evidence table
+                /// one table per contig (evidence/CONTIG.tsv.gz); with reads_pc, reads_hts and reads_url are unused
+                reads_pc: bool, ev_pc: bool,
                 /// the scheme of the CREV the reads come from (K, W0, W, I; "file" for a CRAM or BAM path)
                 reads_scheme: String,
                 /// contigs with a depth track (depth/CHROM.u16.gz, made by crev make and pack); None: no tracks
@@ -116,6 +119,19 @@ struct Sample { path: String, role: &'static str, name: String, donor: String, k
 struct Counts { dp: u32, dp1: u32, refc: u32, alt: u32, ref1: u32, alt1: u32, gt: u32 }
 
 fn na(x: i32) -> u32 { if x < 0 { NA } else { x as u32 } }
+
+impl Sample {
+    /// The sample's reads for one contig: (htslib URL with its index, URL for scantk combine).
+    fn reads_for(&self, chrom: &str) -> (String, String) {
+        if !self.reads_pc { return (self.reads_hts.clone(), self.reads_url.clone()); }
+        let m = format!("reads/{}.cram", chrom);
+        (format!("crev:{p}!/{m}##idx##crev:{p}!/{m}.crai", p = self.path, m = m), member_url(&self.path, &m))
+    }
+    /// The evidence table member for one contig (None: the sample has no evidence table).
+    fn evidence_for(&self, chrom: &str) -> Option<String> {
+        self.evidence.as_ref().map(|e| if self.ev_pc { format!("evidence/{}.tsv.gz", chrom) } else { e.clone() })
+    }
+}
 
 /// The reads of a sample: (htslib URL with its index, URL for scantk combine).
 fn reads_urls(crev: &str, reads: Option<&str>) -> R<(String, String)> {
@@ -152,8 +168,15 @@ fn open_sample(spec: &Spec, role: &'static str, pk: &Peek) -> R<Sample> {
     if gvcfs.is_empty() { return Err(format!("{}: no indexed GVCF under hc/ (made by scantk pack)", path)); }
     // a bulk's evidence table (a bulk CREV from scantk pack has one) is not used: the bulk is counted from its GVCF
     // and reads as before bulks were packed (crev make CREVs had none), so packing the bulk changes no output
-    let evidence = if role != "bulk" && have.contains("evidence.tsv.gz") && have.contains("evidence.tsv.gz.tbi") { Some("evidence.tsv.gz".to_string()) } else { None };
-    if role == "cell" && evidence.is_none() { return Err(format!("{}: no evidence.tsv.gz: a cell's CREV must come from scantk pack", path)); }
+    // format 3 (scantk hcpileup): reads/CONTIG.cram and evidence/CONTIG.tsv.gz, one per contig
+    let per_contig = spec.reads.is_none() && !have.contains("reads.cram") && members.iter().any(|m| m.starts_with("reads/") && m.ends_with(".cram"));
+    let ev_pc = members.iter().any(|m| m.starts_with("evidence/") && m.ends_with(".tsv.gz"));
+    if spec.reads.is_none() && !per_contig && !have.contains("reads.cram") { return Err(format!("{}: no reads.cram or reads/CONTIG.cram", path)); }
+    let evidence = if role == "bulk" { None }
+                   else if have.contains("evidence.tsv.gz") && have.contains("evidence.tsv.gz.tbi") { Some("evidence.tsv.gz".to_string()) }
+                   else if ev_pc { Some("evidence/".to_string()) } else { None };
+    let ev_pc = evidence.as_deref() == Some("evidence/");
+    if role == "cell" && evidence.is_none() { return Err(format!("{}: no evidence table: a cell's CREV must come from scantk hcpileup or pack", path)); }
     let mut name: Option<String> = None;
     for g in &gvcfs {
         let mut t = Tbx::open(&indexed_url(path, g))?;
@@ -177,7 +200,7 @@ fn open_sample(spec: &Spec, role: &'static str, pk: &Peek) -> R<Sample> {
         Some(_) => "file".to_string(),
     };
     Ok(Sample { path: path.into(), role, name, donor: pk.donor.clone().unwrap_or_default(), kind: if pk.is_bulk { "bulk" } else { "cell" }, gvcfs, evidence, size, manifest_sha, depth, reads_hts, reads_url, reads_override: spec.reads.clone(),
-                reads_scheme })
+                reads_pc: per_contig, ev_pc, reads_scheme })
 }
 
 /// A CREV's base-quality scheme, from its manifest ("scheme"; CREVs from before the field are K).
@@ -204,7 +227,9 @@ fn peek(spec: &Spec) -> R<Peek> {
     let name = meta.get("sample").and_then(|x| x.str()).ok_or_else(|| format!("{}: meta/sample.json has no sample", path))?.to_string();
     let donor = meta.get("donor").and_then(|x| x.str()).map(|x| x.to_string());
     let man = crate::json::parse(&String::from_utf8_lossy(&zip_read(path, "manifest.json")?)).map_err(|e| format!("{}: manifest.json: {}", path, e))?;
-    let packed_against = man.get("pack").and_then(|p| p.get("background")).and_then(|b| b.get("bulk_samples")).and_then(|a| a.arr())
+    // the pileup pass's manifest object: "pileup" (scantk hcpileup), "pack" in CREVs made before 2027-01-02
+    let pile = man.get("pileup").or_else(|| man.get("pack"));
+    let packed_against = pile.and_then(|p| p.get("background")).and_then(|b| b.get("bulk_samples")).and_then(|a| a.arr())
         .map(|a| a.iter().filter_map(|x| x.str().map(|y| y.to_string())).collect()).unwrap_or_default();
     Ok(Peek { name, donor, is_bulk: members.iter().any(|m| m.starts_with("bulk/")), packed_against })
 }
@@ -277,11 +302,11 @@ fn assign_roles(o: &Opts) -> R<(Vec<(Spec, &'static str, Peek)>, Vec<String>)> {
 /// + the longest REF + 1) beyond the region; 2,000 leaves room. scantk pack keeps 10,000 (READ_PAD).
 const READ_REACH: u32 = 2000;
 
-/// The stretch of `chrom` a CREV holds reads and depth for (scantk pack's manifest pack.read_span); None:
+/// The stretch of `chrom` a CREV holds reads and depth for (the manifest's pileup.read_span, pack.read_span before 2027-01-02); None:
 /// every read of the input (CREVs from crev make, or from pack before read spans). (1, 0): none.
 fn read_span(crev: &str, chrom: &str) -> R<Option<(u32, u32)>> {
     let man = crate::json::parse(&String::from_utf8_lossy(&zip_read(crev, "manifest.json")?)).map_err(|e| format!("{}: manifest.json: {}", crev, e))?;
-    let Some(spans) = man.get("pack").and_then(|p| p.get("read_span")) else { return Ok(None) };
+    let Some(spans) = man.get("pileup").or_else(|| man.get("pack")).and_then(|p| p.get("read_span")) else { return Ok(None) };
     let Some(v) = spans.get(chrom).and_then(|x| x.str()) else { return Ok(Some((1, 0))) };
     let (a, b) = v.split_once('-').ok_or_else(|| format!("{}: manifest read_span {}: {:?}", crev, chrom, v))?;
     Ok(Some((a.parse().map_err(|_| format!("{}: manifest read_span {}: {:?}", crev, chrom, v))?,
@@ -495,7 +520,7 @@ fn pass1(s: &Sample, reg: &Region, q: &Region, seq: &Seq, model: Option<&Model>,
         DepthMode::Off => None,
     };
     let mut evid = HashMap::new();
-    if let Some(e) = &s.evidence {
+    if let Some(e) = &s.evidence_for(&reg.chrom) {
         // from the position before the region: a gain at the region's first position may be an
         // indel anchored there (it belongs to the region before, but explains the gain here)
         let mut t = Tbx::open(&indexed_url(&s.path, e))?;
@@ -767,7 +792,8 @@ pub fn run(o: &Opts) -> R<()> {
     let rea = if o.reassembly != "none" {
         let _ = std::fs::remove_dir_all(&rdir);
         std::fs::create_dir_all(&rdir).map_err(|e| format!("{}: {}", rdir, e))?;
-        let inputs: Vec<reassembly::Input> = samples.iter().map(|s| reassembly::Input { name: &s.name, crev: &s.path, reads: &s.reads_url, gvcfs: &s.gvcfs }).collect();
+        let rurls: Vec<String> = samples.iter().map(|s| s.reads_for(&reg.chrom).1).collect();
+        let inputs: Vec<reassembly::Input> = samples.iter().zip(&rurls).map(|(s, r)| reassembly::Input { name: &s.name, crev: &s.path, reads: r, gvcfs: &s.gvcfs }).collect();
         let always: Vec<String> = samples.iter().filter(|s| s.role == "bulk").map(|s| s.name.clone()).collect();
         // the sharing test's indel gains (no GVCF names them): scored by combine like GVCF alleles, so the
         // bulk and the cells are counted against the same haplotypes (a pileup allele can be HaplotypeCaller's
@@ -846,7 +872,7 @@ pub fn run(o: &Opts) -> R<()> {
             let info = &p2[i];
             // C3: the targeted pass over the sample's reads at every catalog site
             let tsites: Vec<(u32, &str, &str)> = keys.iter().map(|k| (k.pos, k.refa.as_str(), k.alt.as_str())).collect();
-            let tg = ffi::targeted(&s.reads_hts, &o.reference, &reg.chrom, &tsites).map_err(|e| format!("{}: {}", s.name, e))?;
+            let tg = ffi::targeted(&s.reads_for(&reg.chrom).0, &o.reference, &reg.chrom, &tsites).map_err(|e| format!("{}: {}", s.name, e))?;
             let nt = TARGETED_COLS.len();
             let mut c: Vec<Vec<u32>> = vec![Vec::with_capacity(n); 15];
             for (j, k) in keys.iter().enumerate() {
@@ -982,7 +1008,7 @@ pub fn run(o: &Opts) -> R<()> {
             ("samples", J::Arr(samples.iter().map(|s| J::obj(vec![
                 ("name", J::s(&s.name)), ("role", J::s(s.role)), ("donor", J::s(&s.donor)), ("kind", J::s(s.kind)), ("member", J::s(&format!("samples/{}.bin", s.name))),
                 ("crev", J::s(&s.path)), ("crev_size", J::n(s.size)), ("crev_manifest_sha256", J::s(&s.manifest_sha)),
-                ("reads", J::s(s.reads_override.as_deref().unwrap_or("crev reads.cram"))),
+                ("reads", J::s(s.reads_override.as_deref().unwrap_or(if s.reads_pc { "crev reads/CONTIG.cram" } else { "crev reads.cram" }))),
                 ("gvcfs", J::Arr(s.gvcfs.iter().map(|g| J::s(g)).collect())),
             ])).collect())),
             ("stages", J::obj(vec![

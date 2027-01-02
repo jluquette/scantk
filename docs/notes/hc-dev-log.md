@@ -2940,3 +2940,97 @@ region assembly (AssemblyRegionIterator's read cache) is a separate later step.
   Checked first: GKL ships no C library (JNI-only exports, no package); fgkl (Fulcrum's Rust rewrite) is not
   GKL-exact in float mode, noted for the macOS work.
 
+- hcpileup stage B (docs/notes/ireads-plan.md, "B as built"): pack's GVCF scan runs on the hc's lines as they
+  are written (c/tools/pack_scan.c), and the hc writes one GVCF per contig that pack hard-links as the member
+  (no rewrite, re-index or re-check). The planned single CRAM decode was dropped for now: the second decode is
+  only ~3.5 of pack's ~16 CPU s per 10 Mb. 10 Mb: 83.8 -> 74.6 CPU s. Whole chr22 (-@ 4): 297.2 -> 280.5 CPU s,
+  RSS 977 -> 992 MB; an allocator-arena guess for the extra RSS was wrong (MALLOC_ARENA_MAX=2: same RSS, +69 CPU s).
+  Two contigs of the Lodato WGS CRAMs: cell and bulk CREVs equal hc + pack. The manifest says gvcfs_from instead
+  of naming temporary files; hcpileup passes --java-options to the bulk's GenotypeGVCFs. tests/hc/hcpileup.sh
+  covers two contigs with a bulk, SCANTK_PK_CHECK=1 and SCANTK_PK=0. Left for later: writing the GVCFs straight
+  into the CREV (~0.5 CPU s per chr22 copy; needs a streaming zip member API).
+- Feature requests added (Joe): GVCF writing through htslib once Java is gone; remove the Java-exactness bridges
+  (jacobian_delta.bin and the like) when exactness is dropped.
+- hcpileup writes a cell's GVCFs straight into the CREV (Joe: one file for users). Streamed zip members
+  (crev_zip_begin/stream/end), an in-process "crevout:" htslib scheme for the hc's BGZF and index writers,
+  pack appending to the same CREV (crev_build's append; GVCF members read in place through crev: URLs with
+  ##idx##). If pack fails, OUT.crev.partial keeps the hc's GVCF members and I reads in one file; if the hc fails,
+  nothing is left. --is-bulk keeps file GVCFs until GenotypeGVCFs leaves Java. Output identical to stage B.
+- The second CRAM pass: the decode is threaded, the pass's main loop is not (about 1.5 s wall per 10 Mb at any
+  -@, about 7.5 min per genome). Next: split the pass by region across threads (Joe agreed).
+- CREV format 3 (Joe: reads and evidence per contig). Decisions made while Joe was away (2027-01-02):
+  - every CREV that pack makes is format 3, whatever the scheme (not only hcpileup's): one layout for pack's
+    output; `crev make` stays format 2 (single reads.cram), since it is a test tool for K/W CREVs.
+  - a contig of the pass without reads still gets reads/CONTIG.cram (header only) and evidence/CONTIG.tsv.gz
+    (header only), so readers can count on a member per contig.
+  - `scantk crev url FILE.crev [CONTIG]`: CONTIG is required for format 3, ignored for format 2.
+  - collate keeps reading format 2; tests/collate/check_targeted.sh now needs the sites on one contig.
+  - format_version is still not checked by any reader (they look for the members).
+- GenotypeGVCFs in Rust (stage C; docs/notes/genotype-gvcfs.md). `scantk-hc-rs genotype-gvcfs` ports GATK
+  4.7.0.0 GenotypeGVCFs for one sample's HaplotypeCaller GVCF with default settings, reusing the hc's
+  calculate_genotypes, ExcessHet and VCF formatting; new: the merger's single-record path, FS (commons-math
+  hypergeometric via SaddlePointExpansion), SOR, QD with GATK's seeded java.util.Random jitter, MQ from
+  RAW_MQandDP. Records identical to GATK on five bulk GVCFs (chr22 x3, chr1 x2; 793,955 records, with
+  multiallelic, "*" and jittered-QD sites). Bulk_NA12878 chr22: GATK 233.5 CPU s / 1.1 GB, Rust 14.2 CPU s / 14 MB.
+  Decisions made while Joe was away (2027-01-02):
+  - exact port of the path scantk uses; anything else (several samples, other symbolic alleles, MIN_DP,
+    multi-valued numeric INFO) is refused with an error instead of guessed.
+  - hcpileup --is-bulk genotypes in-process between the hc and pack's pass (up to -@ contigs at once), reading
+    the GVCF members in place, so a bulk now goes straight into the CREV like a cell: the file-GVCF special
+    case is gone. Not overlapped with pack's pass (a whole genome is about 15 CPU min over -@ threads);
+    revisit with the single pass.
+  - scantk-tools pack --is-bulk (libexec/scantk-bulk-genotype) uses the Rust genotyper when
+    build/scantk-hc-rs exists; SCANTK_BULK_GENOTYPER=gatk keeps GATK + bcftools for comparisons (a test switch;
+    builds without the Rust hc, e.g. macOS, still use GATK).
+  - the forced members keep GATK's number formatting (bcftools reprinted them, e.g. 0.5 for 0.500): same sites
+    and alleles; only hc --bulk reads them, for the alleles.
+  - the genotyped header: the GVCF's lines (less GVCFBlock) with GenotypeGVCFs' definitions and a
+    scantkCommandLine line; not byte-identical to GATK's header (records are).
+  - the manifest's bulk block names the genotyper.
+  - hcpileup's --java-options is accepted and unused (nothing in hcpileup runs a JVM any more).
+- Java left in the normal workflow after this: collate's reassembly (scantk combine, ScantkCombine.java, about
+  3,200 lines, with the crev: file system provider it reads through). The Java hc stays as a dev tool. Porting
+  combine is the next Java-removal step; it needs a plan with Joe first (it carries the s-preset assembly and
+  pruning rules, where the over-pruning-at-scale question is still open).
+- The bulk's genotyping moved into the hc's writer (Joe chose "option 2", 2027-01-02): workers set aside the
+  non-reference lines, the writer genotypes them in order and writes bulk/CHROM.genotyped.vcf.gz and
+  .forced.vcf.gz (with indexes) into the CREV when the contig's GVCF member closes. Replaces the in-process
+  step between the hc and pack (and its temporary files) from earlier the same day. About 1.3 CPU s per chr22
+  on the writer. Whole chr22 4643_liver: records identical to GATK's; indexes equal tabix's.
+- Single pass for hcpileup (Joe, 2027-01-02: "start the work on the single pass"). Decisions made while Joe was away:
+  - Read ownership is fixed in advance, not tied to the GVCF cuts: unit k counts (reads, drops, depth) the reads
+    starting in [its core start, the next unit's core start); the contig's first unit from its query start. Each
+    unit's query already returns all of them (the traversal passes the next core start before it cuts), and a
+    drain after the traversal makes sure. Pileups are per position: a unit piles up the positions of its own GVCF
+    lines from every read its query returned, keeping MAPQ-60 reads only until its output has passed them
+    (pk_unit_floor lets go of reads before the first line).
+  - Partial contigs (-L): the padded span (10 kb each side) reaches past the hc's query; the writer reads those
+    two edges itself (counts and depth only). One -L interval per contig in hcpileup (as pack's gap rule).
+  - I reads keep the input's order (pack wrote them in file order): each read carries its place among the reads
+    at its start in the query it came from (exact when it starts inside that query); sorted by start, place.
+  - The writer writes each contig's depth, evidence and I-read CRAM into the CREV when the contig's GVCF member is
+    closed. Members opened while another is streamed (the depth track during the GVCF, the indexes) are held in
+    memory by crevout and added after (the depth of chr1 compressed is tens of MB). Evidence rows are written as
+    their positions become final (a later position adds rows only at its anchor - 1). Indexes (.tbi, .crai, .gzi)
+    are built as the files are written.
+  - pack_main still writes the manifest and the small members (crev_build's external-reads mode), so the manifest
+    is the same code. SCANTK_HCPILEUP_TWO_PASS=1 (test switch) keeps the second pass for comparisons; SCANTK_PK=0
+    implies it.
+  - Test data: every member byte-identical to hc + pack (tests/hc/hcpileup.sh, single unit).
+
+
+## 2027-01-02: stage E, pack retired as a user command
+
+- `scantk pack` is gone from bin/scantk: it now stops with a message pointing to `scantk hcpileup`.
+  `build/scantk-tools pack` stays as the test tool (tests/hc/*.sh call it directly).
+- `scantk hc` stays, listed in `scantk help` as a development tool. `scantk hcpileup` is listed first.
+- The manifest object `"pack"` is renamed `"pileup"`. collate reads `"pileup"`, else `"pack"`, so CREVs made
+  before today still work. `"whole_chromosomes"` is renamed `"contigs"` (true: the GVCFs cover each contig whole).
+  - The evidence entry now says `"members": "evidence/CONTIG.tsv.gz"`. The old `"member": "evidence.tsv.gz"`
+    was stale: the tables are per contig in both modes.
+- `made_by` is `scantk hcpileup`, or `scantk-tools pack` for the test tool. Messages from the pileup pass
+  inside hcpileup start with `scantk hcpileup:`, not `scantk pack:`. This also fixes a doubled
+  `scantk scantk hcpileup:` prefix in the pileup-scan errors.
+- The progress line printed the per-contig output name with the contig left out (`crevout:hc/.g.vcf.gz`;
+  reported by Joe). It now names the contig being written (`crevout:hc/22.g.vcf.gz`). Display only: the
+  members were always named correctly.

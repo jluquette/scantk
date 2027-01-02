@@ -42,6 +42,7 @@ typedef struct {
     long long reads;
     const crev_span_t *spans; int nspans;   /* NULL: whole contigs */
     long long wlo, whi;         /* the counted window of the current contig */
+    int direct;                 /* dtrack_direct: members written straight into the CREV being built */
 } dtrack_t;
 
 int dtrack_init(dtrack_t *t, const char *tool, const char *out);
@@ -51,6 +52,20 @@ void dtrack_set_spans(dtrack_t *t, const crev_span_t *spans, int nspans);
 int dtrack_read(dtrack_t *t, const sam_hdr_t *hdr, const bam1_t *b);
 /* after the last record */
 int dtrack_finish(dtrack_t *t);
+
+/* scantk hcpileup's single pass: each contig's track is written as member depth/CONTIG.u16.gz (and .gzi) of
+ * the CREV being built ("crevout:", c/crev/hfile_crevout.c), no temporary files; the caller opens each
+ * contig and adds whole units' depth changes in position order. */
+void dtrack_direct(dtrack_t *t);
+/* the contig tid (named name, len bases) from here on; counts inside [wlo, whi) (0-based) */
+int dtrack_open(dtrack_t *t, int tid, const char *name, long long len, long long wlo, long long whi);
+/* depth changes d[0..n) at positions from, from + 1, ... (0-based; nothing is added below from later) and
+ * `reads` more reads counted */
+int dtrack_add(dtrack_t *t, long long from, const int32_t *d, size_t n, long long reads);
+/* the counted window's end (before the contig's last reads are added) */
+void dtrack_set_end(dtrack_t *t, long long whi);
+/* closes the current contig (its members are then complete) */
+int dtrack_close(dtrack_t *t);
 /* manifest line, and the members */
 void dtrack_manifest(const dtrack_t *t, kstring_t *m);
 int dtrack_add_members(const dtrack_t *t, crev_zip *z);
