@@ -61,7 +61,7 @@
             }
 
 
-void inline smithWatermanBackTrack(SeqPair *p, int32_t match, int32_t mismatch, int32_t open, int32_t extend, int32_t* E_,int32_t tid, uint32_t D_MAX_SEQ_LEN)
+static inline void smithWatermanBackTrack(SeqPair *p, int32_t match, int32_t mismatch, int32_t open, int32_t extend, int32_t* E_,int32_t tid, uint32_t D_MAX_SEQ_LEN)
 {
     uint32_t seq1[D_MAX_SEQ_LEN];
     uint32_t seq1Rev[D_MAX_SEQ_LEN];
@@ -261,7 +261,7 @@ void inline smithWatermanBackTrack(SeqPair *p, int32_t match, int32_t mismatch, 
     return;
 }
 
-void inline getCIGAR(SeqPair *p, int16_t *cigarBuf_, int32_t cigarBufLength, int32_t tid, uint32_t D_MAX_SEQ_LEN)
+static inline void getCIGAR(SeqPair *p, int16_t *cigarBuf_, int32_t cigarBufLength, int32_t tid, uint32_t D_MAX_SEQ_LEN)
 {
     int16_t *btrack = p->btrack;
     int16_t max_i = p->max_i;
