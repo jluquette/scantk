@@ -52,11 +52,11 @@ die() { echo "scantk: $*" >&2; exit 2; }
 q() { local a o=; for a in "$@"; do [ "$a" = "$ROOT/bin/scantk" ] && a=scantk; if [[ $a =~ ^[A-Za-z0-9_./=:,+@%^-]+$ ]]; then o+=" $a"; else o+=" '${a//\'/\'\\\'\'}'"; fi; done; printf '%s' "${o# }"; }
 # note TAG MSG...: scantk's own messages on stderr, set apart from the tools' output: "[TAG] MSG", the tag
 # in color when stderr is a terminal (NO_COLOR set: no color). Tags: scantk trace (the commands run),
-# scantk preset: NAME (what a preset added), scantk hc (defaults added).
+# scantk preset: NAME (what a preset added; users may not expect it). Defaults are not printed.
 note() {
     local tag=$1; shift
     if [ -t 2 ] && [ -z "${NO_COLOR:-}" ]; then
-        local c='36'   # cyan: presets and defaults
+        local c='36'   # cyan: presets
         case $tag in "scantk trace") c='95' ;; esac   # bright magenta: trace
         printf '\033[%sm[%s]\033[0m %s\n' "$c" "$tag" "$*" >&2
     else
@@ -197,7 +197,7 @@ iv_bounds() {  # iv_bounds CHROM[:START[-END]]: "START END" (END 0: to the chrom
 #   --call-mmq 60                          only when none of --minimum-mapping-quality, --call-mmq and
 #                                          --mmq-output is given, and only with ERC BP_RESOLUTION or NONE
 # (So a GATK-style run that sets --minimum-mapping-quality itself gets no --call-mmq.)
-# The defaults added are printed on stderr.
+# The defaults are not printed (--trace shows the full command).
 hc_main() {
     local bulks=() args=() ivals=() a
     local has_sc= has_mmq= has_mbq= has_erc= has_call= has_mo= erc=BP_RESOLUTION
@@ -228,10 +228,7 @@ hc_main() {
     if [ -z "$has_call" ] && [ -z "$has_mo" ] && [ -z "$has_mmq" ]; then
         case $erc in BP_RESOLUTION|NONE) defs+=(--call-mmq 60) ;; esac
     fi
-    if [ ${#defs[@]} -gt 0 ]; then
-        note "scantk hc" "defaults added: ${defs[*]}"
-        args+=("${defs[@]}")
-    fi
+    args+=(${defs[@]+"${defs[@]}"})
     if [ ${#bulks[@]} -eq 0 ]; then
         run_java io.github.jluquette.scantk.hc.ScantkMain ScantkHC ${args[@]+"${args[@]}"}
     fi

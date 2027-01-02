@@ -2923,3 +2923,4 @@ region assembly (AssemblyRegionIterator's read cache) is a separate later step.
 - Joe's walkthrough hc failed with GATK's "-@ is not a recognized option": the ~/.bashrc preset hook pinned the
   scantk-ireads (main) launcher. Joe: "make scantk preset look up scantk at call time". The hook now runs
   `command scantk`; the init line falls back to the scantk on PATH. tests/preset covers both.
+- Joe: defaults are expected, only preset overrides are printed; the `[scantk hc] defaults added` line is removed (--trace still shows the full command). `[scantk trace]` is bright magenta (dim was unreadable on black).
