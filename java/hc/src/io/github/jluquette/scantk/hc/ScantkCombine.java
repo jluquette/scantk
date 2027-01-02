@@ -2592,9 +2592,26 @@ public final class ScantkCombine extends GATKTool {
                 snap.add(new Object[] {ReadUtils.getSampleName(r, h), r.getStart(), r.getEnd(), r.getLength()});
             }
         }
+        final int dumpReads = region.getReads().size();
         final long t0 = System.nanoTime();
         try {
-            for (final VariantContext vc : caller.apply(region)) {
+            final List<VariantContext> calls = caller.apply(region);
+            if (DUMP != null) {
+                // each indel-stage region: spans, reads before finalizing, assemblers, the raw calls, its haplotypes
+                final SimpleInterval sp = region.getSpan(), pp = region.getPaddedSpan();
+                final String key = sp.getContig() + "\t" + sp.getStart() + "\t" + sp.getEnd() + "\t" + pp.getStart() + "\t" + pp.getEnd();
+                final ScantkHaplotypeReuse.Region last = seen.isEmpty() ? null : seen.get(seen.size() - 1);
+                indelDumpRegions.add(key + "\t" + dumpReads + "\t" + (screenKeep == null ? "." : String.join(",", new TreeSet<>(screenKeep)))
+                        + "\t" + calls.size() + "\t" + (last == null ? -1 : last.haplotypes.size()));
+                if (last != null) {
+                    for (int i = 0; i < last.haplotypes.size(); i++) {
+                        final org.broadinstitute.hellbender.utils.haplotype.Haplotype x = last.haplotypes.get(i);
+                        indelDumpHaps.add(key + "\t" + i + "\t" + x.getAlignmentStartHapwrtRef() + "\t" + x.getCigar() + "\t" + x.getScore()
+                                + "\t" + x.getKmerSize() + "\t" + x.getBaseString());
+                    }
+                }
+            }
+            for (final VariantContext vc : calls) {
                 if (bulkSubthresholdCounts && w.insideIndel(vc.getStart())) {
                     for (final String bs : alwaysSamples) {
                         final Genotype g = vc.getGenotype(bs);
@@ -2886,6 +2903,8 @@ public final class ScantkCombine extends GATKTool {
      * sample's rescored records and the indel-stage calls as VCF.
      */
     private static final String DUMP = System.getenv("SCANTK_COMBINE_DUMP");
+    /** SCANTK_COMBINE_DUMP: the indel stage's regions and their haplotypes, in processing order */
+    private final List<String> indelDumpRegions = new ArrayList<>(), indelDumpHaps = new ArrayList<>();
 
     private void dump(final String stage, final List<Work> works, final List<Cell> cells) {
         if (DUMP == null) {
@@ -2953,6 +2972,14 @@ public final class ScantkCombine extends GATKTool {
                 // GATK's java.util.Random as stage 6 starts (QualByDepth's jitter draws from it)
                 try (java.io.PrintWriter rw = new java.io.PrintWriter(d + ".random.tsv")) {
                     rw.println(RandomState.describe());
+                }
+                try (java.io.PrintWriter iw = new java.io.PrintWriter(d + ".indelregions.tsv")) {
+                    iw.println("contig\tspan_start\tspan_end\tpad_start\tpad_end\treads\tassemblers\tcalls\thaps");
+                    indelDumpRegions.forEach(iw::println);
+                }
+                try (java.io.PrintWriter iw = new java.io.PrintWriter(d + ".indelhaps.tsv")) {
+                    iw.println("contig\tspan_start\tspan_end\tpad_start\tpad_end\thap\tstart_wrt_ref\tcigar\tscore\tkmer\tbases");
+                    indelDumpHaps.forEach(iw::println);
                 }
                 // each shared region's recorded (pooled) haplotypes, as replayed for the scored cells
                 try (java.io.PrintWriter hw = new java.io.PrintWriter(d + ".haps.tsv")) {

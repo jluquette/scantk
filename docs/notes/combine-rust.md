@@ -69,7 +69,19 @@ are not ported: they stay runnable through Java combine until Java is removed.
        recorded span, HaplotypeCaller's callRegion with assembly replaced by the haplotypes (source.rs
        flow), with the MAPQ >= 1 pass; records at the cell's lacked loci become its patches. Checked
        against stage5.override.*; then stage 6 on Rust patches, against combine.vcf.
-4. Stage 5, checked against the indel-interval calls in combine.vcf.
+4. Stage 5, checked against the indel-interval calls in combine.vcf. Sub-steps (2027-01-02): stage 5 is
+   one joint HaplotypeCaller (VCF mode, every sample) over the indel intervals, assembly screened to each
+   interval's assembling cells and the bulks.
+   4a. Java dumps stage5.indelregions.tsv (each region's spans, reads, assemblers, raw call count, haplotype
+       count) and stage5.indelhaps.tsv (its haplotypes).
+   4b. The regions: isActive over every sample's pileup (per-sample ref-vs-any likelihoods in GATK's
+       sample order, a Java HashMap's; one sample: the single-sample posterior, else calculateGenotypes at
+       confidence 4), the band-pass profile over the intervals, read fill. Checked against 4a's spans.
+   4c. The assembly (screen, ScantkBranchPrune, --max-haplotypes): checked against 4a's haplotypes.
+   4d. Joint genotyping in VCF mode with every sample's reads, the MAPQ >= 1 pass, VCF-mode annotations
+       (AC/AF/AN, DP, QD with GATK's random jitter from the stage-4 start state, FS, SOR, MQ, rank sums,
+       ExcessHet, InbreedingCoeff, dbSNP), QUAL >= --indel-min-qual inside an interval, SCANTK_NHAP/HAPCAP.
+       Checked against stage5.indelcalls.vcf, then combine.vcf with everything from Rust.
 5. In collate, in process: CREV members and reads read in place, one pass over each sample's reads,
    no temporary files; windows cut where no indel interval or rescoring region crosses, run in
    parallel with -@; output independent of -@. Java combine kept behind a test switch until Joe signs off.
