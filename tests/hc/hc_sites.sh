@@ -191,9 +191,9 @@ extra=$(comm -13 hs_pile.txt pk.txt | awk -F'\t' 'NR == FNR {h[$1] = 1; next} !(
 [ "$extra" -eq 0 ] || fail "pack has $extra evidence rows hc-sites --reads does not explain"
 pack -s K -b bulk.crev -g cellpart.g.vcf.gz -o pack3.crev cell.bam > pack3.log 2>&1 || { cat pack3.log; fail "pack refused a GVCF covering part of mini"; }
 grep -q "WARNING: the GVCFs cover only mini:1-40000 of mini" pack3.log || { cat pack3.log; fail "pack: no warning for a partial GVCF"; }
-unzip -p pack3.crev manifest.json | tr -d ' \n' | grep -q '"whole_contigs":false,"coverage":{"mini":"1-40000"}' \
+unzip -p pack3.crev manifest.json | tr -d ' \n' | grep -q '"contigs":false,"coverage":{"mini":"1-40000"}' \
     || fail "pack: coverage not recorded in the manifest"
-unzip -p pack.crev manifest.json | tr -d ' \n' | grep -q '"whole_contigs":true,"coverage":{"mini":"1-50000"}' \
+unzip -p pack.crev manifest.json | tr -d ' \n' | grep -q '"contigs":true,"coverage":{"mini":"1-50000"}' \
     || fail "pack: whole coverage not recorded in the manifest"
 bcftools view -r mini:1-20000 -Oz -o gapA.g.vcf.gz cell.g.vcf.gz && tabix -p vcf gapA.g.vcf.gz
 bcftools view -r mini:30001-$LEN -Oz -o gapB.g.vcf.gz cell.g.vcf.gz && tabix -p vcf gapB.g.vcf.gz

@@ -852,7 +852,7 @@ static int on_done(void *ctx, const sam_hdr_t *hdr, kstring_t *m)
     if (P->join_err) return -1;
     int whole = 1;
     for (int k = 0; k < P->nj; k++) if (P->J[k].cov_first != 1 || P->J[k].cov_last != P->J[k].length) whole = 0;
-    ksprintf(m, "  \"pileup\": {\"pileup_min_alt\": %d, \"whole_contigs\": %s, %s\"coverage\": {", P->pmin, whole ? "true" : "false",
+    ksprintf(m, "  \"pileup\": {\"pileup_min_alt\": %d, \"contigs\": %s, %s\"coverage\": {", P->pmin, whole ? "true" : "false",
              P->pairs_once ? "\"count_pairs_once\": true, " : "");
     for (int k = 0; k < P->nj; k++)
         ksprintf(m, "%s\"%s\": \"%lld-%lld\"", k ? ", " : "", P->J[k].chrom, P->J[k].cov_first, P->J[k].cov_last);

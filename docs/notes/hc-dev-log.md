@@ -3025,7 +3025,7 @@ region assembly (AssemblyRegionIterator's read cache) is a separate later step.
   `build/scantk-tools pack` stays as the test tool (tests/hc/*.sh call it directly).
 - `scantk hc` stays, listed in `scantk help` as a development tool. `scantk hcpileup` is listed first.
 - The manifest object `"pack"` is renamed `"pileup"`. collate reads `"pileup"`, else `"pack"`, so CREVs made
-  before today still work. `"whole_chromosomes"` is renamed `"whole_contigs"`.
+  before today still work. `"whole_chromosomes"` is renamed `"contigs"` (true: the GVCFs cover each contig whole).
   - The evidence entry now says `"members": "evidence/CONTIG.tsv.gz"`. The old `"member": "evidence.tsv.gz"`
     was stale: the tables are per contig in both modes.
 - `made_by` is `scantk hcpileup`, or `scantk-tools pack` for the test tool. Messages from the pileup pass
