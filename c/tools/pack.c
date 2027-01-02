@@ -582,7 +582,10 @@ static void join_path(const pack_t *P, int k, kstring_t *s) { ksprintf(s, "%s.%s
 /* the #CHROM line of a GVCF (its sample column), for the same-sample check */
 static int chrom_line(const char *path, kstring_t *s)
 {
-    BGZF *f = bgzf_open(path, "r");
+    const char *ix = strstr(path, "##idx##");   /* a URL with its index: the file part */
+    char *file = ix ? strndup(path, (size_t)(ix - path)) : NULL;
+    BGZF *f = bgzf_open(file ? file : path, "r");
+    free(file);
     if (!f) return -1;
     int r;
     s->l = 0;
@@ -810,7 +813,7 @@ static int on_done(void *ctx, const sam_hdr_t *hdr, kstring_t *m)
         ksprintf(m, "  \"i_reads\": {\"hc\": %lld},\n", P->n_i);
     }
     if (finish_before(P, P->nj) < 0) return -1;
-    pthread_join(P->join_th, NULL); P->join_started = 0;
+    if (P->join_started) { pthread_join(P->join_th, NULL); P->join_started = 0; }
     if (P->join_err) return -1;
     if (bgzf_close(P->ev) < 0) { P->ev = NULL; tool_err(TOOL, "cannot finish %s", P->ev_path); return -1; }
     P->ev = NULL;
@@ -877,7 +880,7 @@ static int add_members(void *ctx, crev_zip *z)
         crev_meta_json(&b, P->sample, P->donor);
         if (crev_zip_add_bytes(z, CREV_META_MEMBER, b.s, b.l) < 0) ret = -1;
     }
-    for (int k = 0; k < P->nj && ret == 0; k++) {
+    for (int k = 0; k < P->nj && ret == 0 && !pack_gvcfs_in_crev; k++) {
         a.l = 0; b.l = 0;
         ksprintf(&a, "hc/%s.g.vcf.gz", P->J[k].chrom);
         join_path(P, k, &b);
@@ -1152,7 +1155,11 @@ int pack_main(int argc, char **argv)
     }
     if (!(P.fai = fai_load(ref))) { tool_err(TOOL, "cannot load the index of %s", ref); goto done; }
     P.ref_path = ref;
-    {   /* the joiner: one GVCF member per chromosome; with --is-bulk, the genotyping */
+    if (pack_gvcfs_in_crev) {   /* the GVCF members are written: one part per chromosome, no bulk genotyping */
+        if (P.is_bulk || P.remove_gvcfs) { tool_err(TOOL, "GVCFs already in the CREV: not with --is-bulk or --remove-gvcfs"); goto done; }
+        for (int k = 0; k < P.nj; k++)
+            if (P.J[k].nparts != 1) { tool_err(TOOL, "GVCFs already in the CREV: %s has %d parts", P.J[k].chrom, P.J[k].nparts); goto done; }
+    } else {   /* the joiner: one GVCF member per chromosome; with --is-bulk, the genotyping */
         kstring_t t = {0};
         ksprintf(&t, "%s.tmp.hc", out); P.join_prefix = t.s;
         t.s = NULL; t.l = t.m = 0;
@@ -1206,7 +1213,7 @@ int pack_main(int argc, char **argv)
     }
     if (started == nworkers) {
         crev_build_t o = {"pack", "scantk pack", in, ref, out, threads, scheme, 37, 0, on_read, on_done, add_members, &P,
-                          P.spans, P.nj, P.ireads_path ? select_iread : NULL};
+                          P.spans, P.nj, P.ireads_path ? select_iread : NULL, pack_gvcfs_in_crev};
         ret = crev_build(&o);
     }
     pthread_mutex_lock(&P.mu); P.stop = 1; pthread_cond_broadcast(&P.cv); pthread_mutex_unlock(&P.mu);

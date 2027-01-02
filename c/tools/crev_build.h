@@ -27,6 +27,9 @@ typedef struct {
     /* scheme I: after the dropped reads are left out and the tags cut to RG, keep the read (1; it may add
      * tags) or leave it out (0); < 0 stops with an error. NULL: keep every read */
     int (*select)(void *ctx, const sam_hdr_t *hdr, bam1_t *b);
+    /* 1: OUT.tmp already exists (a CREV holding members written before, e.g. scantk hcpileup's GVCFs): add to
+     * it (crev_zip_append) instead of creating it. On failure it is put back as it was, not removed. */
+    int append;
 } crev_build_t;
 
 int crev_build(const crev_build_t *o);

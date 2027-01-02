@@ -228,7 +228,7 @@ int crev_make_main(int argc, char **argv)
     }
     if (!ref || !out || optind != argc - 1) { usage(stderr); return 2; }
     crev_build_t o = {"crev make", "scantk crev make", argv[optind], ref, out, threads, (int)sch, strong, ghosts,
-                      NULL, NULL, NULL, NULL, NULL, 0, NULL};
+                      NULL, NULL, NULL, NULL, NULL, 0, NULL, 0};
     return crev_build(&o);
 }
 
@@ -381,7 +381,7 @@ int crev_build(const crev_build_t *o)
     kputs("  \"cram_version\": \"3.1\"\n}\n", &manifest);
     free(ain); free(aref);
 
-    crev_zip *z = crev_zip_create(tmp_out.s);
+    crev_zip *z = o->append ? crev_zip_append(tmp_out.s) : crev_zip_create(tmp_out.s);
     if (!z) { tool_err(T, "cannot create %s: %s", tmp_out.s, strerror(errno)); goto done; }
     if (crev_zip_add_bytes(z, "manifest.json", manifest.s, manifest.l) < 0 ||
         (o->add_members && o->add_members(o->ctx, z) < 0) ||
@@ -425,7 +425,7 @@ int crev_build(const crev_build_t *o)
     free(rc.seq);
     unlink(tmp_cram.s);
     unlink(tmp_crai.s);
-    if (ret != 0) unlink(tmp_out.s);
+    if (ret != 0 && !o->append) unlink(tmp_out.s);
     free(tmp_cram.s); free(tmp_crai.s); free(tmp_out.s); free(manifest.s); free(manifest_extra.s);
     return ret;
 }

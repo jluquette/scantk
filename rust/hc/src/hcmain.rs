@@ -499,7 +499,11 @@ pub fn hc_run(a: &[String], cmd: Option<String>) {
     if outp.ends_with(".bcf") { die(&format!("{}: BCF output is not supported (use .g.vcf.gz)", outp)); }
     if per_contig && (plain || many) { die("--per-contig-output needs one .g.vcf.gz output"); }
     PLAIN.store(plain, std::sync::atomic::Ordering::Relaxed);
-    let contig_path = |c: &str| format!("{}.{}.g.vcf.gz", outp.trim_end_matches(".gz").trim_end_matches(".bgz").trim_end_matches(".g.vcf").trim_end_matches(".vcf"), c);
+    // OUT.CHROM.g.vcf.gz; a stem ending in '/' (scantk hcpileup's crevout:hc/.g.vcf.gz) gives STEM/CHROM.g.vcf.gz
+    let contig_path = |c: &str| {
+        let stem = outp.trim_end_matches(".gz").trim_end_matches(".bgz").trim_end_matches(".g.vcf").trim_end_matches(".vcf");
+        format!("{}{}{}.g.vcf.gz", stem, if stem.ends_with('/') { "" } else { "." }, c)
+    };
     let open_out = |outp: &str| -> (*mut c_void, Ix) { if plain {
         use std::io::Write;
         let mut f = std::fs::File::create(&outp).unwrap_or_else(|e| die(&format!("cannot write {}: {}", outp, e)));

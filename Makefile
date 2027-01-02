@@ -89,7 +89,7 @@ build/scantk-collate: build/libscantkcollate.a $(wildcard rust/collate/src/*.rs)
 # Rust scantk hc, stage 1 prototype (docs/notes/rust-hc.md): htslib reads into an embedded JVM.
 # pack's pass (scantk hcpileup runs it in the same process): these C files, linked into scantk-hc-rs
 HCRS_PACK_SRC := c/tools/pack.c c/tools/pack_scan.c c/tools/pack_bg.c c/tools/depth_track.c c/tools/crev_make.c c/tools/crev_meta.c \
-	c/tools/tool_err.c c/tools/gvcf_pile.c c/crev/zipwrite.c c/crev/zipmember.c
+	c/tools/tool_err.c c/tools/gvcf_pile.c c/crev/zipwrite.c c/crev/zipmember.c c/crev/hfile_crevout.c
 # Intel GKL 0.9.1's PairHMM and Smith-Waterman kernels (the ones GATK 4.7.0.0 runs): the git submodule
 # third_party/gkl (tag 0.9.1), copied to build/gkl with patches/gkl/*.patch applied. scantk's own C entry points
 # are in c/gkl_pairhmm and c/gkl_sw. Compiled with GKL's flags.

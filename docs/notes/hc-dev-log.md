@@ -2951,3 +2951,10 @@ region assembly (AssemblyRegionIterator's read cache) is a separate later step.
   into the CREV (~0.5 CPU s per chr22 copy; needs a streaming zip member API).
 - Feature requests added (Joe): GVCF writing through htslib once Java is gone; remove the Java-exactness bridges
   (jacobian_delta.bin and the like) when exactness is dropped.
+- hcpileup writes a cell's GVCFs straight into the CREV (Joe: one file for users). Streamed zip members
+  (crev_zip_begin/stream/end), an in-process "crevout:" htslib scheme for the hc's BGZF and index writers,
+  pack appending to the same CREV (crev_build's append; GVCF members read in place through crev: URLs with
+  ##idx##). If pack fails, OUT.crev.partial keeps the hc's GVCF members and I reads in one file; if the hc fails,
+  nothing is left. --is-bulk keeps file GVCFs until GenotypeGVCFs leaves Java. Output identical to stage B.
+- The second CRAM pass: the decode is threaded, the pass's main loop is not (about 1.5 s wall per 10 Mb at any
+  -@, about 7.5 min per genome). Next: split the pass by region across threads (Joe agreed).

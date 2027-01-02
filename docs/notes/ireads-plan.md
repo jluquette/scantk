@@ -58,9 +58,9 @@ decode that stage B removes.
 ## Stages
 
 Status (2027-01-02): A built as below with one deviation, D done, B built in another form (below); E next; C after A, B, D.
-- A as built: the hc writes its GVCF and I reads to temporary files next to the output (since B:
-  OUT.crev.tmp.gvcf.CHROM.g.vcf.gz, one per contig, and OUT.crev.tmp.ireads.bam), then pack's pass (linked in,
-  `pack -s I --i-reads`) writes the CREV; both are removed on success (kept, with a message, if pack fails). The
+- A as built: the hc runs, then pack's pass (linked in, `pack -s I --i-reads`) finishes the CREV. Since the
+  direct-to-CREV change (below) a cell's GVCFs go straight into the CREV; the I reads go to
+  OUT.crev.tmp.ireads.bam (pack's pass reads them back), removed at the end. The
   GVCF header records the hcpileup command line; since B the manifest says `pack.gvcfs_from: "scantk hcpileup"`
   instead of naming the temporary GVCFs (gvcf_sources). tests/hc/hcpileup.sh (make e2e): members equal hc +
   `scantk-tools pack -s I` (CRAM up to its file id), reads = the hc's I reads with XI, scheme I + count.
@@ -80,11 +80,22 @@ Status (2027-01-02): A built as below with one deviation, D done, B built in ano
     Lodato WGS CRAMs): cell and --is-bulk CREVs equal hc + pack member by member.
   - SCANTK_PK=0 turns the scan off (pack reads the GVCFs back; tests); SCANTK_PK_CHECK=1 checks the scan's fast
     reference-block parser against pack's general one on every line.
-  - Left out: writing the GVCFs straight into the CREV. Copying them in costs about 0.5 CPU s per chr22 GVCF
-    (241 MB, CRC included), but needs a streaming zip member API and the CREV open across both passes; the bulk's
-    GenotypeGVCFs (Java) also reads the GVCF as a file. The temporary files stay until a later change makes it
-    worth it (it would halve the transient disk use while a CREV is built).
-  - The single CRAM decode (the original B) stays optional: about 3.5 CPU s per 10 Mb.
+  - The single CRAM decode (the original B) is not planned. The decode itself is threaded (htslib pool: 3.5 CPU
+    s, 0.9 s wall per 10 Mb at 4 threads); the pass's main loop is not, so the pass takes about 1.5 s wall per
+    10 Mb at any -@ (about 7.5 min per genome). Next: split the pass by region across threads (each its own
+    CRAM iterator, depth, evidence and reads.cram slice, joined in order; Joe agreed 2027-01-02). Avoiding the
+    second decode would hold each unit's raw reads until its GVCF lines exist (about 0.5-1 GB at 8 threads).
+- Direct to the CREV (Joe, 2027-01-02: one file for users, not efficiency). A cell's hcpileup writes its GVCF
+  members (hc/CHROM.g.vcf.gz and .tbi) straight into OUT.crev.tmp as the hc produces them: an in-process htslib
+  URL scheme "crevout:NAME" (c/crev/hfile_crevout.c) streams member NAME (crev_zip_begin/stream/end in
+  c/crev/zipwrite.c: ZIP64 local sizes reserved, size and CRC patched at the end). After the hc the file is
+  closed; pack reads the GVCF members in place (crev:OUT.crev.tmp!/hc/CHROM.g.vcf.gz##idx##...), adds its own
+  members to the same file (crev_build's append) and renames it OUT.crev. Failures: the hc fails, nothing is
+  left; pack fails, the hc's output is kept as one file, OUT.crev.partial (the GVCF members and
+  hc/ireads.bam). --is-bulk keeps the per-contig GVCF files next to the output until the bulk's GenotypeGVCFs
+  leaves Java (stage C): GATK reads them as files. Output identical to stage B (10 Mb; two contigs of the
+  Lodato WGS CRAMs: equal to hc + pack); 10 Mb 74.7-75.0 CPU s, RSS 0.65-0.70 GB. Tests: tests/hc/hcpileup.sh
+  (ZIP64 forced, both failures).
 
 **A. One binary, two passes (exact against hc + pack).** scantk-hc-rs gains the hcpileup mode: the hc writes the
 GVCF members and the I reads into a new CREV (zip writer from c/crev, linked in), then pack's C code, linked into the

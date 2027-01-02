@@ -48,5 +48,8 @@ extern pk_scan_t *pack_prescanned;
 /* Set by scantk hcpileup: the GVCFs are its own hc's temporary files, so the manifest names the command
  * ("gvcfs_from") instead of their file names ("gvcf_sources"). */
 extern int pack_gvcfs_from_hc;
+/* Set by scantk hcpileup: the GVCFs (-g crev:OUT.tmp!/hc/CHROM.g.vcf.gz, one per chromosome) are already
+ * members of OUT.tmp, the CREV being built, with their indexes; pack adds its members to that file. */
+extern int pack_gvcfs_in_crev;
 
 #endif

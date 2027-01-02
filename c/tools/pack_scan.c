@@ -14,6 +14,7 @@
 
 pk_scan_t *pack_prescanned = NULL;
 int pack_gvcfs_from_hc = 0;
+int pack_gvcfs_in_crev = 0;
 
 /* one contig: its positions to pile up, compact; the sites of the bulks (while its units are scanned) */
 typedef struct {
