@@ -31,6 +31,16 @@ extern "C" {
 static PK: std::sync::atomic::AtomicPtr<c_void> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
 pub fn set_pack_scan(s: *mut c_void) { PK.store(s, std::sync::atomic::Ordering::SeqCst); }
 
+/// scantk hcpileup --is-bulk: genotype the bulk as the GVCF is written (ggvcf::Stream): workers set aside the
+/// lines genotyping looks at, the writer genotypes them in order and, when a contig's GVCF is closed, writes
+/// PREFIX+CONTIG.genotyped.vcf.gz and .forced.vcf.gz (PREFIX crevout:bulk/: into the CREV). (prefix, command)
+static GENO: std::sync::Mutex<Option<(String, String)>> = std::sync::Mutex::new(None);
+static GENO_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub fn set_bulk_geno(g: Option<(String, String)>) {
+    GENO_ON.store(g.is_some(), std::sync::atomic::Ordering::SeqCst);
+    *GENO.lock().unwrap() = g;
+}
+
 /// a unit's scan (pk_unit_t), moved from its worker to the writer
 struct PkUnit(*mut c_void);
 unsafe impl Send for PkUnit {}
@@ -130,7 +140,8 @@ impl Ix {
              lines: Vec::new(), at: 0, pending: 0, beg: 0, u: 0, plain: Some(f) }
     }
     /// writes `g` at `addr` and pushes the lines it completes; `fresh`: g starts a new Gz (begins restart)
-    fn feed(&mut self, w: *mut c_void, contig: &str, g: GzOut, fresh: bool) -> Result<(), String> {
+    fn feed(&mut self, w: *mut c_void, contig: &str, mut g: GzOut, fresh: bool, geno: &mut Option<crate::ggvcf::Stream>) -> Result<(), String> {
+        if let Some(s) = geno.as_mut() { s.lines(&std::mem::take(&mut g.geno)).map_err(|e| format!("the bulk's genotyping: {}", e))?; }
         if let Some(f) = self.plain.as_mut() {
             use std::io::Write;
             return f.write_all(&g.bytes).map_err(|e| e.to_string());
@@ -205,7 +216,9 @@ static PLAIN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new
 /// A unit's BGZF blocks: bytes, each block's (compressed, uncompressed) size, and per line the varints
 /// zigzag(begin - previous begin), zigzag(end - begin), length with the newline.
 #[derive(Default)]
-struct GzOut { bytes: Vec<u8>, blocks: Vec<(u32, u32)>, lines: Vec<u8>, nlines: usize, pk: PkUnit }
+struct GzOut { bytes: Vec<u8>, blocks: Vec<(u32, u32)>, lines: Vec<u8>, nlines: usize, pk: PkUnit,
+              /// with GENO_ON: the lines the bulk's genotyping looks at (ggvcf::wanted), newline-terminated
+              geno: Vec<u8> }
 
 impl Gz {
     fn push(&mut self, t: &str) -> Result<(), String> {
@@ -215,6 +228,9 @@ impl Gz {
             let le = self.scanned + i;
             if !self.pk.0.is_null() && unsafe { pk_unit_line(self.pk.0, self.text[self.scanned..].as_ptr(), le - self.scanned) } != 0 {
                 return Err("the pack scan failed".into());
+            }
+            if GENO_ON.load(std::sync::atomic::Ordering::Relaxed) && crate::ggvcf::wanted(&self.text[self.scanned..le]) {
+                self.out.geno.extend_from_slice(&self.text[self.scanned..=le]);
             }
             let (b, e) = parse_line(&mut self.text, self.scanned, le)?;
             put_varint(&mut self.out.lines, zz(b - self.last_beg));
@@ -521,6 +537,13 @@ pub fn hc_run(a: &[String], cmd: Option<String>) {
         (w, Ix::new(a))
     } };
     let mut cur: Option<(*mut c_void, Ix)> = if per_contig { None } else { Some(open_out(&outp)) };
+    let mut geno: Option<crate::ggvcf::Stream> = match GENO.lock().unwrap().clone() {
+        Some((prefix, cmd)) => {
+            if !per_contig || plain { die("the bulk's genotyping needs --per-contig-output and a .g.vcf.gz output"); }
+            Some(crate::ggvcf::Stream::new(&h, &prefix, &cmd).unwrap_or_else(|e| die(&e)))
+        }
+        None => None,
+    };
     // --i-reads-output: BAM through the same BGZF writer (no index, as ScantkHC)
     let iw = iout.as_ref().map(|p| {
         let c = cs(p);
@@ -570,7 +593,7 @@ pub fn hc_run(a: &[String], cmd: Option<String>) {
             let mut f = |t: &str| {
                 gz.push(t).unwrap_or_else(|e| die(&e));
                 if gz.out.bytes.len() >= 1 << 20 {
-                    ix.feed(w, contig, std::mem::take(&mut gz.out), fresh).unwrap_or_else(|e| die(&format!("writing {}: {}", outp, e)));
+                    ix.feed(w, contig, std::mem::take(&mut gz.out), fresh, &mut geno).unwrap_or_else(|e| die(&format!("writing {}: {}", outp, e)));
                     fresh = false;
                 }
             };
@@ -580,11 +603,11 @@ pub fn hc_run(a: &[String], cmd: Option<String>) {
             crate::progress::unit_done();
             let mut g = gz.finish().unwrap_or_else(|e| die(&e));
             g.pk.commit().unwrap_or_else(|e| die(&e));
-            ix.feed(w, contig, g, fresh).unwrap_or_else(|e| die(&format!("writing {}: {}", outp, e)));
+            ix.feed(w, contig, g, fresh, &mut geno).unwrap_or_else(|e| die(&format!("writing {}: {}", outp, e)));
             rs_close(sp);
             iflush(&mut o.ireads);
             add(&mut total, &o.stats);
-            if per_contig { let (w, ix) = cur.take().unwrap(); close_out(w, ix, &outp); }
+            if per_contig { let (w, ix) = cur.take().unwrap(); close_out(w, ix, &outp); geno_finish(&mut geno, contig); }
             continue;
         }
         // workers take units in order, at most 4 x threads ahead of the writer, or up to 64 x threads ahead
@@ -653,7 +676,7 @@ pub fn hc_run(a: &[String], cmd: Option<String>) {
                 held.fetch_sub(unit_bytes(&o, &gzb), std::sync::atomic::Ordering::SeqCst);
                 if let Some(p) = &prev { check_handover(p, &o, &units[i], contig).unwrap_or_else(|e| die(&e)); }
                 cir.merge(std::mem::take(&mut o.ireads));
-                ix.feed(w, contig, gzb, true).unwrap_or_else(|e| die(&format!("writing {}: {}", outp, e)));
+                ix.feed(w, contig, gzb, true, &mut geno).unwrap_or_else(|e| die(&format!("writing {}: {}", outp, e)));
                 add(&mut total, &o.stats);
                 prev = Some(UnitOut { text: String::new(), ..o });
                 state.lock().unwrap().0 = i + 1;
@@ -669,7 +692,7 @@ pub fn hc_run(a: &[String], cmd: Option<String>) {
             let mut o = std::fs::OpenOptions::new().create(true).append(true).open(f).unwrap_or_else(|e| die(&format!("{}: {}", f, e)));
             o.write_all(txt.as_bytes()).unwrap_or_else(|e| die(&format!("{}: {}", f, e)));
         }
-        if per_contig { let (w, ix) = cur.take().unwrap(); close_out(w, ix, &outp); }
+        if per_contig { let (w, ix) = cur.take().unwrap(); close_out(w, ix, &outp); geno_finish(&mut geno, contig); }
     }
     if let (Some(w), Some(p)) = (iw, iout.as_ref()) {
         if unsafe { sk_bgzf_close(w) } != 0 { die(&format!("closing {} failed", p)); }
@@ -807,6 +830,14 @@ fn intervals(ivals: &[String], refp: &str) -> Result<Vec<(String, Vec<(i64, i64)
 #[allow(clippy::too_many_arguments)]
 /// the outputs written, in order (scantk hcpileup takes its per-contig GVCFs from here)
 pub static WRITTEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// the bulk's genotyping: the contig's outputs, after its GVCF member is closed
+fn geno_finish(geno: &mut Option<crate::ggvcf::Stream>, contig: &str) {
+    if let Some(s) = geno.as_mut() {
+        let m = s.finish(contig).unwrap_or_else(|e| die(&format!("the bulk's genotyping: {}", e)));
+        eprintln!("scantk hcpileup: the bulk's genotyping: {}", m);
+    }
+}
 
 fn close_out(w: *mut c_void, ix: Ix, outp: &str) {
     if !w.is_null() && unsafe { sk_bgzf_close(w) } != 0 { die(&format!("closing {} failed", outp)); }

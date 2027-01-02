@@ -2992,4 +2992,9 @@ region assembly (AssemblyRegionIterator's read cache) is a separate later step.
   3,200 lines, with the crev: file system provider it reads through). The Java hc stays as a dev tool. Porting
   combine is the next Java-removal step; it needs a plan with Joe first (it carries the s-preset assembly and
   pruning rules, where the over-pruning-at-scale question is still open).
+- The bulk's genotyping moved into the hc's writer (Joe chose "option 2", 2027-01-02): workers set aside the
+  non-reference lines, the writer genotypes them in order and writes bulk/CHROM.genotyped.vcf.gz and
+  .forced.vcf.gz (with indexes) into the CREV when the contig's GVCF member closes. Replaces the in-process
+  step between the hc and pack (and its temporary files) from earlier the same day. About 1.3 CPU s per chr22
+  on the writer. Whole chr22 4643_liver: records identical to GATK's; indexes equal tabix's.
 

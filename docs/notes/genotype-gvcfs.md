@@ -65,9 +65,15 @@ member by member, and its records equal `pack --is-bulk` with `SCANTK_BULK_GENOT
 
 ## Where it runs
 
-- `scantk hcpileup --is-bulk`: in-process, after the hc (the GVCF members read in place through `crev:`
-  URLs), up to `-@` contigs at once; pack adds the outputs as bulk/ members. The bulk now goes straight into
-  the CREV like a cell (no GVCF files next to the output). `--java-options` is accepted and unused.
+- `scantk hcpileup --is-bulk`: in the hc's writer, as the GVCF is written (Joe, 2027-01-02, "option 2"). The
+  workers set aside the lines with an ALT other than `<NON_REF>` alone (ggvcf::wanted, about 0.1% of lines);
+  the writer, which takes units in output order, genotypes them (ggvcf::Stream) and, when it closes a
+  contig's GVCF member, writes bulk/CHROM.genotyped.vcf.gz and bulk/CHROM.forced.vcf.gz with their indexes
+  straight into the CREV (crevout:). Per contig, QD's random draws restart, as in one GenotypeGVCFs run per
+  contig. No temporary files, no second read of the GVCF. Cost on the writer: about 1.3 CPU s per chr22
+  (67,692 lines genotyped, outputs compressed), about 20 s per genome. pack adds only bulk/CHROM.interval.txt.
+  Whole chr22 (4643_liver, -@ 8, 129 units): records identical to GATK's bulk/22.genotyped.vcf.gz of the
+  Dec 31 bulk CREV and to genotype-gvcfs on the written GVCF; both indexes equal tabix's.
 - `scantk-tools pack --is-bulk`: libexec/scantk-bulk-genotype runs `scantk-hc-rs genotype-gvcfs` when
   build/scantk-hc-rs exists (Linux x86-64), else GATK + bcftools; `SCANTK_BULK_GENOTYPER=gatk` forces GATK
   (tests).
@@ -75,9 +81,4 @@ member by member, and its records equal `pack --is-bulk` with `SCANTK_BULK_GENOT
 
 ## Left
 
-- Genotyping runs between the hc and pack's pass (not overlapped): for a whole genome about 15 CPU min over
-  -@ threads. It could overlap pack's pass, or run per contig in the hc's writer as contigs finish (single
-  pass).
-- The bulk/ outputs are temporary files that pack copies in; the single-pass hcpileup could stream them as
-  members.
 - `scantk gatk GenotypeGVCFs` stays available (bin/scantk) for comparisons.

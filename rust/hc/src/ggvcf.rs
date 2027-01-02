@@ -34,6 +34,11 @@ extern "C" {
     fn sk_bgzf_open(path: *const c_char) -> *mut c_void;
     fn sk_bgzf_write(h: *mut c_void, p: *const u8, n: usize) -> c_int;
     fn sk_bgzf_close(h: *mut c_void) -> c_int;
+    fn sk_bgzf_tell(h: *mut c_void) -> u64;
+    fn bgzf_flush(fp: *mut c_void) -> c_int;
+    fn sk_tbx_idx_new(off0: u64) -> *mut c_void;
+    fn sk_tbx_idx_push(idx: *mut c_void, tid: c_int, beg: i64, end: i64, off: u64) -> c_int;
+    fn sk_tbx_idx_save(idx: *mut c_void, final_off: u64, names: *const c_char, l_nm: c_int, path: *const c_char) -> c_int;
 }
 
 type R<T> = Result<T, String>;
@@ -478,21 +483,106 @@ pub fn genotype_gvcfs_mode(args: &[String]) -> ! {
     }
 }
 
+/// Is this GVCF line (no newline) one genotyping looks at: an ALT other than <NON_REF> alone? (Cheap: for the
+/// hc's workers, which set such lines aside while they write.)
+pub fn wanted(line: &[u8]) -> bool {
+    let mut it = line.splitn(6, |&c| c == b'\t');
+    match it.nth(4) { Some(alt) => alt != NON_REF && !line.starts_with(b"#"), None => false }
+}
+
+/// Genotyping inside scantk hcpileup --is-bulk: the hc's writer hands it each contig's wanted lines in
+/// output order, and at the contig's end it writes PREFIX+CONTIG.genotyped.vcf.gz and .forced.vcf.gz (with
+/// their indexes; PREFIX is e.g. crevout:bulk/, so they go straight into the CREV). Per contig, as
+/// scantk-bulk-genotype's one GenotypeGVCFs run per contig: QD's random draws restart, so the records
+/// equal GATK's.
+pub struct Stream { h: Hdr, header: String, st: State, g: String, f: String, prefix: String }
+
+impl Stream {
+    /// gvcf_header: the hc's header text (meta lines and #CHROM)
+    pub fn new(gvcf_header: &str, prefix: &str, cmdline: &str) -> R<Stream> {
+        let mut h = Hdr { info: HashMap::new(), format: HashMap::new() };
+        let mut meta = Vec::new();
+        let mut sample = None;
+        for l in gvcf_header.lines() {
+            if l.starts_with("##INFO=<") { if let Some((id, c, t)) = parse_def(l) { h.info.insert(id, (c, t)); } }
+            if l.starts_with("##FORMAT=<") { if let Some((id, c, t)) = parse_def(l) { h.format.insert(id, (c, t)); } }
+            if l.starts_with("##") { meta.push(l.to_string()); }
+            if l.starts_with("#CHROM") {
+                let c: Vec<&str> = l.split('\t').collect();
+                if c.len() != 10 { return Err("the bulk's genotyping needs one sample".into()); }
+                sample = Some(c[9].to_string());
+            }
+        }
+        let sample = sample.ok_or("the GVCF header has no #CHROM line")?;
+        Ok(Stream { header: out_header(&meta, &sample, cmdline), h, st: new_state(), g: String::new(), f: String::new(), prefix: prefix.to_string() })
+    }
+    /// wanted lines, newline-terminated, in output order
+    pub fn lines(&mut self, text: &[u8]) -> R<()> {
+        for l in text.split(|&c| c == b'\n').filter(|l| !l.is_empty()) {
+            let l = std::str::from_utf8(l).map_err(|_| "a GVCF line is not UTF-8".to_string())?;
+            self.st.n_in += 1;
+            if let Some((rec, nonref)) = record(l, &self.h, &mut self.st)? {
+                self.st.n_out += 1;
+                self.g.push_str(&rec); self.g.push('\n');
+                if nonref {
+                    self.st.n_forced += 1;
+                    let site: Vec<&str> = rec.splitn(9, '\t').take(8).collect();
+                    self.f.push_str(&site.join("\t")); self.f.push('\n');
+                }
+            }
+        }
+        Ok(())
+    }
+    /// the contig is done: its two outputs written; a summary
+    pub fn finish(&mut self, contig: &str) -> R<String> {
+        let (g, f) = (std::mem::take(&mut self.g), std::mem::take(&mut self.f));
+        write_indexed(&format!("{}{}.genotyped.vcf.gz", self.prefix, contig), &self.header, &g, contig)?;
+        let fh = self.header.rsplit_once("\tFORMAT\t").map(|(a, _)| format!("{}\n", a)).ok_or("no #CHROM line")?;
+        write_indexed(&format!("{}{}.forced.vcf.gz", self.prefix, contig), &fh, &f, contig)?;
+        let m = format!("{}: {} genotyped sites, {} non-reference (QD jittered at {})", contig, self.st.n_out, self.st.n_forced, self.st.n_jitter);
+        self.st = new_state();
+        Ok(m)
+    }
+}
+
+/// A BGZF VCF of one contig and its tabix index, as tbx_index_build makes it (each record pushed with the
+/// offset a reader has after reading it; the header in its own blocks).
+fn write_indexed(path: &str, header: &str, body: &str, contig: &str) -> R<()> {
+    let c = CString::new(path).map_err(|_| "bad path")?;
+    let w = unsafe { sk_bgzf_open(c.as_ptr()) };
+    if w.is_null() { return Err(format!("{}: cannot write", path)); }
+    let fail = |w| { unsafe { sk_bgzf_close(w); } format!("{}: write failed", path) };
+    if unsafe { sk_bgzf_write(w, header.as_ptr(), header.len()) } != 0 || unsafe { bgzf_flush(w) } != 0 { return Err(fail(w)); }
+    let idx = unsafe { sk_tbx_idx_new(sk_bgzf_tell(w)) };
+    if idx.is_null() { return Err(fail(w)); }
+    for l in body.split_inclusive('\n') {
+        if unsafe { sk_bgzf_write(w, l.as_ptr(), l.len()) } != 0 { return Err(fail(w)); }
+        let mut t = l.split('\t');
+        let pos: i64 = t.nth(1).and_then(|x| x.parse().ok()).ok_or_else(|| format!("{}: bad record", path))?;
+        let rl = t.nth(1).map_or(1, |x| x.len()) as i64;
+        if unsafe { sk_tbx_idx_push(idx, 0, pos - 1, pos - 1 + rl, sk_bgzf_tell(w)) } != 0 { return Err(fail(w)); }
+    }
+    if unsafe { bgzf_flush(w) } != 0 { return Err(fail(w)); }
+    let fin = unsafe { sk_bgzf_tell(w) };
+    if unsafe { sk_bgzf_close(w) } != 0 { return Err(format!("{}: close failed", path)); }
+    let mut names = contig.as_bytes().to_vec();
+    names.push(0);
+    if unsafe { sk_tbx_idx_save(idx, fin, names.as_ptr() as *const c_char, names.len() as c_int, c.as_ptr()) } != 0 {
+        return Err(format!("{}: cannot write its index", path));
+    }
+    Ok(())
+}
+
+fn new_state() -> State {
+    State { rng: JRandom::new(47382911),
+        args: CallArgs { snp_het: 0.001, indel_het: 1.25e-4, het_sd: 0.01, std_conf: 30.0, all_pls: false, emit_all_active: false,
+                         emit_all_confident: false, keep_all: false, max_alt: 6, contig: 0 },
+        contig: String::new(), tid: RUN_BASE.fetch_add(1 << 20, std::sync::atomic::Ordering::Relaxed), n_in: 0, n_var: 0, n_out: 0, n_forced: 0, n_jitter: 0 }
+}
+
 /// Contig numbers for geno's per-thread deletion memory (GenotypingEngine.upstreamDeletionsLoc): unique over
 /// the runs in one process, so a thread's next run never sees the last one's deletions.
 static RUN_BASE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
-
-/// In-process use (scantk hcpileup --is-bulk): genotype one contig of a GVCF (a path or crev: URL) into OUT
-/// and FORCED (with their indexes). A summary line, or the error (the outputs removed).
-pub fn genotype(inp: &str, out: &str, forced: &str, contig: &str, cmdline: &str) -> R<String> {
-    match run(inp, out, Some(forced), Some(contig), cmdline) {
-        Ok(st) => Ok(format!("{}: {} genotyped sites, {} non-reference", contig, st.n_out, st.n_forced)),
-        Err(e) => {
-            for f in [out, forced] { let _ = std::fs::remove_file(f); let _ = std::fs::remove_file(format!("{}.tbi", f)); }
-            Err(e)
-        }
-    }
-}
 
 fn run(inp: &str, out: &str, forced: Option<&str>, contig: Option<&str>, cmdline: &str) -> R<State> {
     let c = CString::new(inp).map_err(|_| "bad path")?;
@@ -503,10 +593,7 @@ fn run(inp: &str, out: &str, forced: Option<&str>, contig: Option<&str>, cmdline
     let _close = Close(th);
     let mut hlines: Vec<String> = Vec::new();
     let mut h = Hdr { info: HashMap::new(), format: HashMap::new() };
-    let mut st = State { rng: JRandom::new(47382911),
-        args: CallArgs { snp_het: 0.001, indel_het: 1.25e-4, het_sd: 0.01, std_conf: 30.0, all_pls: false, emit_all_active: false,
-                         emit_all_confident: false, keep_all: false, max_alt: 6, contig: 0 },
-        contig: String::new(), tid: RUN_BASE.fetch_add(1 << 20, std::sync::atomic::Ordering::Relaxed), n_in: 0, n_var: 0, n_out: 0, n_forced: 0, n_jitter: 0 };
+    let mut st = new_state();
     let (mut w, mut wf): (Option<Bgzf>, Option<Bgzf>) = (None, None);
     loop {
         let (mut p, mut n): (*const u8, usize) = (std::ptr::null(), 0);

@@ -10,9 +10,10 @@
 //! (c/tools/pack_scan.c), and pack adds its members to the same file. On success it is renamed OUT.crev. If
 //! pack (or a bulk's genotyping) fails, the hc's output is kept as one file, OUT.crev.partial (the GVCF members
 //! and hc/ireads.bam); if the hc fails, nothing is left.
-//! --is-bulk: between the hc and pack, the bulk is genotyped in-process (ggvcf.rs: GATK GenotypeGVCFs ported,
-//! up to -@ contigs at once), reading the GVCF members in place; its outputs OUT.crev.tmp.bulk.CHROM.*.vcf.gz
-//! become pack's bulk/ members.
+//! --is-bulk: the hc's writer genotypes the bulk as it writes the GVCF (ggvcf.rs: GATK GenotypeGVCFs ported; the
+//! workers set aside the few non-reference lines, the writer genotypes them in order) and writes
+//! bulk/CHROM.genotyped.vcf.gz and bulk/CHROM.forced.vcf.gz (with indexes) into the CREV when the contig's GVCF
+//! member is closed. No temporary files.
 //!
 //! Options of its own (the rest go to the hc): -O OUT.crev; --bulk B.crev (repeatable: pack's -b); --is-bulk,
 //! --donor ID, --pileup-min-alt N (pack's); --java-options S is accepted and unused (no JVM). -R, -I, -@ and
@@ -100,7 +101,11 @@ pub fn hcpileup_mode(a: &[String]) -> ! {
     let scan = if pmin >= 1 { unsafe { pk_scan_new(tool.as_ptr(), rc.as_ptr(), bp.as_ptr(), bp.len() as c_int, pmin, nacc) } } else { std::ptr::null_mut() };
     if pmin >= 1 && scan.is_null() { die("cannot start the pack scan"); }
     crate::hcmain::set_pack_scan(scan);
+    // --is-bulk: the hc's writer genotypes the bulk as it writes (GATK GenotypeGVCFs ported, ggvcf.rs) and adds
+    // bulk/CHROM.genotyped.vcf.gz and bulk/CHROM.forced.vcf.gz when each contig's GVCF member is done
+    if is_bulk { crate::hcmain::set_bulk_geno(Some(("crevout:bulk/".into(), format!("scantk hcpileup --is-bulk (GenotypeGVCFs on each contig's GVCF as the hc writes it): {}", a.join(" "))))); }
     crate::hcmain::hc_run(&hc, Some(format!("scantk-hc-rs hcpileup {}", a.join(" "))));
+    crate::hcmain::set_bulk_geno(None);
     crate::hcmain::set_pack_scan(std::ptr::null_mut());
     if !scan.is_null() {
         eprintln!("scantk hcpileup: positions to pile up held for pack: {:.1} MB", unsafe { pk_bytes(scan) } as f64 / 1e6);
@@ -115,39 +120,6 @@ pub fn hcpileup_mode(a: &[String]) -> ! {
     if parts.is_empty() { die("the hc wrote no GVCF"); }
     let members: Vec<&str> = parts.iter().map(|g| g.strip_prefix("crevout:").unwrap_or_else(|| die(&format!("the hc wrote {} outside the CREV", g)))).collect();
     let url = |m: &str| format!("crev:{t}!/{m}##idx##crev:{t}!/{m}.tbi", t = abs_tmp, m = m);
-    let nthreads = threads.as_deref().and_then(|t| t.parse::<usize>().ok()).unwrap_or(1).max(1);
-    if is_bulk {
-        // the bulk's genotyping (GenotypeGVCFs), up to -@ contigs at once; pack adds the outputs
-        let contigs: Vec<&str> = members.iter().map(|m| m.strip_prefix("hc/").and_then(|c| c.strip_suffix(".g.vcf.gz"))
-            .unwrap_or_else(|| die(&format!("unexpected GVCF member {}", m)))).collect();
-        let gfile = |c: &str, k: &str| format!("{}.tmp.bulk.{}.{}", out, c, k);
-        let mut cl: Vec<String> = vec![tmp.clone(), ibam.clone()];
-        for c in &contigs { for k in ["genotyped.vcf.gz", "forced.vcf.gz"] { cl.push(gfile(c, k)); cl.push(format!("{}.tbi", gfile(c, k))); } }
-        set_cleanup(&cl.iter().map(|s| s.as_str()).collect::<Vec<_>>());
-        let next = std::sync::atomic::AtomicUsize::new(0);
-        let errs: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
-        std::thread::scope(|sc| {
-            for _ in 0..nthreads.min(contigs.len()) {
-                sc.spawn(|| loop {
-                    let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if k >= contigs.len() || !errs.lock().unwrap().is_empty() { break; }
-                    let (c, m) = (contigs[k], members[k]);
-                    let cmd = format!("scantk hcpileup --is-bulk: genotype-gvcfs -V hc/{}.g.vcf.gz -L {}", c, c);
-                    match crate::ggvcf::genotype(&format!("crev:{}!/{}", abs_tmp, m), &gfile(c, "genotyped.vcf.gz"), &gfile(c, "forced.vcf.gz"), c, &cmd) {
-                        Ok(msg) => eprintln!("scantk hcpileup: the bulk's genotyping: {}", msg),
-                        Err(e) => errs.lock().unwrap().push(format!("{}: {}", c, e)),
-                    }
-                });
-            }
-        });
-        let errs = errs.into_inner().unwrap();
-        if !errs.is_empty() {
-            for c in &contigs { for k in ["genotyped.vcf.gz", "forced.vcf.gz"] { let _ = std::fs::remove_file(gfile(c, k)); let _ = std::fs::remove_file(format!("{}.tbi", gfile(c, k))); } }
-            set_cleanup(&[]);
-            eprintln!("scantk hcpileup: the bulk's genotyping failed: {}", errs.join("; "));
-            keep_partial(&tmp, &ibam, &partial);
-        }
-    }
     let mut args: Vec<String> = vec!["pack".into(), "-T".into(), refp];
     for m in &members { args.push("-g".into()); args.push(url(m)); }
     args.extend(["-o".into(), out.clone(), "-s".into(), "I".into(), "--i-reads".into(), ibam.clone()]);

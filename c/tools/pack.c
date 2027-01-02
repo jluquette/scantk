@@ -941,7 +941,7 @@ static int add_members(void *ctx, crev_zip *z)
     }
     for (int k = 0; P->is_bulk && k < P->nj && ret == 0; k++) {
         static const char *kinds[] = {"genotyped.vcf.gz", "genotyped.vcf.gz.tbi", "forced.vcf.gz", "forced.vcf.gz.tbi"};
-        for (int q = 0; q < 4 && ret == 0; q++) {
+        for (int q = 0; q < 4 && ret == 0 && !pack_bulk_genotyped; q++) {   /* hcpileup: already members */
             a.l = 0; b.l = 0;
             ksprintf(&a, "bulk/%s.%s", P->J[k].chrom, kinds[q]);
             ksprintf(&b, "%s.%s.%s", P->geno_prefix, P->J[k].chrom, kinds[q]);
@@ -1210,7 +1210,6 @@ int pack_main(int argc, char **argv)
         if ((P.is_bulk && !pack_bulk_genotyped) || P.remove_gvcfs) { tool_err(TOOL, "GVCFs already in the CREV: not with --is-bulk (unless genotyped) or --remove-gvcfs"); goto done; }
         for (int k = 0; k < P.nj; k++)
             if (P.J[k].nparts != 1) { tool_err(TOOL, "GVCFs already in the CREV: %s has %d parts", P.J[k].chrom, P.J[k].nparts); goto done; }
-        if (P.is_bulk) { kstring_t t = {0}; ksprintf(&t, "%s.tmp.bulk", out); P.geno_prefix = t.s; }
     } else {   /* the joiner: one GVCF member per chromosome; with --is-bulk, the genotyping */
         kstring_t t = {0};
         ksprintf(&t, "%s.tmp.hc", out); P.join_prefix = t.s;
