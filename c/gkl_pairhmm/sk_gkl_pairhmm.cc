@@ -1,5 +1,5 @@
 /*
- * scantk: C entry points to GKL 0.9.1's PairHMM kernels (the unmodified files here), doing what
+ * scantk: C entry points to GKL 0.9.1's PairHMM kernels (third_party/gkl, built in build/gkl), doing what
  * IntelPairHmm.cc's initNative and computeLikelihoodsNative do for GATK (single precision first, double
  * when the result is below MIN_ACCEPTED; results log10 minus log10 of the initial constant). Compiled
  * without AVX flags and linked before the kernels, as IntelPairHmm.cc is in GKL's library, so the
