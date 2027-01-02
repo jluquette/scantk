@@ -21,7 +21,7 @@
 #   scantk gatk TOOL ARGS...        any GATK tool, reading crev: inputs too
 #   scantk preset add|list|show|rm|activate|deactivate|init ...  resource presets (scantk preset help)
 #   any command --no-preset         ignore the active preset
-#   any command --trace             print every command scantk runs for it ("scantk trace: ..." on stderr);
+#   any command --trace             print every command scantk runs for it ("[scantk trace] ..." on stderr);
 #                                   --no-trace: not even if the active preset says trace=yes
 #   scantk version
 #   scantk help
@@ -50,7 +50,20 @@ HC_JAR=${SCANTK_HC_JAR:-$ROOT/build/scantk-hc.jar}
 die() { echo "scantk: $*" >&2; exit 2; }
 # --trace (SCANTK_TRACE, inherited by every command scantk runs): print commands before running them
 q() { local a o=; for a in "$@"; do [ "$a" = "$ROOT/bin/scantk" ] && a=scantk; if [[ $a =~ ^[A-Za-z0-9_./=:,+@%^-]+$ ]]; then o+=" $a"; else o+=" '${a//\'/\'\\\'\'}'"; fi; done; printf '%s' "${o# }"; }
-trace() { [ -z "${SCANTK_TRACE:-}" ] || echo "scantk trace: $*" >&2; }
+# note TAG MSG...: scantk's own messages on stderr, set apart from the tools' output: "[TAG] MSG", the tag
+# in color when stderr is a terminal (NO_COLOR set: no color). Tags: scantk trace (the commands run),
+# scantk preset: NAME (what a preset added; users may not expect it). Defaults are not printed.
+note() {
+    local tag=$1; shift
+    if [ -t 2 ] && [ -z "${NO_COLOR:-}" ]; then
+        local c='36'   # cyan: presets
+        case $tag in "scantk trace") c='95' ;; esac   # bright magenta: trace
+        printf '\033[%sm[%s]\033[0m %s\n' "$c" "$tag" "$*" >&2
+    else
+        printf '[%s] %s\n' "$tag" "$*" >&2
+    fi
+}
+trace() { [ -z "${SCANTK_TRACE:-}" ] || note "scantk trace" "$*"; }
 
 find_gatk_jar() {
     if [ -n "${SCANTK_GATK_JAR:-}" ]; then
@@ -112,18 +125,49 @@ run_java() {  # run_java <main class> <tool> args...
     fi
     user_opts="$gc_opts$user_opts"
     set -- "$tool" ${args[@]+"${args[@]}"}
-    [ -f "$HC_JAR" ] || die "$HC_JAR not built: run 'make' in $ROOT"
-    local gj; gj=$(find_gatk_jar)
-    local opens; opens=$(add_opens "$gj")
     # scantk's native PairHMM, if built (make); without it GATK's own is used.
     local native=""
     for f in "$ROOT/build/libscantkhc.dylib" "$ROOT/build/libscantkhc.so"; do
         [ -f "$f" ] && native="-Dscantk.native.lib=$f" && break
     done
-    trace "java [JVM options${user_opts:+:$user_opts}; class path: $(q "$HC_JAR") + $(q "$gj")] $main $(q "$@")"
     # Same system properties as GATK's launcher for a local jar.
     # shellcheck disable=SC2086
-    exec "${JAVA:-java}" \
+    # SCANTK_RUST_READS=1 (tests only, docs/notes/rust-hc.md piece A): the Rust launcher, whose JVM reads
+    # the hc's input through htslib.
+    # The hc runs without a JVM by default (scantk-hc-rs hc, docs/notes/rust-hc.md 4g (iii): one sample,
+    # -L (GATK forms incl. BED, interval_list, .list), --i-reads-output, --mmq-output; JVM options are not
+    # used). make builds it on Linux x86_64 with cargo; where it is not built, the Java hc runs (same
+    # output). SCANTK_RUST_HC=0 (tests only, e.g. the E-series test options) runs the Java hc;
+    # SCANTK_RUST_HC=1 requires the Rust one; SCANTK_RUST_READS=1 (a JVM test mode, below) implies =0.
+    if [ "$tool" = ScantkHC ] && [ "${SCANTK_RUST_HC:-}" = 1 ] && [ ! -x "$ROOT/build/scantk-hc-rs" ]; then
+        die "SCANTK_RUST_HC=1: build/scantk-hc-rs not built (make build/scantk-hc-rs)"
+    fi
+    if [ "$tool" = ScantkHC ] && rust_hc; then
+        # -Dscantk.* properties select Java-hc test modes (e.g. -Dscantk.downsampling=random): never ignore them
+        case " $user_opts " in *" -Dscantk."*) die "--java-options $user_opts: -Dscantk.* options are for the Java hc (set SCANTK_RUST_HC=0)" ;; esac
+        shift
+        # crev: inputs through htslib's plugin (build/hfile_crev.so)
+        export HTS_PATH="$ROOT/build${HTS_PATH:+:$HTS_PATH}"
+        trace "scantk-hc-rs hc $(q "$@")"
+        exec "$ROOT/build/scantk-hc-rs" hc "$@"
+    fi
+    # the JVM path only (the Rust hc needs neither the jar nor GATK)
+    [ -f "$HC_JAR" ] || die "$HC_JAR not built: run 'make' in $ROOT"
+    local gj; gj=$(find_gatk_jar)
+    local opens; opens=$(add_opens "$gj")
+    trace "java [JVM options${user_opts:+:$user_opts}; class path: $(q "$HC_JAR") + $(q "$gj")] $main $(q "$@")"
+    local launch=("${JAVA:-java}")
+    if [ "${SCANTK_RUST_READS:-}" = 1 ] && [ "$tool" = ScantkHC ]; then
+        [ -x "$ROOT/build/scantk-hc-rs" ] || die "SCANTK_RUST_READS=1: build/scantk-hc-rs not built (make build/scantk-hc-rs)"
+        launch=("$ROOT/build/scantk-hc-rs" java -Dscantk.rustReads=true)
+        # SCANTK_RUST_LEAN=1 (tests only): Rust also builds the regions and the inactive regions' records
+        # and, by default (stage 3 done), the Rust assembly, active-region reference model, likelihoods,
+        # finalizeRegion and read realignment; --java-options come later, so e.g. -Dscantk.rustLik=check
+        # or =off there still wins.
+        [ "${SCANTK_RUST_LEAN:-}" = 1 ] && launch+=(-Dscantk.rustLean=true -Dscantk.rustAsm=use -Dscantk.rustRefConf=use
+            -Dscantk.rustLik=use -Dscantk.rustFinalize=use -Dscantk.rustRealign=use)
+    fi
+    exec "${launch[@]}" \
         $native \
         -Dsamjdk.use_async_io_read_samtools=false \
         -Dsamjdk.use_async_io_write_samtools=true \
@@ -142,7 +186,7 @@ iv_bounds() {  # iv_bounds CHROM[:START[-END]]: "START END" (END 0: to the chrom
 # sites into this sample's calling: the union of every bulk's bulk/CHROM.forced.vcf.gz (written by
 # scantk pack --is-bulk) for the chromosomes named by -L goes to HaplotypeCaller's --alleles, so each site is
 # active and its alleles are assembled and scored even where this sample's own reads would not
-# trigger it. Needs -L, bcftools and tabix.
+# trigger it. -L CHROM or CHROM:START-END (without -L: every chromosome the bulk has). The Rust hc reads the members in place; the Java hc (extracted, merged) needs bcftools and tabix.
 #
 # Defaults (SCAN2's settings; each is added only when the command line does not set that option,
 # by its long or short name; --arguments_file contents are not checked):
@@ -153,7 +197,20 @@ iv_bounds() {  # iv_bounds CHROM[:START[-END]]: "START END" (END 0: to the chrom
 #   --call-mmq 60                          only when none of --minimum-mapping-quality, --call-mmq and
 #                                          --mmq-output is given, and only with ERC BP_RESOLUTION or NONE
 # (So a GATK-style run that sets --minimum-mapping-quality itself gets no --call-mmq.)
-# The defaults added are printed on stderr.
+# The defaults are not printed (--trace shows the full command).
+# hc_exec ARGS: run the hc (scantk hc: Rust or Java, run_java decides), or for scantk hcpileup (HC_MODE) the
+# Rust binary's hcpileup mode: the hc, then pack's pass, into one CREV (docs/notes/ireads-plan.md)
+hc_exec() {
+    if [ "${HC_MODE:-hc}" = hcpileup ]; then
+        [ -x "$ROOT/build/scantk-hc-rs" ] || die "scantk hcpileup needs build/scantk-hc-rs (make on Linux x86_64)"
+        export HTS_PATH="$ROOT/build${HTS_PATH:+:$HTS_PATH}"
+        trace "scantk-hc-rs hcpileup $(q "$@")"
+        exec "$ROOT/build/scantk-hc-rs" hcpileup "$@"
+    fi
+    run_java io.github.jluquette.scantk.hc.ScantkMain ScantkHC "$@"
+}
+# rust_hc: true when scantk hc runs the Rust hc (see run_java)
+rust_hc() { [ "${SCANTK_RUST_HC:-}" != 0 ] && [ "${SCANTK_RUST_READS:-}" != 1 ] && [ -x "$ROOT/build/scantk-hc-rs" ]; }
 hc_main() {
     local bulks=() args=() ivals=() a
     local has_sc= has_mmq= has_mbq= has_erc= has_call= has_mo= erc=BP_RESOLUTION
@@ -184,51 +241,74 @@ hc_main() {
     if [ -z "$has_call" ] && [ -z "$has_mo" ] && [ -z "$has_mmq" ]; then
         case $erc in BP_RESOLUTION|NONE) defs+=(--call-mmq 60) ;; esac
     fi
-    if [ ${#defs[@]} -gt 0 ]; then
-        echo "scantk hc: defaults added: ${defs[*]}" >&2
-        args+=("${defs[@]}")
-    fi
+    args+=(${defs[@]+"${defs[@]}"})
     if [ ${#bulks[@]} -eq 0 ]; then
-        run_java io.github.jluquette.scantk.hc.ScantkMain ScantkHC ${args[@]+"${args[@]}"}
+        hc_exec ${args[@]+"${args[@]}"}
     fi
     for a in ${args[@]+"${args[@]}"}; do [ "$a" != --alleles ] || die "--bulk and --alleles cannot be combined"; done
-    [ ${#ivals[@]} -gt 0 ] || die "--bulk needs -L (the chromosomes whose bulk sites are forced)"
-    for t in bcftools tabix; do command -v $t > /dev/null || die "--bulk needs $t on PATH"; done
     local chroms=() L c
-    for L in "${ivals[@]}"; do
+    # no -L: every chromosome the (first) bulk has forced sites for (a whole-genome run)
+    if [ ${#ivals[@]} -eq 0 ]; then
+        [ -f "${bulks[0]}" ] || die "bulk CREV ${bulks[0]} not found"
+        while IFS= read -r c; do chroms+=("$c"); done < <(unzip -Z1 "${bulks[0]}" 2> /dev/null | sed -n 's#^bulk/\(.*\)\.forced\.vcf\.gz$#\1#p')
+        [ ${#chroms[@]} -gt 0 ] || die "${bulks[0]} has no bulk/CHROM.forced.vcf.gz members: make the bulk's CREV with --is-bulk"
+    fi
+    for L in ${ivals[@]+"${ivals[@]}"}; do
         [ ! -f "$L" ] || die "--bulk needs -L CHROM or CHROM:START-END, not an interval file ($L)"
         c=$(printf '%s\n' "$L" | sed -E 's/:[0-9,]+(-[0-9,]+)?$//')
         case " ${chroms[*]-} " in *" $c "*) ;; *) chroms+=("$c") ;; esac
     done
-    # The members are extracted (the CREV is a zip): bcftools builds may not load the crev: plugin.
-    local W; W=$(mktemp -d "${TMPDIR:-/tmp}/scantk-hc.XXXXXX")
-    trace "(--bulk: the bulks' forced sites go to HaplotypeCaller's --alleles; work directory $W, removed at the end)"
-    local parts=() b i=0
+    # Each bulk, each chromosome: its member bulk/CHROM.forced.vcf.gz (and .tbi) must exist, and the bulk must cover -L.
+    local b members
     for b in "${bulks[@]}"; do
-        [ -f "$b" ] || { rm -rf "$W"; die "bulk CREV $b not found"; }
+        [ -f "$b" ] || die "bulk CREV $b not found"
+        members=$(unzip -Z1 "$b" 2> /dev/null) || die "$b: not a CREV (zip) file"
         for c in "${chroms[@]}"; do
-            i=$((i + 1))
-            trace "$(q unzip -p "$b" "bulk/$c.forced.vcf.gz") > $(q "$W/$i.vcf.gz")"
-            if ! { unzip -p "$b" "bulk/$c.forced.vcf.gz" > "$W/$i.vcf.gz" 2> /dev/null && [ -s "$W/$i.vcf.gz" ]; }; then
-                local old; old=$(unzip -Z1 "$b" 2> /dev/null | grep "^bulk/${c}_[0-9].*\.forced\.vcf\.gz$" | head -1 || true)
-                rm -rf "$W"
+            if ! grep -qxF "bulk/$c.forced.vcf.gz" <<< "$members" || ! grep -qxF "bulk/$c.forced.vcf.gz.tbi" <<< "$members"; then
+                local old; old=$(grep "^bulk/${c}_[0-9].*\.forced\.vcf\.gz$" <<< "$members" | head -1 || true)
                 [ -z "$old" ] || die "$b has $old: an older scantk bulk named a part of chromosome $c that way. Pack the bulk again with scantk pack --is-bulk."
-                die "$b has no bulk/$c.forced.vcf.gz: pack the bulk with scantk pack --is-bulk (with a GVCF for $c)"
+                die "$b has no bulk/$c.forced.vcf.gz (with its .tbi): pack the bulk with scantk pack --is-bulk (with a GVCF for $c)"
             fi
             # the part of the chromosome the bulk covers (bulk/CHROM.interval.txt; absent: the whole chromosome)
-            local biv; biv=$(unzip -p "$b" "bulk/$c.interval.txt" 2> /dev/null | head -1 || true)
+            local biv=
+            ! grep -qxF "bulk/$c.interval.txt" <<< "$members" || biv=$(unzip -p "$b" "bulk/$c.interval.txt" 2> /dev/null | head -1 || true)
+            [ -z "$biv" ] || [ ${#ivals[@]} -gt 0 ] || die "the bulk $b covers only $biv of chromosome $c (its GVCF from scantk hc -L $biv): give -L inside $biv"
             if [ -n "$biv" ]; then
                 local bs be L2 cs ce
                 read -r bs be < <(iv_bounds "$biv")
-                for L2 in "${ivals[@]}"; do
+                for L2 in ${ivals[@]+"${ivals[@]}"}; do
                     [ "$(printf '%s\n' "$L2" | sed -E 's/:[0-9,]+(-[0-9,]+)?$//')" = "$c" ] || continue
                     read -r cs ce < <(iv_bounds "$L2")
                     if [ "$cs" -lt "$bs" ] || { [ "$be" -ne 0 ] && { [ "$ce" -eq 0 ] || [ "$ce" -gt "$be" ]; }; }; then
-                        rm -rf "$W"
                         die "the bulk $b covers only $biv (its GVCF from scantk hc -L $biv), and -L $L2 reaches outside it. Give -L inside $biv, or pack the bulk with a GVCF for all of chromosome $c."
                     fi
                 done
             fi
+        done
+    done
+    # The Rust hc reads the members in place (crev:BULK!/bulk/CHROM.forced.vcf.gz with its stored index), one
+    # --alleles per bulk and chromosome, and takes their union itself.
+    # scantk hcpileup also passes each bulk on (pack's background tables).
+    if [ "${HC_MODE:-hc}" = hcpileup ] || rust_hc; then
+        local ab
+        for b in "${bulks[@]}"; do
+            ab=$(cd "$(dirname "$b")" && pwd)/$(basename "$b")
+            for c in "${chroms[@]}"; do args+=(--alleles "crev:$ab!/bulk/$c.forced.vcf.gz"); done
+            [ "${HC_MODE:-hc}" != hcpileup ] || args+=(--bulk "$ab")
+        done
+        hc_exec ${args[@]+"${args[@]}"}
+    fi
+    # The Java hc takes one --alleles file: the members are extracted and merged (bcftools builds may not load
+    # the crev: plugin).
+    for t in bcftools tabix; do command -v $t > /dev/null || die "--bulk with the Java hc needs $t on PATH"; done
+    local W; W=$(mktemp -d "${TMPDIR:-/tmp}/scantk-hc.XXXXXX")
+    trace "(--bulk: the bulks' forced sites go to HaplotypeCaller's --alleles; work directory $W, removed at the end)"
+    local parts=() i=0
+    for b in "${bulks[@]}"; do
+        for c in "${chroms[@]}"; do
+            i=$((i + 1))
+            trace "$(q unzip -p "$b" "bulk/$c.forced.vcf.gz") > $(q "$W/$i.vcf.gz")"
+            unzip -p "$b" "bulk/$c.forced.vcf.gz" > "$W/$i.vcf.gz" || { rm -rf "$W"; die "could not read bulk/$c.forced.vcf.gz from $b"; }
             trace "$(q tabix -p vcf "$W/$i.vcf.gz")"
             tabix -p vcf "$W/$i.vcf.gz"; parts+=("$W/$i.vcf.gz")
         done
@@ -282,8 +362,8 @@ preset_opts() {
         for a in "$@"; do for n in "${ns[@]}"; do case $a in "$n"|"$n"=*) given=1 ;; esac; done; done
         [ -n "$given" ] || PRESET_OPTS+=("${ns[0]}" "$val")
     done
-    if [ ${#PRESET_OPTS[@]} -gt 0 ]; then echo "scantk: preset $SCANTK_PRESET: ${PRESET_OPTS[*]}" >&2
-    else echo "scantk: preset $SCANTK_PRESET: nothing added (the command line sets it all)" >&2; fi
+    if [ ${#PRESET_OPTS[@]} -gt 0 ]; then note "scantk preset: $SCANTK_PRESET" "${PRESET_OPTS[*]}"
+    else note "scantk preset: $SCANTK_PRESET" "nothing added (the command line sets it all)"; fi
 }
 preset_echo() {  # tests only (SCANTK_PRESET_ECHO=1): print the final arguments instead of running
     [ -z "${SCANTK_PRESET_ECHO:-}" ] || { [ -z "${SCANTK_TRACE:-}" ] || echo "scantk: [trace on]" >&2; printf '%s\n' "$@"; exit 0; }
@@ -312,6 +392,10 @@ case $cmd in
         preset_opts "ref=-R,--reference" "dbsnp=--dbsnp,-D" -- "$@"
         preset_echo hc ${PRESET_OPTS[@]+"${PRESET_OPTS[@]}"} "$@"
         hc_main ${PRESET_OPTS[@]+"${PRESET_OPTS[@]}"} "$@" ;;
+    hcpileup)  # step 1 of the three-step model: one sample's CREV (GVCF, I reads, pileup evidence) from its CRAM
+        preset_opts "ref=-R,--reference" "dbsnp=--dbsnp,-D" -- "$@"
+        preset_echo hcpileup ${PRESET_OPTS[@]+"${PRESET_OPTS[@]}"} "$@"
+        HC_MODE=hcpileup hc_main ${PRESET_OPTS[@]+"${PRESET_OPTS[@]}"} "$@" ;;
     preset)  # resource presets (libexec/scantk-preset)
         exec "$ROOT/libexec/scantk-preset" "$@" ;;
     crev)

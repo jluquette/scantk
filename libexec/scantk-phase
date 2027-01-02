@@ -43,7 +43,11 @@ W=$(mktemp -d "${TMPDIR:-/tmp}/scantk-phase.XXXXXX")
 trap 'rm -rf "${W:?}"' EXIT
 # --trace (SCANTK_TRACE): print each command before running it, shell-quoted
 q() { local a o=; for a in "$@"; do if [[ $a =~ ^[A-Za-z0-9_./=:,+@%^-]+$ ]]; then o+=" $a"; else o+=" '${a//\'/\'\\\'\'}'"; fi; done; printf '%s' "${o# }"; }
-trace() { [ -z "${SCANTK_TRACE:-}" ] || echo "scantk trace: $*" >&2; }
+trace() {   # as bin/scantk's note: "[scantk trace] ...", in color on a terminal
+    [ -n "${SCANTK_TRACE:-}" ] || return 0
+    if [ -t 2 ] && [ -z "${NO_COLOR:-}" ]; then printf '\033[95m[scantk trace]\033[0m %s\n' "$*" >&2
+    else printf '[scantk trace] %s\n' "$*" >&2; fi
+}
 trace "(scantk-phase: work directory $W, removed at the end)"
 
 trace "$(q bcftools view -r "$CHROM" --trim-alt-alleles --include '(TYPE="snp" | TYPE="indel") & N_ALT=1 & GT != "mis"' "$GENO") | $(q bcftools view --include 'ALT != "."' -Ob -o "$W/analyzable.bcf")"

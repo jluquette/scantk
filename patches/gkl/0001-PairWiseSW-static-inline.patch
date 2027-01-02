@@ -1,0 +1,27 @@
+GKL 0.9.1, smithwaterman/PairWiseSW.h: smithWatermanBackTrack and getCIGAR become static inline.
+
+GKL builds its AVX2 and AVX-512 Smith-Waterman kernels as separate shared libraries. scantk links both into
+one binary (scantk-hc-rs), where the plain `inline` copies were merged and the AVX-512 one kept, so the AVX2
+kernel died with SIGILL on CPUs without AVX-512 (GitHub runners). With `static inline` each kernel keeps its
+own copy. No change to what is computed. Applied by the Makefile (build/gkl), from third_party/gkl/src/main/native.
+
+--- a/smithwaterman/PairWiseSW.h
++++ b/smithwaterman/PairWiseSW.h
+@@ -61,7 +61,7 @@
+             }
+ 
+ 
+-void inline smithWatermanBackTrack(SeqPair *p, int32_t match, int32_t mismatch, int32_t open, int32_t extend, int32_t* E_,int32_t tid, uint32_t D_MAX_SEQ_LEN)
++static inline void smithWatermanBackTrack(SeqPair *p, int32_t match, int32_t mismatch, int32_t open, int32_t extend, int32_t* E_,int32_t tid, uint32_t D_MAX_SEQ_LEN)
+ {
+     uint32_t seq1[D_MAX_SEQ_LEN];
+     uint32_t seq1Rev[D_MAX_SEQ_LEN];
+@@ -261,7 +261,7 @@
+     return;
+ }
+ 
+-void inline getCIGAR(SeqPair *p, int16_t *cigarBuf_, int32_t cigarBufLength, int32_t tid, uint32_t D_MAX_SEQ_LEN)
++static inline void getCIGAR(SeqPair *p, int16_t *cigarBuf_, int32_t cigarBufLength, int32_t tid, uint32_t D_MAX_SEQ_LEN)
+ {
+     int16_t *btrack = p->btrack;
+     int16_t max_i = p->max_i;

@@ -119,6 +119,35 @@ public final class ReadThreadingAssembler {
         this(DEFAULT_NUM_PATHS_PER_GRAPH, List.of(25), 2);
     }
 
+    /** SCANTK: the settings rs_asm_init takes (rust/hc/src/asm/mod.rs), or null where the Rust assembler differs. */
+    int[] scantkRustAsmParams(final SWParameters dangling, final SWParameters hap) {
+        if (!(chainPruner instanceof LowWeightChainPruner) || numPruningSamples != 1 || !generateSeqGraph || justReturnRawGraph) {
+            return null;
+        }
+        final int[] v = new int[20 + kmerSizes.size()];
+        int i = 0;
+        v[i++] = dontIncreaseKmerSizesForCycles ? 1 : 0;
+        v[i++] = allowNonUniqueKmersInRef ? 1 : 0;
+        v[i++] = minBaseQualityToUseInAssembly;
+        v[i++] = pruneFactor;
+        v[i++] = recoverDanglingBranches ? 1 : 0;
+        v[i++] = recoverAllDanglingBranches ? 1 : 0;
+        v[i++] = minDanglingBranchLength;
+        v[i++] = minMatchingBasesToDanglingEndRecovery;
+        v[i++] = removePathsNotConnectedToRef ? 1 : 0;
+        v[i++] = numBestHaplotypesPerGraph;
+        v[i++] = pruneBeforeCycleCounting ? 1 : 0;
+        for (final SWParameters p : new SWParameters[] {dangling, hap}) {
+            v[i++] = p.getMatchValue();
+            v[i++] = p.getMismatchPenalty();
+            v[i++] = p.getGapOpenPenalty();
+            v[i++] = p.getGapExtendPenalty();
+        }
+        v[i++] = kmerSizes.size();
+        for (final int k : kmerSizes) v[i++] = k;
+        return v;
+    }
+
     // this method should not be used, only exposed for testing purposes. This should be set in the constructor.
     void setMinMatchingBasesToDanglingEndRecovery(final int mimMatchingBases) {
         this.minMatchingBasesToDanglingEndRecovery = mimMatchingBases;
@@ -193,11 +222,19 @@ public final class ReadThreadingAssembler {
 
         // either follow the old method for building graphs and then assembling or assemble and haplotype call before expanding kmers
         if (generateSeqGraph) {
+            // SCANTK: -Dscantk.rustAsm=use: the Rust assembler (stage 2 of the Rust hc, docs/notes/rust-hc.md)
+            if (!(ScantkRustAsm.USE && ScantkRustAsm.assemble(this, correctedReads, refHaplotype, header, danglingEndSWParameters,
+                    haplotypeToReferenceSWParameters, resultSet, activeRegionExtendedLocation)))
             assembleKmerGraphsAndHaplotypeCall(refHaplotype, refLoc, header, aligner, danglingEndSWParameters,
                     haplotypeToReferenceSWParameters, correctedReads, nonRefSeqGraphs, resultSet, activeRegionExtendedLocation);
         } else {
             assembleGraphsAndExpandKmersGivenHaplotypes(refHaplotype, refLoc, header, aligner,
                     danglingEndSWParameters, haplotypeToReferenceSWParameters, correctedReads, nonRefRTGraphs, resultSet, activeRegionExtendedLocation);
+        }
+        // SCANTK: stage 2 of the Rust hc: compare the Rust assembler's haplotypes with these (docs/notes/rust-hc.md)
+        if (ScantkRustAsm.CHECK) {
+            ScantkRustAsm.check(this, correctedReads, refHaplotype, header, danglingEndSWParameters, haplotypeToReferenceSWParameters,
+                    resultSet.getHaplotypeList(), refLoc);
         }
 
         // If we get to this point then no graph worked... that's bad and indicates something horrible happened, in this case we just return a reference haplotype

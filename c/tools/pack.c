@@ -126,6 +126,11 @@ typedef struct {
     char *join_prefix, *geno_prefix;
     pid_t *geno_pids; int geno_max;
     pthread_t join_th; pthread_mutex_t jmu; int join_started, jstop, join_err;
+    /* scheme I (scantk hcpileup): the hc's I reads (--i-reads), walked along with the pass over the reads */
+    const char *ireads_path; samFile *ifp; sam_hdr_t *ihdr; bam1_t *irec; int ihave;
+    int gtid; long long gpos;                     /* the position whose I reads are in G */
+    struct iread { char *key; int xi; char *xe; int used; } *G; int ng, mg;
+    long long n_i, n_i_unmatched;
 } pack_t;
 
 static void usage(FILE *f)
@@ -148,7 +153,9 @@ static void usage(FILE *f)
         "                           position order (records unchanged; one sample; no gap or overlap)\n"
         "  -o, --output FILE        the CREV file to write; written whole, then renamed into place\n"
         "  -@, --threads INT        threads: GVCF readers, and htslib's for the reads [0: one reader]\n"
-        "  -s, --scheme NAME        base qualities in the CREV: K (unchanged), W0 or W (see crev make) [W]\n"
+        "  -s, --scheme NAME        base qualities in the CREV: K (unchanged), W0 or W (see crev make) [W];\n"
+        "                           I: W's qualities, only the reads in --i-reads, with their XI/XE tags\n"
+        "      --i-reads FILE       scheme I: the sample's I reads (scantk hc --i-reads-output, coordinate order)\n"
         "  -b, --bulk FILE          the individual's bulk CREV (scantk pack --is-bulk); repeatable. For the\n"
         "                           background tables: noise leaves out positions near the bulks'\n"
         "                           variant sites, and the germline table counts the cell at them\n"
@@ -746,10 +753,15 @@ static void geno_interval(const job_t *j, kstring_t *s)
     else ksprintf(s, "%s:%lld-%lld", j->chrom, j->cov_first, j->cov_last);
 }
 
+static int ireads_finish(pack_t *P);
 static int on_done(void *ctx, const sam_hdr_t *hdr, kstring_t *m)
 {
     pack_t *P = ctx;
     (void)hdr;
+    if (P->ireads_path) {
+        if (ireads_finish(P) < 0) return -1;
+        ksprintf(m, "  \"i_reads\": {\"hc\": %lld},\n", P->n_i);
+    }
     if (finish_before(P, P->nj) < 0) return -1;
     pthread_join(P->join_th, NULL); P->join_started = 0;
     if (P->join_err) return -1;
@@ -839,9 +851,93 @@ static int add_members(void *ctx, crev_zip *z)
     return ret;
 }
 
+/* ---- scheme I: keep the reads the hc's I-read BAM names (same position, name and read of the pair),
+ * with its XI and XE tags. Both files are in coordinate order; the I reads at one position are collected
+ * and matched by key (ScantkIReads.key: name "/" 1 or 2, plus 4 for a supplementary record). */
+static void iread_key(kstring_t *k, const bam1_t *b)
+{
+    uint16_t f = b->core.flag;
+    int which = ((f & BAM_FPAIRED) && (f & BAM_FREAD2) ? 2 : 1) + ((f & BAM_FSUPPLEMENTARY) ? 4 : 0);
+    k->l = 0;
+    ksprintf(k, "%s/%d", bam_get_qname(b), which);
+}
+
+static void igroup_clear(pack_t *P)
+{
+    for (int i = 0; i < P->ng; i++) { if (!P->G[i].used) P->n_i_unmatched++; free(P->G[i].key); free(P->G[i].xe); }
+    P->ng = 0;
+}
+
+static int iread_next(pack_t *P)
+{
+    int r = sam_read1(P->ifp, P->ihdr, P->irec);
+    if (r < -1) { tool_err(TOOL, "error reading %s", P->ireads_path); return -1; }
+    P->ihave = r >= 0;
+    if (P->ihave) P->n_i++;
+    return 0;
+}
+
+/* -1, 0, 1: the I read now read against (tid, pos) */
+static int iread_cmp(const pack_t *P, int tid, long long pos)
+{
+    int t = P->irec->core.tid;
+    if (t != tid) return t < tid ? -1 : 1;
+    return P->irec->core.pos < pos ? -1 : P->irec->core.pos > pos;
+}
+
+static int select_iread(void *ctx, const sam_hdr_t *hdr, bam1_t *b)
+{
+    pack_t *P = ctx;
+    (void)hdr;
+    int tid = b->core.tid;
+    long long pos = b->core.pos;
+    if (tid != P->gtid || pos != P->gpos) {
+        igroup_clear(P);
+        while (P->ihave && iread_cmp(P, tid, pos) < 0) { P->n_i_unmatched++; if (iread_next(P) < 0) return -1; }
+        while (P->ihave && iread_cmp(P, tid, pos) == 0) {
+            if (P->ng == P->mg) { P->mg = P->mg ? 2 * P->mg : 16; P->G = realloc(P->G, (size_t)P->mg * sizeof *P->G); if (!P->G) return -1; }
+            kstring_t k = {0};
+            iread_key(&k, P->irec);
+            uint8_t *xi = bam_aux_get(P->irec, "XI"), *xe = bam_aux_get(P->irec, "XE");
+            P->G[P->ng].key = k.s;
+            P->G[P->ng].xi = xi ? (int)bam_aux2i(xi) : 0;
+            P->G[P->ng].xe = xe ? strdup(bam_aux2Z(xe)) : NULL;
+            P->G[P->ng].used = 0;
+            P->ng++;
+            if (iread_next(P) < 0) return -1;
+        }
+        P->gtid = tid; P->gpos = pos;
+    }
+    if (!P->ng) return 0;
+    static kstring_t k = {0};
+    iread_key(&k, b);
+    for (int i = 0; i < P->ng; i++) {
+        if (P->G[i].used || strcmp(P->G[i].key, k.s) != 0) continue;
+        P->G[i].used = 1;
+        /* as the hc writes them: XE (if any events), then XI */
+        if (P->G[i].xe && bam_aux_append(b, "XE", 'Z', (int)strlen(P->G[i].xe) + 1, (uint8_t *)P->G[i].xe) < 0) return -1;
+        uint8_t xi = (uint8_t)P->G[i].xi;
+        if (bam_aux_append(b, "XI", 'C', 1, &xi) < 0) return -1;
+        return 1;
+    }
+    return 0;
+}
+
+/* after the pass: every I read must have been found among the reads read */
+static int ireads_finish(pack_t *P)
+{
+    igroup_clear(P);
+    while (P->ihave) { P->n_i_unmatched++; if (iread_next(P) < 0) return -1; }
+    if (P->n_i_unmatched) {
+        tool_err(TOOL, "%lld of the %lld I reads in %s are not among the reads read from the input", P->n_i_unmatched, P->n_i, P->ireads_path);
+        return -1;
+    }
+    return 0;
+}
+
 int pack_main(int argc, char **argv)
 {
-    enum { OPT_PMIN = 1, OPT_PARTIAL, OPT_REMOVE, OPT_PAIRS, OPT_ISBULK, OPT_JOPTS, OPT_DONOR };   /* -b: --bulk */
+    enum { OPT_PMIN = 1, OPT_PARTIAL, OPT_REMOVE, OPT_PAIRS, OPT_ISBULK, OPT_JOPTS, OPT_DONOR, OPT_IREADS };   /* -b: --bulk */
     static const struct option lopts[] = {
         {"reference", required_argument, NULL, 'T'}, {"gvcf", required_argument, NULL, 'g'},
         {"output", required_argument, NULL, 'o'}, {"threads", required_argument, NULL, '@'},
@@ -849,7 +945,7 @@ int pack_main(int argc, char **argv)
         {"partial", no_argument, NULL, OPT_PARTIAL}, {"count-pairs-once", no_argument, NULL, OPT_PAIRS},
         {"remove-gvcfs", no_argument, NULL, OPT_REMOVE}, {"bulk", required_argument, NULL, 'b'},
         {"is-bulk", no_argument, NULL, OPT_ISBULK}, {"java-options", required_argument, NULL, OPT_JOPTS},
-        {"donor", required_argument, NULL, OPT_DONOR},
+        {"donor", required_argument, NULL, OPT_DONOR}, {"i-reads", required_argument, NULL, OPT_IREADS},
         {"help", no_argument, NULL, 'h'}, {NULL, 0, NULL, 0}
     };
     const char *ref = NULL, *out = NULL, *donor_opt = NULL;
@@ -859,6 +955,7 @@ int pack_main(int argc, char **argv)
     P.pmin = 2;
     P.gvcf_paths = calloc((size_t)argc, sizeof *P.gvcf_paths);
     P.bulks = calloc((size_t)argc, sizeof *P.bulks);
+    optind = 1;   /* pack_main may run more than once in a process (scantk hcpileup) */
     while ((c = getopt_long(argc, argv, "T:g:o:@:s:b:h", lopts, NULL)) >= 0) {
         switch (c) {
         case 'T': ref = optarg; break;
@@ -870,7 +967,8 @@ int pack_main(int argc, char **argv)
             if (strcmp(optarg, "K") == 0) scheme = 0;
             else if (strcmp(optarg, "W0") == 0) scheme = 1;
             else if (strcmp(optarg, "W") == 0) scheme = 2;
-            else { tool_err(TOOL, "unknown scheme %s (K, W0 or W)", optarg); return 2; }
+            else if (strcmp(optarg, "I") == 0) scheme = 3;
+            else { tool_err(TOOL, "unknown scheme %s (K, W0, W or I)", optarg); return 2; }
             break;
         case OPT_PMIN: P.pmin = atoi(optarg); if (P.pmin < 1) { tool_err(TOOL, "--pileup-min-alt must be at least 1"); return 2; } break;
         case OPT_PARTIAL: P.partial = 1; break;
@@ -879,11 +977,13 @@ int pack_main(int argc, char **argv)
         case OPT_ISBULK: P.is_bulk = 1; break;
         case OPT_JOPTS: P.jopts = optarg; break;
         case OPT_DONOR: donor_opt = optarg; break;
+        case OPT_IREADS: P.ireads_path = optarg; break;
         case 'h': usage(stdout); free(P.gvcf_paths); free(P.bulks); return 0;
         default: usage(stderr); free(P.gvcf_paths); free(P.bulks); return 2;
         }
     }
     if (!ref || !out || !P.ngvcf || optind != argc - 1) { usage(stderr); free(P.gvcf_paths); free(P.bulks); return 2; }
+    if ((scheme == 3) != (P.ireads_path != NULL)) { tool_err(TOOL, "--scheme I and --i-reads go together"); free(P.gvcf_paths); free(P.bulks); return 2; }
     if (P.is_bulk && P.nbulk) { tool_err(TOOL, "--is-bulk and -b: a bulk is not packed against another bulk"); free(P.gvcf_paths); free(P.bulks); return 2; }
     if (P.jopts && !P.is_bulk) { tool_err(TOOL, "--java-options is for --is-bulk (the bulk's GenotypeGVCFs)"); free(P.gvcf_paths); free(P.bulks); return 2; }
     if (donor_opt && !crev_meta_valid(donor_opt)) {
@@ -1026,6 +1126,20 @@ int pack_main(int argc, char **argv)
         const char *h = "#chr\tpos\trefnt\taltnt\tmuttype\tscref\tscalt\n";
         if (bgzf_write(P.ev, h, strlen(h)) < 0) { tool_err(TOOL, "cannot write %s", P.ev_path); goto done; }
     }
+    if (P.ireads_path) {
+        P.gtid = -2; P.gpos = -2;
+        if (!(P.ifp = sam_open(P.ireads_path, "r")) || !(P.ihdr = sam_hdr_read(P.ifp)) || !(P.irec = bam_init1())) {
+            tool_err(TOOL, "cannot read %s", P.ireads_path); goto done;
+        }
+        samFile *f2 = sam_open(in, "r");
+        sam_hdr_t *h2 = f2 && hts_set_fai_filename(f2, ref) == 0 ? sam_hdr_read(f2) : NULL;
+        int same = h2 && sam_hdr_nref(h2) == sam_hdr_nref(P.ihdr);
+        for (int t = 0; same && t < sam_hdr_nref(h2); t++) same = strcmp(sam_hdr_tid2name(h2, t), sam_hdr_tid2name(P.ihdr, t)) == 0;
+        if (h2) sam_hdr_destroy(h2);
+        if (f2) sam_close(f2);
+        if (!same) { tool_err(TOOL, "%s and %s have different contigs", P.ireads_path, in); goto done; }
+        if (iread_next(&P) < 0) goto done;
+    }
     /* the GVCF readers run ahead of the reads by up to nworkers chromosomes */
     P.last_tid = -1; P.jcur = -1; P.ahead = nworkers;
     pthread_mutex_init(&P.mu, NULL); pthread_cond_init(&P.cv, NULL);
@@ -1036,7 +1150,7 @@ int pack_main(int argc, char **argv)
     }
     if (started == nworkers) {
         crev_build_t o = {"pack", "scantk pack", in, ref, out, threads, scheme, 37, 0, on_read, on_done, add_members, &P,
-                          P.spans, P.nj};
+                          P.spans, P.nj, P.ireads_path ? select_iread : NULL};
         ret = crev_build(&o);
     }
     pthread_mutex_lock(&P.mu); P.stop = 1; pthread_cond_broadcast(&P.cv); pthread_mutex_unlock(&P.mu);
@@ -1082,5 +1196,10 @@ int pack_main(int argc, char **argv)
     if (th) { pthread_mutex_destroy(&P.mu); pthread_cond_destroy(&P.cv); }
     free(th); free(P.J); free(P.tid2job); free(P.spans); free(P.gvcf_paths); free(evp.s);
     if (P.fai) fai_destroy(P.fai);
+    for (int i = 0; i < P.ng; i++) { free(P.G[i].key); free(P.G[i].xe); }
+    free(P.G);
+    if (P.irec) bam_destroy1(P.irec);
+    if (P.ihdr) sam_hdr_destroy(P.ihdr);
+    if (P.ifp) sam_close(P.ifp);
     return ret;
 }

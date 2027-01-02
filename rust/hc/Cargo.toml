@@ -1,0 +1,18 @@
+[package]
+name = "scantk-hc-rs"
+version = "0.1.0"
+edition = "2021"
+description = "scantk hc in Rust (stage 1 prototype: htslib reads handed to an embedded JVM)"
+license = "BSD-3-Clause"
+
+[[bin]]
+name = "scantk-hc-rs"
+path = "src/main.rs"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+debug = false
+codegen-units = 1
+lto = "fat"

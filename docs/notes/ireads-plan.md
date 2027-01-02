@@ -1,0 +1,129 @@
+# Plan: `scantk hcpileup` (hc + pack in one binary) and I reads as the standard CREV reads (2027-01-02)
+
+Status: plan; nothing implemented yet.
+
+## Decisions (Joe, 2027-01-02)
+
+1. One command, `scantk hcpileup`, replaces `scantk hc` followed by `scantk pack`, and runs as one binary (not a
+   chain of commands). It reads the sample's CRAM and writes its CREV: the GVCF, the I reads, and pack's members.
+   Name: "hc" says it assembles haplotypes (not samtools mpileup); "pileup" says it counts ref/alt support in one
+   sample. Bulks use the same command (`--is-bulk`); a cell run is one cell plus one or more bulks (`--bulk`).
+2. I reads are written on every run, with no option. They are a proper subset of the W reads, so a CREV holds one
+   read set: the new **I scheme** (the default and, for hcpileup, the only one). W CREVs are no longer made.
+3. I reads are stored as CRAM (the BAM of `--i-reads-output` was a prototype artifact). No I-read file on disk.
+4. The XI/XE tags stay (about 5% of the I-read CRAM; below). Later, maybe more: PairHMM likelihoods as integer
+   -10 log10 values (open item).
+5. `collate` reads a panel sample's I reads by default and refuses a panel CREV without them; giving the reads
+   explicitly (`--sample CREV,crev:CREV!/reads.cram`) overrides the refusal on purpose.
+6. `crev make -s W` / `-s W0` stay as test tools (tests/crev, exactness ladder).
+
+Standard approach: the run's own samples (bulk, cells) are read from their CRAMs in collate; other donors' samples
+(the panel) from their CREVs' I reads. Every panel result in ireads-experiments.md (section 20 arms b/c, 23, 32, 37,
+41) ran this way, with the I reads given by hand.
+
+## Why W has no place
+
+Nothing reads W once panel samples read I reads: collate reads the run's samples from CRAMs (run samples: W
+refused), gather and refine read no reads. This replaces two earlier notes: I reads stored alongside W (2026-12-24),
+and W CREVs as a pipeline side product for later panels (2026-12-30).
+
+I reads are a subset of W by read: W drops unmapped, secondary, QC-fail, duplicate and MAPQ-0 reads; the hc's read
+filters drop the same kinds, and I reads are chosen among the reads the hc kept after downsampling. Stored like W
+(qualities in W's two levels), an I-scheme CREV holds exactly the W records of the I reads, plus XI/XE. Section 20:
+binning the I reads moves the panel at 49 sites (arm c vs b).
+
+## What hcpileup runs
+
+```
+scantk hcpileup --is-bulk [--donor D] -I BULK.cram -O bulk/BULK.crev      [-L ...] [-@ N]
+scantk hcpileup -I CELL.cram --bulk bulk/BULK.crev [--bulk ...] -O crev/CELL.crev
+```
+
+- The hc part: today's Rust hc (SCAN2's defaults, `--bulk` forced sites read in place from the bulk CREVs, `-@ N`
+  threads, progress display). Writes the GVCF members `hc/CHROM.g.vcf.gz(.tbi)` straight into the CREV.
+- The I reads: collected as now (XI bits 1, 2, 4, 8 and XE), written as `reads.cram(.crai)` with W's binning, the RG
+  tag, XI and XE. Sorted and deduplicated per contig.
+- The pack part: evidence table, noise and germline background tables, depth tracks, manifest (pack.coverage,
+  read_span), as pack writes them today, from the same CRAM.
+- `--is-bulk`: also the bulk members (genotyped, forced, interval).
+- Several pieces of one sample (per-chromosome runs): `scantk crev merge` joins piece CREVs into one (the checks
+  pack -g makes today for GVCF parts). At about 2 to 2.5 h wall for a whole genome at 8 threads (estimate below),
+  one run per sample is the normal case; pieces are for spreading one sample over cluster nodes.
+
+Estimated whole-genome time at 8 threads, from measured Rust hc runs (docs/notes/rust-hc.md): Lodato MDA neuron
+about 45,000 CPU s, 1.8 h wall (from whole chr1: 3,588 CPU s, 523 s wall); PTA cell about 62,000 CPU s, 2.5 h wall
+(from whole chr22: 748 CPU s). pack added about 480 CPU s per sample on chr1 (about 13% of hc), mostly a second CRAM
+decode that stage B removes.
+
+## Stages
+
+Status (2027-01-02): A built as below with one deviation, D done; B next, then E; C after A, B, D.
+- A as built: the hc writes its GVCF and I reads to OUT.crev.tmp.hc.g.vcf.gz and OUT.crev.tmp.ireads.bam next to
+  the output, then pack's pass (linked in, `pack -s I --i-reads`) writes the CREV; both are removed on success
+  (kept, with a message, if pack fails). Writing the members straight into the CREV waits for stage B, which
+  restructures the pass anyway. The GVCF header records the hcpileup command line; the manifest's
+  pack.gvcf_sources still names the temporary GVCF. tests/hc/hcpileup.sh (make e2e): members equal hc +
+  `scantk-tools pack -s I` (CRAM up to its file id), reads = the hc's I reads with XI, scheme I + count.
+  10 Mb (4643_neuron1, --bulk 4643_liver): 84.0 CPU s, 0.62 GB; --is-bulk (4643_liver): 235.8 CPU s, 2.3 GB.
+- D: collate refuses a panel CREV whose reads are not scheme I unless READS is given (W, W0, K), and a run
+  sample's I reads; tests in tests/hc/hc_sites.sh.
+
+**A. One binary, two passes (exact against hc + pack).** scantk-hc-rs gains the hcpileup mode: the hc writes the
+GVCF members and the I reads into a new CREV (zip writer from c/crev, linked in), then pack's C code, linked into the
+same binary and called as a function, makes its pass over the CRAM and adds its members (reading the GVCF members it
+needs from the open CREV). No temp files. Check: every member except reads.cram byte-identical (as data) to
+`scantk hc` + `scantk pack` on the same inputs; reads.cram = the I reads (same records as `crev make -s W` on the
+hc's I-read BAM, plus XI/XE).
+
+**B. One CRAM decode.** pack's pileup, background and depth counting take reads from the hc's read stream (before
+the hc's downsampling and MAPQ filter: pack counts every MAPQ-60 read, the hc keeps at most 50 per start). The
+second pass goes away. Check: CREV identical to stage A; CPU and RSS measured.
+
+**C. Bulk genotyping.** `pack --is-bulk` runs GATK GenotypeGVCFs on the bulk's GVCF (libexec/scantk-bulk-genotype,
+through `scantk gatk`, a JVM). Until this stage, hcpileup --is-bulk starts that as a child process, so a bulk run is
+not yet one binary. Stage C ports the single-sample GenotypeGVCFs SCAN2 needs (genotype + QUAL from the GVCF, the
+non-reference sites) to Rust, exact against GATK (question 2).
+
+**D. collate.** Panel samples: reads.cram of a scheme-I CREV by default; scheme W, W0 or K without an override
+refused ("make this sample's CREV with scantk hcpileup, or give its reads with --sample CREV,READS"). Run samples:
+unchanged (CRAM/BAM through --sample CREV,READS, or K; I refused like W).
+
+**E. Docs and the old commands.** walkthrough.md rewritten around hcpileup (resent after the change); rust-hc.md,
+hc-dev-log.md, presets notes; ireads-experiments.md gets a closing note. `scantk hc` and `scantk pack` kept or
+removed (question 1).
+
+## Tests
+
+1. Unit (tests/, NA12878 slice): hcpileup CREV members vs hc + pack (stage A), identical after stage B; I reads
+   written with no option, XI/XE present, CRAM; `crev merge` of two pieces = one run; collate takes a scheme-I panel
+   sample, refuses a W one without an override, accepts it with one, refuses an I run sample.
+2. Reproduce an experiment: one chr1 1 Mb region of section 41 (panel_single: 4643 + 28 panel samples). hcpileup the
+   28 panel samples on the 10 Mb piece containing it (Rust, about 70 CPU s each), collate with the new defaults, and
+   again with the current collate and the experiment's `S.K.crev<TAB>crev:S.I.crev!/reads.cram` lines. Expected:
+   identical region files. Compared with scan2_rawcmp.py after collate_to_vcf.
+3. Local CI (make test, make e2e) and the walkthrough (10 Mb).
+4. One whole-genome hcpileup at 8 threads (Lodato neuron), to replace the estimate with a measurement.
+
+## Existing files
+
+Old W CREVs (walkthrough, Lodato runs) stay on disk; nothing is deleted. As panel samples they are refused without
+an override; the experiments' override lines keep working.
+
+## The XI/XE tags
+
+- XI (bit flags, why the read was kept): 1 = its most likely haplotype carries an indel the read overlaps; 2 = that
+  assignment is informative (best haplotype beats the second by 0.2 log10); 4 = the read's own CIGAR has an I or D;
+  8 = companion (the best haplotype carries an indel the read does not overlap; the read is informative).
+  1465_neuron12 chr1, first 2,000 reads: 4 46%, 7 (1+2+4) 35%, 5 (1+4) 10%, 3 4%, 1 4%, 8 and 12 under 1%.
+- XE: the indel events behind bit 1, POS:REF:ALT.
+- Cost (1465_neuron12, chr1, 2.47 M I reads, CRAM with full qualities): 220.4 MB with, 218.7 MB without, 1.67 MB;
+  about 5% of that sample's binned I-read member (32.0 MB).
+- Open item (Joe): PairHMM likelihoods as integers, e.g. 10 log10 of (best haplotype / next best) and of (best /
+  reference haplotype), per read.
+
+## Answered (Joe, 2027-01-02)
+
+1. `scantk pack` is removed once hcpileup passes stage A. `scantk hc` stays, clearly marked as a development tool
+   everywhere: web docs (reference, READMEs, walkthrough) and in-tool help (the usage printed by `scantk` and
+   `scantk hc` with no arguments).
+2. Stage C (Rust bulk genotyping) comes after stages A, B and D; the JVM child process meanwhile.

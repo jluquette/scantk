@@ -16,6 +16,7 @@ fail() { echo "preset: FAIL: $*"; exit 1; }
 export HOME=$OUT/home SCANTK_PRESET_HOME=$OUT/home/presets
 unset SCANTK_PRESET SCANTK_PRESET_SHA SCANTK_PRESET_TIME XDG_CONFIG_HOME
 SK=$ROOT/bin/scantk
+export PATH=$ROOT/bin:$PATH   # the hook runs the scantk on PATH at each call
 D=$ROOT/tests/data/na12878
 cp "$D/ref22.fa.gz" "$D/ref22.fa.gz.fai" "$D/dbsnp.vcf.gz" .
 mkdir -p eagle; : > eagle/p_chr21.bcf; : > eagle/p_chr22.bcf; : > gmap.txt.gz
@@ -141,7 +142,7 @@ bash s1.sh 2> s1.err || { cat s1.err; fail "hook session"; }
 [ "$(cat pack.args)" = "pack -T $R -g g.vcf.gz -o c.crev c.bam " ] || fail "pack: $(cat pack.args)"
 [ "$(cat crevmake.args)" = "crev make --reference my.fa -o c.crev c.bam " ] || fail "crev make: $(cat crevmake.args)"
 [ "$(cat hc_off.args)" = "hc -I x.bam -O y.g.vcf.gz " ] || fail "after deactivate: $(cat hc_off.args)"
-grep -q "scantk: preset t1: -R $R --dbsnp" s1.err || fail "no stderr line saying what the preset added"
+grep -qF "[scantk preset: t1] -R $R --dbsnp" s1.err || fail "no stderr line saying what the preset added"
 grep -q "scantk: preset t1 deactivated" s1.err || fail "no deactivate message"
 
 # edited after activation: warn, keep the snapshot; a changed file: refuse; one-off SCANTK_PRESET=NAME
@@ -189,7 +190,24 @@ SCANTK_PRESET=t1 SCANTK_PRESET_TIME=then bash -i -c true > /dev/null 2> s4.err <
 grep -q "scantk: preset t1 active (activated then)" s4.err || { cat s4.err; fail "no welcome line in an interactive shell"; }
 SCANTK_PRESET=t1 bash -c "eval \"\$(\"$SK\" preset hook)\"" 2> s5.err
 [ ! -s s5.err ] || { cat s5.err; fail "the hook printed in a non-interactive shell"; }
+
+# the hook follows PATH: a scantk put first on PATH after the hook was loaded is the one that runs
+mkdir -p other; printf '#!/bin/sh\necho "other scantk: $*"\n' > other/scantk; chmod +x other/scantk
+cat > s6.sh <<EOF
+eval "\$("$SK" preset hook)"
+PATH=$OUT/other:\$PATH
+scantk hc -x
+scantk preset set t1 trace=no
+EOF
+bash s6.sh > s6.out 2>&1
+grep -qx "other scantk: hc -x" s6.out && grep -qx "other scantk: preset set t1 trace=no" s6.out \
+    || { cat s6.out; fail "the hook did not run the scantk on PATH"; }
+# the ~/.bashrc line falls back to the scantk on PATH when the one that wrote it is gone
+sed -n '/^# >>> scantk preset >>>$/,/^# <<< scantk preset <<<$/p' home/.bashrc | sed "s#$SK#$OUT/gone/scantk#g" > s7.rc
+bash -c "source s7.rc; type -t scantk" > s7.out 2>&1
+grep -qx function s7.out || { cat s7.out; fail "the ~/.bashrc line without its scantk: no hook from PATH"; }
 echo "preset: PASS (add checks, set/unset all-or-nothing and in place, edit validated (unknown key, relative path),"
 echo "        re-activation after changing the active preset, list/show, unknown key refused, activate needs the hook; options filled per command,"
 echo "        explicit options win, --no-preset, deactivate; trace setting; edit warns and keeps the snapshot; changed file refused;"
-echo "        one-off SCANTK_PRESET; init block once with backup; welcome line interactive only; prompt marker)"
+echo "        one-off SCANTK_PRESET; init block once with backup; welcome line interactive only; prompt marker;"
+echo "        the hook runs the scantk on PATH at each call; the ~/.bashrc line falls back to PATH)"

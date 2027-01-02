@@ -141,8 +141,9 @@ for fv in forced_bulk forced_two; do
 done
 cmp -s <(gzip -dc forced_bulk.g.vcf.gz | grep -v '^#') <(gzip -dc cell.g.vcf.gz | grep -v '^#') \
     && fail "forcing the bulk's sites changed nothing (expected new alleles)"
-if "$ROOT/bin/scantk" hc -R ref.fa -I cell.bam --bulk bulk.crev -O x.g.vcf.gz > nol.log 2>&1; then fail "--bulk without -L accepted"; fi
-grep -q "needs -L" nol.log || { cat nol.log; fail "--bulk without -L: wrong message"; }
+# without -L the chromosomes are the bulk's; this bulk covers part of one (its hc ran with -L), which is refused
+if "$ROOT/bin/scantk" hc -R ref.fa -I cell.bam --bulk bulk.crev -O x.g.vcf.gz > nol.log 2>&1; then fail "--bulk (partial bulk) without -L accepted"; fi
+grep -q "covers only .* give -L inside" nol.log || { cat nol.log; fail "--bulk (partial bulk) without -L: wrong message"; }
 # hc-sites with the pileup rows (compared with pack's evidence below)
 $T hc-sites -c cell.g.vcf.gz -b bulk.g.vcf.gz -p phased.tsv.gz -r mini -o pile.tsv.gz --reads cell.bam -T ref.fa 2> pile.err \
     || { cat pile.err; fail "hc-sites with --reads"; }
@@ -321,8 +322,41 @@ if [ -x "$ROOT/build/scantk-collate" ]; then
         || fail "collate: roles in the manifest: $roles"
     cmp -s <(clt view --sample $cname pan.collate) <(clt view --sample $cname whole.collate) || fail "collate: a panel sample changed the cell's rows"
     cmp -s <(clt view pan.collate) <(clt view whole.collate) || fail "collate: a panel sample changed the sites"
+    # panel reads (docs/notes/ireads-plan.md, stage D): a panel sample is read from its CREV's I reads (scantk
+    # hcpileup); a panel CREV with other reads is refused unless its reads are given; a run cell's I reads are refused
+    if clt region --reassembly none -T ref.fa -r mini -o panw.collate $B --sample pcell.crev --sample pack.crev > panw.log 2>&1; then
+        fail "collate read a panel sample from W reads without READS"; fi
+    grep -q "make its CREV with scantk hcpileup" panw.log || { cat panw.log; fail "collate's panel W refusal: wrong message"; }
+    clt region --reassembly none -T ref.fa -r mini -o panw.collate $B --sample 'pcell.crev,crev:pcell.crev!/reads.cram' --sample pack.crev 2> panw.log \
+        || { cat panw.log; fail "collate with a panel sample's W reads given explicitly"; }
+    cmp -s <(clt view panw.collate) <(clt view whole.collate) || fail "collate: a panel sample (W reads) changed the sites"
+    if [ -x "$ROOT/build/scantk-hc-rs" ]; then
+        samtools view -H cell.bam | sed "/^@RG/s/\tSM:[^\t]*/\tSM:panelcell/" > pcell.hdr
+        samtools reheader pcell.hdr cell.bam > pcell.bam && samtools index pcell.bam
+        hcp() {  # hcp OUT.crev BAM
+            "$ROOT/bin/scantk" hcpileup -R ref.fa -I "$2" --bulk bulk.crev -L mini --dont-use-soft-clipped-bases \
+                --minimum-mapping-quality 1 --call-mmq 60 --min-base-quality-score 10 --emit-ref-confidence BP_RESOLUTION \
+                -O "$1" > "$1.log" 2>&1 || { tail -20 "$1.log"; fail "scantk hcpileup ($1)"; }
+        }
+        hcp pcelli.crev pcell.bam
+        hcp celli.crev cell.bam
+        "$ROOT/bin/scantk" crev set pcelli.crev donor=lodato:other 2> /dev/null
+        "$ROOT/bin/scantk" crev set celli.crev donor=lodato:mini 2> /dev/null
+        unzip -p pcelli.crev manifest.json | tr -d ' \n' | grep -q '"scheme":"I"' || fail "hcpileup: the CREV's scheme is not I"
+        clt region --reassembly none -T ref.fa -r mini -o pani.collate $B --sample pcelli.crev --sample pack.crev 2> pani.log \
+            || { cat pani.log; fail "collate with a panel sample's I reads"; }
+        cmp -s <(clt view --sample $cname pani.collate) <(clt view --sample $cname whole.collate) || fail "collate: a panel sample (I reads) changed the cell's rows"
+        cmp -s <(clt view pani.collate) <(clt view whole.collate) || fail "collate: a panel sample (I reads) changed the sites"
+        if clt region --reassembly none -T ref.fa -r mini -o celli.collate $B --sample celli.crev > celli.log 2>&1; then
+            fail "collate read a run cell from its I reads"; fi
+        grep -q "are its I reads" celli.log || { cat celli.log; fail "collate's run-cell I refusal: wrong message"; }
+        clt region --reassembly none -T ref.fa -r mini -o celli.collate $B --sample celli.crev,cell.bam 2> celli.log \
+            || { cat celli.log; fail "collate with a run cell's I CREV and its BAM"; }
+        pi="; panel I reads read, run-cell I reads refused"
+    else pi="; hcpileup checks skipped (no Rust hc)"; fi
     echo "collate: PASS ($ns sites; two regions == whole; $(cut -d'(' -f2 cltcheck.log | tr -d ')'); targeted, CIGAR and depth checks; gather; swapped block and duplicate names refused; W reads refused, W CREVs + BAMs == K;"
-    echo "         roles from CREV donors: order-free, panel sample changes no cell rows, donor/-b/--bulk refusals and warnings)"
+    echo "         roles from CREV donors: order-free, panel sample changes no cell rows, donor/-b/--bulk refusals and warnings;"
+    echo "         panel W reads refused unless given$pi)"
     # scantk refine: every chromosome (here one) into the cell's CREV, then the genome-wide step. The mini data has
     # no training sites, on which r-scan2's FDR step stops, so a stand-in Rscript writes the genome step's files
     # (the real step is checked by the pipeline tests). A rerun replaces the refine/ members; a failure leaves the

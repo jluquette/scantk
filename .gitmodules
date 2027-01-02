@@ -1,3 +1,6 @@
 [submodule "c/libscantk"]
 	path = c/libscantk
 	url = https://github.com/jluquette/libscantk.git
+[submodule "third_party/gkl"]
+	path = third_party/gkl
+	url = https://github.com/IntelLabs/GKL

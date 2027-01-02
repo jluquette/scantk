@@ -12,7 +12,7 @@ typedef struct {
     const char *tool;        /* for messages */
     const char *made_by;     /* the manifest's made_by */
     const char *in, *ref, *out;
-    int threads, scheme, strong, ghosts;   /* scheme: 0 K, 1 W0, 2 W */
+    int threads, scheme, strong, ghosts;   /* scheme: 0 K, 1 W0, 2 W, 3 I (needs select) */
     /* every input record, before it is dropped or changed; < 0 stops with an error */
     int (*on_read)(void *ctx, const sam_hdr_t *hdr, const bam1_t *b);
     /* after the last record: append whole lines ("  \"key\": value,\n") to the manifest */
@@ -24,6 +24,9 @@ typedef struct {
      * per contig, in the input's contig order), read through o->in's index; the depth tracks count
      * only inside them (scantk pack: the GVCFs' coverage, padded) */
     const crev_span_t *spans; int nspans;
+    /* scheme I: after the dropped reads are left out and the tags cut to RG, keep the read (1; it may add
+     * tags) or leave it out (0); < 0 stops with an error. NULL: keep every read */
+    int (*select)(void *ctx, const sam_hdr_t *hdr, bam1_t *b);
 } crev_build_t;
 
 int crev_build(const crev_build_t *o);

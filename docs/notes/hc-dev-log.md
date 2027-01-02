@@ -2662,3 +2662,281 @@ docs/notes/hc-threading.md 6.2 and 7.
 - Step 5 (I/O threads) deferred: the writer thread used 3 CPU s of a 21 s 32-thread run. A unit that
   starts in a long N stretch still runs on one worker (matters only for acrocentric chromosomes run alone).
 - Walkthrough: one `hc -@ 4` per sample instead of 5 Mb pieces.
+
+## 2026-12-31: Rust hc, P1 (embedded JVM)
+
+- Branch rust-hc (from hc-threads). Rust starts the JVM through a C shim (JNI invocation API) and
+  hands htslib-read records over as BAM bytes. Records equal htsjdk's on all of chr22; the handoff
+  costs about 0.5 µs per record. Details in docs/notes/rust-hc.md.
+
+## 2026-12-31: Rust hc piece D (inactive regions) checked
+
+refconf.rs reproduces GATK's whole inactive-region path (finalizeRegion's clipping, sort and mate-overlap
+quality fix; filterNonPassingReads; ReferenceConfidenceModel per position) plus AD_MMQ1/DP_MMQ1.
+Shadow check in Java over 4 runs of 22:20-30 Mb: 34.2 M reference records equal, GVCFs identical.
+Details in rust-hc.md. Decision (Joe away): the check hands Rust the region's reads from Java, so
+region assembly (AssemblyRegionIterator's read cache) is a separate later step.
+
+## 2026-12-31: Rust hc lean mode, memory (Joe away; decisions logged)
+
+- Lean mode's read store is compacted as regions are made (identical GVCFs); Rust's own memory is now a
+  few MB. With `-Xmx512m -XX:+UseSerialGC`, lean at one thread peaks at 0.83 GB RSS (target 1 GB) and
+  uses 237 CPU s for 10 Mb of PTA C2 vs 300 for the Java hc. Details and the heap table: rust-hc.md.
+- The 4-thread lean numbers reported earlier were wrong: the rust-hc worktree had no
+  build/libscantkhc.so, so workers ran GKL without flush-to-zero. Built it (identical to hc-threads');
+  ScantkHC now warns when it is missing at >1 thread. Thread scaling is being re-measured.
+- The stage 1 CPU target (70% of Java) cannot be reached in stage 1: Rust is ~21 s of ~240 s; the rest is
+  GATK's active-region work, which stages 2-3 move.
+
+## 2026-12-31: Rust hc stage 2 (assembly) (Joe away; decisions logged)
+
+- rust/hc/src/asm: GATK's local assembly (sequence-graph path) in Rust. Shadow check over 3 sets of
+  22:20-30 Mb: 47,440 regions, all haplotype lists identical (bases, cigar, score bits, kmer, order).
+  Use mode (Rust's haplotypes feed GATK's genotyping): GVCFs identical; CPU -8 to -14% vs lean.
+- Decision: the assembler's Smith-Waterman calls GKL 0.9.1's own AVX-512 kernel (vendored in
+  c/gkl_sw, MIT license, unmodified) instead of a scalar port: it is what GATK runs on x86, so cigars
+  match by construction, and the scalar port cost 6x more. Built with g++ into libscantkhcrs.a.
+- Whole-chr22 lean: identical at 1 and 32 threads; 74% of the Java hc's CPU at 1 thread. 32 threads
+  needs a big Java heap (OOM at -Xmx3g, as for the Java hc); RSS target at 32 threads not met.
+- Details: rust-hc.md, "Stage 2".
+
+## 2026-12-31: lean hc heap at 32 threads (Joe away)
+
+- Found and fixed: lean mode kept every forced bulk site from the unit to the contig's end as decoded
+  VCF records in each worker (4 GB at 32 threads on chr22). Now shared int spans; identical output.
+- Bug (rust-hc, error path): when a worker fails (e.g. Java OOM), another worker can call rs_reach on
+  a closed source and segfault, hiding the real error. Fixed later the same day (commit 1af8c53): workers are awaited before readers close, and RustReads refuses calls on a closed handle; the 4 GB rerun completed with identical output.
+- A 7.2 GB core from that crash is in runs/rusthc/junk/core.1739834 (with the older core.1477647);
+  not deleted (ask Joe).
+
+## 2026-12-31: annotations (Joe's question)
+
+- Rank-sum annotations cost 7.8% of a use-mode run, almost all MQRankSum (exact MannWhitneyU test over
+  every permutation). Shadowed MannWhitneyU now counts instead of enumerating: identical output, -6.4%
+  CPU, -0.23 GB RSS. Remaining annotation cost ~1.4%: decided not to drop any annotation (output stays
+  identical). Details: rust-hc.md, "Annotation cost".
+
+## 2026-12-31: active-region reference confidence in Rust (Joe away)
+
+- Decision (reordering, logged): ported GATK's active-region reference model to Rust before stage 3,
+  since PairHMM is already native. Shadowed ReferenceConfidenceModel + ScantkRefConf + rs_refconf_given;
+  -Dscantk.rustRefConf=check|use. 4.33 M reference records equal to GATK's on PTA/MDA/Lodato 10 Mb;
+  GVCFs identical. CPU gain ~1% (within noise), so it stays off by default until stage 4 needs it.
+
+## 2026-12-31: memory at 32 threads, round 2 (Joe away)
+
+- Shared tabix index (shadowed htsjdk TabixReader; GATK's index wrapper defeated sharing) and worker-side
+  BGZF compression (finished units waiting on a slow unit now hold compressed blocks; the writer only
+  copies). Whole chr22 t32 identical; live heap peak 4-5 -> 0.84 GB; CPU 786 -> 572-600 s (t1: 506);
+  RSS 4.0 GB at -Xmx2g with the WGS CRAM. The output's BGZF blocks differ (records identical, +0.15%
+  size); -Dscantk.hc.workerBgzf=false for the old layout. Launcher heap default left unchanged.
+- Found: chr22-extract test CRAMs make htslib load all of chr22 per worker (multi-reference slices);
+  1.4-1.6 GB of their RSS at 32 threads. Test-data artifact; WGS CRAMs do not.
+
+## 2026-12-31: stage 3 piece A, read likelihoods in Rust (Joe away)
+
+- Vendored GKL 0.9.1's PairHMM (c/gkl_pairhmm) and ported modifyReadQualities to Rust (lik.rs);
+  -Dscantk.rustLik=check|use. 14.4 M likelihoods bit-identical on PTA/MDA/Lodato 10 Mb, GVCFs identical,
+  CPU -4%. Off by default, like rustAsm and rustRefConf (flip all three together once stage 3 is done).
+
+## 2026-12-31: stage 3 piece B, finalizeRegion in Rust (Joe away)
+
+- Active regions' finalizeRegion now in Rust in lean mode (-Dscantk.rustFinalize=check|use): reads
+  BAM-encoded from the original records (all tags kept; BI/BD cut), region marked finalized. 3.36 M
+  reads equal to GATK's on PTA/MDA/Lodato 10 Mb, GVCFs identical. GATK's unused hard-clipped pileup
+  read list is not built. Clipping in Rust moves instead of cloning. CPU -3 to -4.5%.
+
+## 2026-12-31: profiler and small exact fixes (Joe away)
+
+- Added a dev-only native sampling profiler (SCANTK_RS_PROF + scripts/rs_prof.py), since O2 has no perf.
+- Rust binary now built with LTO and one codegen unit; record accessors inlined. Shadowed GATK's
+  AssemblyRegion for a removeAll that does not hash every read (same result). CPU -2 to -3%, GVCFs
+  identical.
+- Rust trim (-Dscantk.rustTrim): verified equal to GATK's, but no CPU gain while Java decodes reads; off,
+  kept for stage 4.
+- Corrected rust-hc.md piece B counts: MDA and Lodato had been swapped.
+
+## 2026-12-31: feature lookahead, decode and message fixes (Joe away)
+
+- Decision (minor, logged): feature-query lookahead now 50 kb by default (-Dscantk.featureLookahead;
+  GATK uses 1 kb). JFR showed dbSNP cache misses re-decoding BGZF chunks; at 50 kb dbSNP hits rise
+  84.5% -> 99.3% and rsID lookup halves in the Java samples. Output identical; RSS unchanged.
+- RustReads loops no longer end on htsjdk's EOF exception; shadowed CalledHaplotypes builds its
+  validation message only on failure; leanRecords caches its allele lists. GVCFs identical; CPU within
+  noise (MDA alone varies ±7% run to run).
+
+## 2026-12-31: stage 3 piece C, read realignment in Rust; Rust modes default in lean mode (Joe away)
+
+- Read realignment to the best haplotype (createReadAlignedToRef) now in Rust (-Dscantk.rustRealign):
+  1.52 M reads equal to GATK's on PTA/MDA/Lodato 10 Mb, GVCFs identical, ~1% CPU.
+- Decision (minor, logged; per the plan "flip the Rust defaults together once stage 3 is done"): with
+  SCANTK_RUST_LEAN=1 the launcher now turns on rustAsm, rustRefConf, rustLik, rustFinalize and
+  rustRealign by default; --java-options can still set =check/=off. rustTrim stays off. Lean mode and
+  SCANTK_RUST_READS themselves remain test switches; the Java hc's default path is unchanged.
+
+## 2026-12-31: stage 4 started (Joe away)
+
+- Profiled after stage 3: Java is ~1/3 of CPU, spread over the whole post-assembly flow, so stage 4
+  ports that flow in GATK's order (plan in rust-hc.md, "Stage 4 plan"; order is my call). Panel, pairs
+  and I-read modes stay Java-only for now: Joe to decide whether each is ported or retired.
+- 4a done: haplotype event maps in Rust, 151 k haplotypes equal to GATK's on PTA/MDA/Lodato 10 Mb.
+
+## 2027-01-01: stage 4b, region trimming in Rust
+
+- Corrected the stage 4 plan: everything hc does gets ported (Joe asked; my earlier "Joe to decide
+  whether to port or retire" wording was wrong). --count-pairs-once joins 4e, --i-reads-output comes
+  after 4g, ScantkPanel is combine's (in hc only a pass-through around genotyping).
+- 4b checked end to end: variation events + bulk forced alleles, the trimmer's spans with tandem-repeat
+  padding, haplotype trimming and forced-allele haplotypes, 0 mismatches on PTA/MDA/Lodato 10 Mb.
+- Found while porting: GATK's Event constructor normalizes alleles (upper case, shared suffix removed);
+  4a now does the same. It had not mattered in any 4a run.
+- New shadow: HaplotypeCallerEngine (verbatim plus marked check hooks), needed for the rest of stage 4.
+- 4c (genotyping reads chosen in Rust, split by sample) and 4d (i) (merged alleles and allele maps per
+  site) checked: 0 mismatches on PTA/MDA/Lodato 10 Mb. Joe asked me to keep working through the plan
+  without pausing between steps.
+- 4d (ii)-(iii) (per-site PLs, with GATK's JacobianLogTable made bit-identical by a small binary delta
+  file) and 4d (iv) (calculateGenotypes) checked on PTA/MDA/Lodato 10 Mb: all PLs and every discrete
+  call field equal to GATK's; QUAL bit-identical at 96.8% of 54,322 calls, the rest differ only in the
+  last bits (libm vs HotSpot pow/log10). Not committed: auto mode blocked the commit that adds the
+  binary file; waiting for Joe.
+- 4d (v): reverse allele trimming and physical phasing in Rust, equal to GATK's on all 54,322 calls
+  (7,579 phased).
+- 4d (vi): the genotyping engine now runs on Rust's own reads and likelihoods (no Java data): reads,
+  likelihoods, filtered reads, realignments, PLs, calls and phasing all equal GATK's on 1.46 M reads.
+- 4e: the standard annotations (AD, DP, SB; INFO DP, RAW_MQandDP, the three rank-sum tests, ExcessHet)
+  computed in Rust from Rust's own reads, equal to GATK's on all 54,322 calls. One fix on the way: read
+  stubs (<10 bases after trimming) are not part of GATK's filtered-read list. DB (dbSNP) is left for the
+  VCF-writing stage.
+- 4f (i): AD_MMQ1/DP_MMQ1 on variant records computed in Rust from Rust's own lower-MAPQ reads; equal
+  to GATK+scantk's on all 54,322 calls. --count-pairs-once is written for variant records but cannot
+  be checked until the Rust reference model supports it (lean mode refuses the option).
+- 4f (ii): Rust assembles an active region's full record list (calls, reference records in the window
+  and flanks, the no-call fallback, lower-MAPQ additions); equal to GATK+scantk's on all 3.55 M records
+  of 37,306 regions, first run.
+- 4f (iii), 2027-01-01: --count-pairs-once in lean mode (Rust one-per-pair reference records). Removed
+  two stage-3 Java gates that silently kept pairs runs on Java's finalize (so the Rust checks were
+  skipped); fixed a -1 sentinel that collided with negative pair corrections (42 records of 3.55 M).
+- 4e DB/ID, 2027-01-01: dbSNP rsIDs and the DB flag in Rust (htslib tabix, 50 kb windows), equal to
+  GATK's on all 54,322 calls in default and pairs mode.
+- 4g (i), 2027-01-01: Rust writes the VCF text of every record of the regions it genotypes, byte-equal to
+  htsjdk's encoding on all 3.55 M records (default and pairs). One fix: htsjdk caps GQ at 99 on output.
+- 4g (ii), 2027-01-01: Rust runs the whole active-region flow itself (given alleles, assembly, trimming,
+  genotyping reads, no-variation exits, genotyping, records, text); equal to what GATK writes on every
+  active region of 10 Mb x 3 sets x 2 modes (4.39 M lines). One GATK detail found: addGivenAlleles
+  resets "variation present" after adding forced alleles.
+- 4g (iii), 2027-01-01: inactive-region text from Rust (0 mismatches, 1 Mb). New `scantk-hc-rs hc`: the
+  hc with no JVM, single-threaded, settings replayed from a file that a JVM run records
+  (SCANTK_CONSTS_DUMP; temporary until Rust computes the tables). First run on 1 Mb of PTA: GVCF
+  identical to the JVM's, 15.9 CPU s, 0.36 GB peak RSS.
+- 4g (iii), 2027-01-01 (cont.): Rust now computes all the settings the JVM handed over (equal to all
+  seven recordings; HotSpot's one-ulp log10/pow differences kept as a small generated source list), so
+  `scantk-hc-rs hc` needs no JVM and no recorded file. 10 Mb, 3 sets x 2 modes: all GVCFs identical to
+  the JVM's. It was 2.5-3x slower until I found the cause: the JVM runs with flush-to-zero on (GKL sets
+  it), the Rust process did not, and the float PairHMM hit denormals; every Rust thread now sets FTZ.
+  Threads ported from ScantkHC's units (same cuts and handover check).
+- 4g (iii) results, 2027-01-01: with FTZ, the JVM-free hc uses 67-82% of the lean JVM hc's CPU on all six
+  10 Mb runs, GVCFs identical; 8 threads give the same GVCF as one thread (128 units, handover checks
+  all pass); one-thread peak RSS about 0.14 GB per 3 Mb once the text is streamed.
+- 4g (iv), 2027-01-01: `--i-reads-output` ported to `scantk-hc-rs hc` (ireads.rs). On 10 Mb x 3 sets the
+  I-read BAMs match the JVM hc's record for record, at no CPU cost. One surprise: the JVM's output order
+  is not the order ScantkHC buffers reads in; htsjdk's writer re-sorts by coordinate (it is opened as
+  not presorted), so Rust sorts the same way. I also deleted my own debug outputs jdbg.* (runs/rusthc/asm,
+  made minutes before) and removed temporary debug prints from ScantkHC.java.
+- 4g (iv), 2027-01-01 (cont.): -L now takes GATK's other forms (BED, interval_list, .list/.intervals,
+  CHROM:POS, CHROM:START+, no -L = whole reference), each identical to the JVM on 100 kb. First
+  whole-chromosome test (chr22 PTA with the w22 bulk, 8 threads): identical to the JVM, but 54% more CPU
+  than one thread. Cause: Rust computed reference-confidence text for regions a unit traverses but never
+  emits (units starting in chr22's N region traverse 16 Mb first); Java gates before that work. Rust now
+  defers it to emitted regions: 8 threads cost +1.4% over one thread, and the Rust hc uses 91% of the JVM
+  hc's CPU on whole chr22 at 8 threads (one thread: 76%).
+- 4g (iv), 2027-01-01 (cont.): whole-chromosome checks, all identical to the lean JVM hc at 8 threads:
+  chr22 PTA (also --count-pairs-once) and MDA with the w22 bulk, and chr1 Lodato 4643_neuron1 with the
+  liver bulk (249 M lines byte-identical). Rust CPU 77-92% of the JVM's at 8 threads; peak RSS 0.6-1.3 GB
+  vs 3.5-6.4 GB. Workers now compress their own BGZF blocks (peak RSS at 8 threads 1.71 -> 0.67 GB on
+  chr22). 32 threads on chr22: +10.4% CPU over one thread, 2.2 GB. Open for Joe: make the Rust hc the
+  default?; port or retire --mmq-output and multi-sample hc (the pipeline uses neither)?
+- 4g (iv), 2027-01-01 (cont.): ported --mmq-output to the Rust hc as one traversal per output (Java tees
+  one read stream; Rust rereads, which costs less code and still beats the JVM: 295.6 vs 319.9 CPU s on
+  PTA 10 Mb, MAPQ 1 + 60). Both outputs identical to the JVM at 1 and 8 threads; single-output mode
+  unchanged. I ported it rather than waiting for the port-or-retire answer, since "everything gets ported";
+  retiring it later is a small deletion.
+- 4g (iv), 2027-01-01 (cont.): ported --low-mmq-scoring-min and --unit-random-cuts (java.util.Random
+  port, same unit lengths as the JVM), and --per-contig-random-state (true only: the Rust hc has no random
+  state). All identical to the lean JVM hc on PTA 2 Mb; a chr1 + chr22 multi-contig run on the Lodato WGS
+  CRAM is identical too. The Rust hc now covers every ScantkHC option except the E-series test options.
+- 4g (iv), 2027-01-01 (cont.): scantk pack gives the same CREV from a Rust hc GVCF as from the JVM's (only file names and the command-line header differ); SCANTK_RUST_HC=1 is all the three-step pipeline needs to switch.
+- 2027-01-01 (cont.): 32-thread wall time on whole chr22 50.7 -> 20.5 s (ideal about 17 s) with the same
+  output: a byte-based in-flight window (the unit crossing chr22's N run no longer idles the other
+  workers), the tabix index built while writing (byte-identical to tabix's; was 10 s serial after the
+  run), and reference records formatted without allocation (one thread 548.7 -> 510.8 CPU s, 0.44 GB).
+  Left as is for Joe: the BGZF compression level (libdeflate's default; now half of the N-run cost; a
+  lower level trades file size for CPU).
+- 2027-01-01 (cont.): system time was page-fault churn from glibc's heaps (trim, then re-fault). Fixed
+  with malloc options set in hc_mode (mmap threshold 32 MB, top pad 16 MB, trim 256 MB; GLIBC_TUNABLES
+  overrides) and one libdeflate compressor per thread (same BGZF bytes as htslib's per-block one). Whole
+  chr22 one thread 548.7 -> 465.0 CPU s today; 8 threads 485.0 s, 63.9 s wall; 32 threads 516.3 s, 19.4 s
+  wall, 3.1 GB. All outputs identical; .tbi identical to tabix's.
+- 2027-01-01 (cont.): regression guard: the six 10 Mb JVM comparisons (3 sets x 2 modes, I reads) still identical after today's writer, index and malloc changes.
+- 2027-01-01 (cont.): Joe approved the commits and a PR, and made the Rust hc the default: bin/scantk runs
+  scantk-hc-rs whenever it is built (make all on Linux x86_64 with cargo); SCANTK_RUST_HC=0 keeps the Java
+  hc for tests. shim.c builds with the Makefile's -Werror flags (_POSIX_C_SOURCE); CI installs
+  libdeflate-dev. Regression through the plain launcher identical; BGZF level measured (rust-hc.md); the
+  walkthrough now names the Rust hc (walkthrough_chr22_v5).
+- 2027-01-01 (cont.): CI run locally on rust-hc (submodule cloned from the local main checkout; merged
+  linux-build-fixes, which CI's Linux build needs). Pass: make all, scantk _test, crev, preset, hc_sites,
+  pack_read_span; e2e's single-sample GVCF part identical to GATK with the Rust hc. Fail: libscantk-check
+  (dbinom 6 of 25 bit-identical on O2 x86; 25 of 25 on CI's macOS: expected values from a Mac, pre-existing);
+  e2e's joint VCF part (ERC NONE, several -I; CREV input needs --disable-sequence-dictionary-validation),
+  units.sh and per_contig_random.sh (--max-reads-per-alignment-start): options the Rust hc refuses. The Rust
+  hc also writes BGZF to a plain .vcf name. ~/scan2.sh now puts scantk-rusthc/bin first on PATH (was
+  scantk-ireads, which is the main branch); the walkthrough uses plain `scantk hc`.
+- 2027-01-01 (cont.): per Joe: joint calling not ported (e2e's joint passes on the Java hc); the Rust hc
+  gained --max-reads-per-alignment-start, GATK's sequence dictionary check (and its off switch), crev:
+  input, and plain-text output for names without .gz. Local CI passes except libscantk-check: on Linux its
+  expected dbinom values differ because r-scan2 computes its Gauss-Hermite nodes at load time
+  (fastGHQuad::gaussHermiteData(128), LAPACK eigen), and Linux's nodes differ from the Mac-made table in
+  c/rough/gh128.h in the last bits; with Linux's nodes the check matches r-scan2 on Linux 25 of 25 (asked
+  Joe how to resolve). The Java trace line is now printed only when the JVM runs.
+- 2027-01-01 (cont.): libscantk-check: per-platform expected values (Joe). Joe keeps fixed Gauss-Hermite
+  nodes (gh128.h) for scantk and does not want r-scan2 changed. The Linux x86_64 values are r-scan2's own
+  compute_pvs_and_betas_r() on O2 with its ghd swapped for gh128.h's nodes in the R session (no package
+  change): 25 of 25 equal to scantk's. Regenerate: in R, unlockBinding("ghd", ns <- asNamespace("scantk"));
+  assign("ghd", list(x = <gh128_x>, w = <gh128_w>), envir = ns); then scantk:::compute_pvs_and_betas_r()
+  on the check's five sites, printed with sprintf("%a"), column by column. Other platforms print their
+  values and fail. Consequence: on Linux, scantk's mutation-model p-values can differ from r-scan2's (and
+  classic SCAN2's) in the last bits, because those compute their nodes at load time.
+- 2027-01-01 (cont.): progress display for the Rust hc (per-thread bars on a terminal; per-unit lines
+  otherwise, units without an active region only counted; Joe's message was cut off after "blocks with no
+  non-ref evidence", read as "are not listed"). bin/scantk's own messages are tagged and colored on a
+  terminal: [scantk trace], [scantk preset: NAME], [scantk hc] (NO_COLOR turns color off). The Rust hc no
+  longer needs the jar or GATK to be found (those checks moved to the JVM path). crev make / pack's
+  summary line gives the kept percentage and what was dropped.
+
+## 2027-01-02: CI fixes; preset hook follows PATH
+
+- GitHub Linux e2e (gvcf_scantk, gvcf_crev): Illegal instruction in the Rust hc. GKL's PairWiseSW.h `inline`
+  functions (smithWatermanBackTrack, getCIGAR) were weak symbols in both the AVX2 and AVX-512 kernel objects; the
+  linker kept the AVX-512 copy, so the AVX2 kernel (runners without AVX-512) hit AVX-512 code. Now `static inline`.
+  O2 has AVX-512, so it never showed here. objdump: zmm only in the *_avx512 functions now. make e2e identical.
+- PR 14 (hc-threads) never had linux-build-fixes (grow8 -Werror), the bcftools CI install or the per-platform
+  libscantk-check values: merged / cherry-picked into hc-threads, then hc-threads merged into rust-hc (tree unchanged).
+- Joe's walkthrough hc failed with GATK's "-@ is not a recognized option": the ~/.bashrc preset hook pinned the
+  scantk-ireads (main) launcher. Joe: "make scantk preset look up scantk at call time". The hook now runs
+  `command scantk`; the init line falls back to the scantk on PATH. tests/preset covers both.
+- Joe: defaults are expected, only preset overrides are printed; the `[scantk hc] defaults added` line is removed (--trace still shows the full command). `[scantk trace]` is bright magenta (dim was unreadable on black).
+- Joe: "the forced.vcf.gz file seems like something that could be computed at pack time" (it is: bulk/CHROM.forced.vcf.gz);
+  the per-cell temp file was only an extracted copy + bcftools concat (2-4 CPU s). The Rust hc now reads the
+  members in place, --alleles repeatable with the union in Rust (docs/notes/rust-hc.md, "--bulk forced sites read in place").
+- I reads become standard (docs/notes/ireads-plan.md, Joe's decisions): `scantk hcpileup` = Rust hc + pack's pass
+  (scheme I: only the hc's I reads, with XI/XE) in one binary (stage A; pack.c linked into scantk-hc-rs, pack_main
+  called in-process). collate: panel samples read their I reads; other panel reads only with an explicit READS; run
+  samples' I reads refused (stage D). --bulk without -L now takes the chromosomes from the bulk's forced members
+  (a bulk packed over part of a chromosome still needs -L).
+- GKL is no longer copied into the tree (Joe: link to their repository, keep changes as diffs): git submodule
+  third_party/gkl at tag 0.9.1 (e4b33e5, the version GATK 4.7.0.0 uses); the Makefile copies its pairhmm,
+  smithwaterman and common sources to build/gkl and applies patches/gkl/*.patch (one: PairWiseSW.h static
+  inline). c/gkl_pairhmm and c/gkl_sw keep only scantk's entry points. Every other copied file was byte-identical
+  to 0.9.1. 10 Mb hc (4643_neuron1, --bulk): GVCF and I reads identical to the vendored build, 68.2 CPU s both.
+  Checked first: GKL ships no C library (JNI-only exports, no package); fgkl (Fulcrum's Rust rewrite) is not
+  GKL-exact in float mode, noted for the macOS work.
+

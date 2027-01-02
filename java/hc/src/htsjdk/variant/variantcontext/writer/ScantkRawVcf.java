@@ -45,8 +45,64 @@ public final class ScantkRawVcf {
             throw new IllegalStateException("scantk: htsjdk VCFWriter internals changed", ex);
         }
         out = writer.getOutputStream();
+        if (out instanceof htsjdk.samtools.util.BlockCompressedOutputStream) {
+            bgzf = (htsjdk.samtools.util.BlockCompressedOutputStream) out;
+            try {
+                final Class<?> c = htsjdk.samtools.util.BlockCompressedOutputStream.class;
+                bgzfAddress = c.getDeclaredField("mBlockAddress");
+                bgzfAddress.setAccessible(true);
+                bgzfPending = c.getDeclaredField("numUncompressedBytes");
+                bgzfPending.setAccessible(true);
+                final java.lang.reflect.Field fc = c.getDeclaredField("codec");
+                fc.setAccessible(true);
+                bgzfCodec = (htsjdk.samtools.util.BinaryCodec) fc.get(bgzf);
+            } catch (final ReflectiveOperationException ex) {
+                throw new IllegalStateException("scantk: htsjdk BlockCompressedOutputStream internals changed", ex);
+            }
+        } else {
+            bgzf = null;
+        }
         if (indexer != null && location == null) {
             throw new IllegalStateException("scantk: indexing VCF writer without a location source");
+        }
+    }
+
+    /** BGZF output: the stream and its internals (for addBlocks); null for plain VCF. */
+    private final htsjdk.samtools.util.BlockCompressedOutputStream bgzf;
+    private java.lang.reflect.Field bgzfAddress, bgzfPending;
+    private htsjdk.samtools.util.BinaryCodec bgzfCodec;
+    private boolean bgzfFlushed;
+
+    /** Whether the output is BGZF (workers may then compress their records themselves: addBlocks). */
+    public boolean isBgzf() {
+        return bgzf != null;
+    }
+
+    /**
+     * Whole BGZF blocks compressed on a worker (Bgzf), written as they are: n records at contig:start-stop,
+     * with virtual offsets `rel` relative to the first block (block offset << 16 | offset in block). The
+     * index gets each record's offset in the file, as add would give for the same bytes compressed here.
+     */
+    public void addBlocks(final String contig, final int n, final int[] start, final int[] stop, final long[] rel,
+                          final byte[] blocks, final int len) {
+        try {
+            if (!bgzfFlushed || bgzfPending.getInt(bgzf) != 0) {
+                bgzf.flush();   // the header's partial block (and anything else add wrote), so blocks start here
+                bgzfFlushed = true;
+            }
+            final long base = bgzfAddress.getLong(bgzf);
+            if (indexer != null) {
+                for (int i = 0; i < n; i++) {
+                    indexer.addFeature(new SimpleFeature(contig, start[i], stop[i]),
+                            ((base + (rel[i] >>> 16)) << 16) | (rel[i] & 0xffff));
+                }
+            }
+            bgzfCodec.writeBytes(blocks, 0, len);
+            bgzfAddress.setLong(bgzf, base + len);
+        } catch (final IOException ex) {
+            throw new htsjdk.samtools.util.RuntimeIOException("scantk: cannot write the VCF", ex);
+        } catch (final IllegalAccessException ex) {
+            throw new IllegalStateException("scantk: htsjdk BlockCompressedOutputStream internals changed", ex);
         }
     }
 

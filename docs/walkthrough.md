@@ -29,7 +29,7 @@ Panel samples are read from their CREVs.
 ```bash
 source ~/scan2.sh
 scantk preset activate hs37d5          # ref, dbsnp, eagle, chunks (trace=yes prints each command; --no-trace)
-W=/n/data1/hms/dbmi/park/jluquette/claude/scantk/scan2/runs/walkthrough_chr22_v4
+W=/n/data1/hms/dbmi/park/jluquette/claude/scantk/scan2/runs/walkthrough_chr22_v5
 C=/n/data1/hms/dbmi/park/jluquette/claude/scantk/scan2/data/lodato2015_chr22/hs37d5
 L=22:20000001-30000000
 R1=22:20000001-25000000
@@ -38,9 +38,12 @@ CELLS="4643_neuron1 4643_neuron2 4643_neuron3"
 mkdir -p $W && cd $W && mkdir -p bulk hc crev collate refine
 ```
 
-Below, `&` runs a command in the background and `wait` waits for all of them. `hc -@ 4` uses 4 threads;
-its default Java heap grows with the thread count (max(3 GB, 1 GB + 0.5 GB per thread)); give
-`--java-options -Xmx...` for unusually deep CRAMs.
+Below, `&` runs a command in the background and `wait` waits for all of them. `hc -@ 4` uses 4 threads.
+
+`scantk hc` runs without a JVM (build/scantk-hc-rs, built by `make` on Linux x86_64 with cargo; same
+output as the Java hc, which runs where it is not built or with `SCANTK_RUST_HC=0`). It needs about 0.5 GB
+of memory with one thread and about 3 GB with 32 on a whole chromosome; `--java-options` is accepted and
+ignored.
 
 ## 1. Bulks: hc, then pack --is-bulk
 

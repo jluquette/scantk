@@ -6,15 +6,6 @@
 #include "../crev/hfile_backend.h"
 #include "tools.h"
 
-void tool_err(const char *tool, const char *fmt, ...)
-{
-    va_list ap;
-    va_start(ap, fmt);
-    fprintf(stderr, "scantk %s: ", tool);
-    vfprintf(stderr, fmt, ap);
-    fputc('\n', stderr);
-    va_end(ap);
-}
 
 int main(int argc, char **argv)
 {

@@ -107,7 +107,7 @@ struct Sample { path: String, role: &'static str, name: String, donor: String, k
                 /// the sample's reads: for htslib (with ##idx##) and for scantk combine; the --cells-file/--bulks-file
                 /// override, if any (None: the CREV's reads.cram)
                 reads_hts: String, reads_url: String, reads_override: Option<String>,
-                /// the scheme of the CREV the reads come from (K, W0, W; "file" for a CRAM or BAM path)
+                /// the scheme of the CREV the reads come from (K, W0, W, I; "file" for a CRAM or BAM path)
                 reads_scheme: String,
                 /// contigs with a depth track (depth/CHROM.u16.gz, made by crev make and pack); None: no tracks
                 depth: Option<HashSet<String>> }
@@ -616,17 +616,29 @@ pub fn run(o: &Opts) -> R<()> {
 
     let (specs, warnings) = assign_roles(o)?;
     for w in &warnings { eprintln!("scantk collate: WARNING: {}", w); }
-    let mut samples: Vec<Sample> = par_map(specs.len(), o.threads, |i| open_sample(&specs[i].0, specs[i].1, &specs[i].2)).into_iter().collect::<R<_>>()?;
+    let samples: Vec<Sample> = par_map(specs.len(), o.threads, |i| open_sample(&specs[i].0, specs[i].1, &specs[i].2)).into_iter().collect::<R<_>>()?;
     // panel samples (other donors'): only counted at the run's catalog sites: they add no catalog allele, are not in the
     // sharing test, the cells' counts or the 1-read filter, never assemble in combine, and are not in the SNV QUAL gate
     let panel: Vec<String> = samples.iter().filter(|s| s.role == "panel").map(|s| s.name.clone()).collect();
-    // the run's own samples (bulk, cells) are read losslessly: their CRAM or BAM, or a K CREV; W and W0 CREVs
-    // (binned base qualities, the long-term copy) are only for panel samples
-    for s in samples.iter_mut() {
-        if s.role != "panel" && s.reads_scheme != "file" && s.reads_scheme != "K" {
+    // the run's own samples (bulk, cells) are read losslessly: their CRAM or BAM, or a K CREV. Panel samples (other
+    // donors') are read from their CREV's I reads (scheme I, made by scantk hcpileup: the reads the hc found
+    // informative, binned base qualities); a panel CREV with other reads is refused unless its reads are given
+    // explicitly (--sample CREV,READS), which is then on purpose (docs/notes/ireads-plan.md, stage D)
+    for s in samples.iter() {
+        let src = s.reads_override.as_deref().unwrap_or(&s.path);
+        if s.role == "panel" {
+            if s.reads_override.is_none() && s.reads_scheme != "I" {
+                return Err(format!("{}: panel sample {} (donor {}) has {} reads, not the I reads a panel sample is read from: \
+                    make its CREV with scantk hcpileup, or give its reads with --sample CREV,READS", src, s.name, s.donor,
+                    if s.reads_scheme == "K" { "lossless (K)".to_string() } else { format!("scheme-{}", s.reads_scheme) }));
+            }
+        } else if s.reads_scheme == "I" {
+            return Err(format!("{}: the reads of {} {} (donor {}, the run's) are its I reads (scantk hcpileup keeps only the \
+                reads the hc found informative), which only panel samples (other donors') may use: give its CRAM or BAM, \
+                --sample CREV,READS", src, s.role, s.name, s.donor));
+        } else if s.reads_scheme != "file" && s.reads_scheme != "K" {
             return Err(format!("{}: the reads of {} {} (donor {}, the run's) are in a {} CREV (binned base qualities), which only \
-                panel samples (other donors') may use: give its CRAM or BAM, --sample CREV,READS",
-                s.reads_override.as_deref().unwrap_or(&s.path), s.role, s.name, s.donor, s.reads_scheme));
+                panel samples (other donors') may use: give its CRAM or BAM, --sample CREV,READS", src, s.role, s.name, s.donor, s.reads_scheme));
         }
     }
     // every sample's GVCF must cover the region (a GVCF made for part of a chromosome may not)

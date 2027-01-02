@@ -35,9 +35,14 @@ B=$DATA/SCMDA_NA12878_C1.bam
 samtools index two.bam
 
 L=(-L 22b:25300001-25325000 -L 22:25300001-25325000)
+# The default hc (Rust where built) runs the non-random solo and both runs. Random downsampling
+# (-Dscantk.downsampling=random) and --per-contig-random-state false exist only in the Java hc, so those
+# runs use it (SCANTK_RUST_HC=0).
 run() {
-    local o=$1 mode=$2; shift 2
-    "$ROOT/bin/scantk" hc --java-options "-Xmx1g -XX:ParallelGCThreads=1 -Dscantk.downsampling=$mode" -R ref.fa -I two.bam \
+    local o=$1 mode=$2 jo="-Xmx1g -XX:ParallelGCThreads=1" java=; shift 2
+    [ "$mode" = random ] && jo="$jo -Dscantk.downsampling=random" && java=1
+    case " $* " in *" --per-contig-random-state false "*) java=1 ;; esac
+    SCANTK_RUST_HC=${java:+0} "$ROOT/bin/scantk" hc --java-options "$jo" -R ref.fa -I two.bam \
         --dont-use-soft-clipped-bases --minimum-mapping-quality 1 --call-mmq 60 --min-base-quality-score 10 \
         --emit-ref-confidence BP_RESOLUTION --max-reads-per-alignment-start 2 "$@" -O "$o.g.vcf.gz" > "$o.log" 2>&1 \
         || { tail -20 "$o.log" >&2; echo "per-contig-random: scantk hc failed ($o)" >&2; exit 1; }
