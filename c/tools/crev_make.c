@@ -386,8 +386,17 @@ int crev_build(const crev_build_t *o)
     }
     if (crev_zip_close(z) < 0) { tool_err(T, "cannot finish %s: %s", tmp_out.s, strerror(errno)); goto done; }
     if (rename(tmp_out.s, out) < 0) { tool_err(T, "cannot rename %s to %s: %s", tmp_out.s, out, strerror(errno)); goto done; }
-    fprintf(stderr, "%s: %s: scheme %s, kept %lld of %lld reads, %lld more as ghosts\n",
-            T, out, scheme_name[sch], n[N_KEPT], n[N_INPUT], n[N_GHOST]);
+    {   /* what was dropped, largest reasons as in the manifest; zero counts left out */
+        static const int why[] = {N_DUP, N_MAPQ0, N_UNMAPPED, N_SECONDARY, N_QCFAIL};
+        static const char *wname[] = {"duplicates", "MAPQ 0", "unmapped", "secondary", "QC-fail"};
+        kstring_t d = {0, 0, NULL};
+        for (int k = 0; k < 5; k++)
+            if (n[why[k]] > 0) ksprintf(&d, "%s%lld %s", d.l ? ", " : "", n[why[k]], wname[k]);
+        double pc = n[N_INPUT] > 0 ? 100.0 / n[N_INPUT] : 0.0;
+        fprintf(stderr, "%s: %s: scheme %s, kept %lld of %lld reads (%.1f%%), %lld more as ghosts; dropped %s\n",
+                T, out, scheme_name[sch], n[N_KEPT], n[N_INPUT], pc * n[N_KEPT], n[N_GHOST], d.l ? d.s : "none");
+        free(d.s);
+    }
     ret = 0;
 
  done:

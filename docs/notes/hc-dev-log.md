@@ -2905,3 +2905,9 @@ region assembly (AssemblyRegionIterator's read cache) is a separate later step.
   on the check's five sites, printed with sprintf("%a"), column by column. Other platforms print their
   values and fail. Consequence: on Linux, scantk's mutation-model p-values can differ from r-scan2's (and
   classic SCAN2's) in the last bits, because those compute their nodes at load time.
+- 2027-01-01 (cont.): progress display for the Rust hc (per-thread bars on a terminal; per-unit lines
+  otherwise, units without an active region only counted; Joe's message was cut off after "blocks with no
+  non-ref evidence", read as "are not listed"). bin/scantk's own messages are tagged and colored on a
+  terminal: [scantk trace], [scantk preset: NAME], [scantk hc] (NO_COLOR turns color off). The Rust hc no
+  longer needs the jar or GATK to be found (those checks moved to the JVM path). crev make / pack's
+  summary line gives the kept percentage and what was dropped.

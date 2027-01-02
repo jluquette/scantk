@@ -141,7 +141,7 @@ bash s1.sh 2> s1.err || { cat s1.err; fail "hook session"; }
 [ "$(cat pack.args)" = "pack -T $R -g g.vcf.gz -o c.crev c.bam " ] || fail "pack: $(cat pack.args)"
 [ "$(cat crevmake.args)" = "crev make --reference my.fa -o c.crev c.bam " ] || fail "crev make: $(cat crevmake.args)"
 [ "$(cat hc_off.args)" = "hc -I x.bam -O y.g.vcf.gz " ] || fail "after deactivate: $(cat hc_off.args)"
-grep -q "scantk: preset t1: -R $R --dbsnp" s1.err || fail "no stderr line saying what the preset added"
+grep -qF "[scantk preset: t1] -R $R --dbsnp" s1.err || fail "no stderr line saying what the preset added"
 grep -q "scantk: preset t1 deactivated" s1.err || fail "no deactivate message"
 
 # edited after activation: warn, keep the snapshot; a changed file: refuse; one-off SCANTK_PRESET=NAME

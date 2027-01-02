@@ -27,6 +27,7 @@ mod hcmain;
 mod settings;
 mod jvm_math;
 mod ireads;
+mod progress;
 
 extern "C" {
     fn sk_reads_open(path: *const c_char, refp: *const c_char, threads: c_int) -> *mut c_void;

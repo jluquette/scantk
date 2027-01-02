@@ -1329,6 +1329,7 @@ pub(crate) fn drive_unit(s: &mut Source, contig: &str, u: &Unit, next: Option<&U
         }
         add_head(&mut o);
         o.stats.regions += 1;
+        crate::progress::region(e, active);
         let ir = s.iread_hi.is_some();
         if ir && active { crate::ireads::begin(); }
         let text = if active {

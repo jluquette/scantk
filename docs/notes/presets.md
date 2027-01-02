@@ -65,7 +65,7 @@ a user-wide default (one switch affects every shell).
    reference fingerprint (and preset name/SHA); tools combining inputs (pack -b, collate region, gather,
    refine) refuse different fingerprints and warn on different presets with the same reference.
 
-Every command a preset fills prints what it added on stderr (`scantk: preset NAME: -R ... --dbsnp ...`), so
+Every command a preset fills prints what it added on stderr (`[scantk preset: NAME] -R ... --dbsnp ...`, the tag in color on a terminal), so
 job logs record it.
 
 ## Where keys go (bin/scantk)

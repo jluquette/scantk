@@ -21,7 +21,7 @@
 #   scantk gatk TOOL ARGS...        any GATK tool, reading crev: inputs too
 #   scantk preset add|list|show|rm|activate|deactivate|init ...  resource presets (scantk preset help)
 #   any command --no-preset         ignore the active preset
-#   any command --trace             print every command scantk runs for it ("scantk trace: ..." on stderr);
+#   any command --trace             print every command scantk runs for it ("[scantk trace] ..." on stderr);
 #                                   --no-trace: not even if the active preset says trace=yes
 #   scantk version
 #   scantk help
@@ -50,7 +50,20 @@ HC_JAR=${SCANTK_HC_JAR:-$ROOT/build/scantk-hc.jar}
 die() { echo "scantk: $*" >&2; exit 2; }
 # --trace (SCANTK_TRACE, inherited by every command scantk runs): print commands before running them
 q() { local a o=; for a in "$@"; do [ "$a" = "$ROOT/bin/scantk" ] && a=scantk; if [[ $a =~ ^[A-Za-z0-9_./=:,+@%^-]+$ ]]; then o+=" $a"; else o+=" '${a//\'/\'\\\'\'}'"; fi; done; printf '%s' "${o# }"; }
-trace() { [ -z "${SCANTK_TRACE:-}" ] || echo "scantk trace: $*" >&2; }
+# note TAG MSG...: scantk's own messages on stderr, set apart from the tools' output: "[TAG] MSG", the tag
+# in color when stderr is a terminal (NO_COLOR set: no color). Tags: scantk trace (the commands run),
+# scantk preset: NAME (what a preset added), scantk hc (defaults added).
+note() {
+    local tag=$1; shift
+    if [ -t 2 ] && [ -z "${NO_COLOR:-}" ]; then
+        local c='36'   # cyan: presets and defaults
+        case $tag in "scantk trace") c='2;35' ;; esac   # dim magenta: trace
+        printf '\033[%sm[%s]\033[0m %s\n' "$c" "$tag" "$*" >&2
+    else
+        printf '[%s] %s\n' "$tag" "$*" >&2
+    fi
+}
+trace() { [ -z "${SCANTK_TRACE:-}" ] || note "scantk trace" "$*"; }
 
 find_gatk_jar() {
     if [ -n "${SCANTK_GATK_JAR:-}" ]; then
@@ -112,9 +125,6 @@ run_java() {  # run_java <main class> <tool> args...
     fi
     user_opts="$gc_opts$user_opts"
     set -- "$tool" ${args[@]+"${args[@]}"}
-    [ -f "$HC_JAR" ] || die "$HC_JAR not built: run 'make' in $ROOT"
-    local gj; gj=$(find_gatk_jar)
-    local opens; opens=$(add_opens "$gj")
     # scantk's native PairHMM, if built (make); without it GATK's own is used.
     local native=""
     for f in "$ROOT/build/libscantkhc.dylib" "$ROOT/build/libscantkhc.so"; do
@@ -141,6 +151,10 @@ run_java() {  # run_java <main class> <tool> args...
         trace "scantk-hc-rs hc $(q "$@")"
         exec "$ROOT/build/scantk-hc-rs" hc "$@"
     fi
+    # the JVM path only (the Rust hc needs neither the jar nor GATK)
+    [ -f "$HC_JAR" ] || die "$HC_JAR not built: run 'make' in $ROOT"
+    local gj; gj=$(find_gatk_jar)
+    local opens; opens=$(add_opens "$gj")
     trace "java [JVM options${user_opts:+:$user_opts}; class path: $(q "$HC_JAR") + $(q "$gj")] $main $(q "$@")"
     local launch=("${JAVA:-java}")
     if [ "${SCANTK_RUST_READS:-}" = 1 ] && [ "$tool" = ScantkHC ]; then
@@ -215,7 +229,7 @@ hc_main() {
         case $erc in BP_RESOLUTION|NONE) defs+=(--call-mmq 60) ;; esac
     fi
     if [ ${#defs[@]} -gt 0 ]; then
-        echo "scantk hc: defaults added: ${defs[*]}" >&2
+        note "scantk hc" "defaults added: ${defs[*]}"
         args+=("${defs[@]}")
     fi
     if [ ${#bulks[@]} -eq 0 ]; then
@@ -312,8 +326,8 @@ preset_opts() {
         for a in "$@"; do for n in "${ns[@]}"; do case $a in "$n"|"$n"=*) given=1 ;; esac; done; done
         [ -n "$given" ] || PRESET_OPTS+=("${ns[0]}" "$val")
     done
-    if [ ${#PRESET_OPTS[@]} -gt 0 ]; then echo "scantk: preset $SCANTK_PRESET: ${PRESET_OPTS[*]}" >&2
-    else echo "scantk: preset $SCANTK_PRESET: nothing added (the command line sets it all)" >&2; fi
+    if [ ${#PRESET_OPTS[@]} -gt 0 ]; then note "scantk preset: $SCANTK_PRESET" "${PRESET_OPTS[*]}"
+    else note "scantk preset: $SCANTK_PRESET" "nothing added (the command line sets it all)"; fi
 }
 preset_echo() {  # tests only (SCANTK_PRESET_ECHO=1): print the final arguments instead of running
     [ -z "${SCANTK_PRESET_ECHO:-}" ] || { [ -z "${SCANTK_TRACE:-}" ] || echo "scantk: [trace on]" >&2; printf '%s\n' "$@"; exit 0; }

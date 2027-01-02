@@ -155,6 +155,7 @@ pub fn assemble(reads: &[Read], refb: &[u8], p: &Params, tr: &mut Trace) -> Resu
     let ref_hap_len = refb.len() as u32;   // the reference haplotype's cigar is <len>M
     let mut out: Vec<Hap> = Vec::new();
     let mut any = false;
+    let mut capped = false;
     for r in &results {
         let Status::Variation(g) = r else { continue };
         let (Some(src), Some(sink)) = (g.ref_source(), g.ref_sink()) else {
@@ -166,6 +167,7 @@ pub fn assemble(reads: &[Read], refb: &[u8], p: &Params, tr: &mut Trace) -> Resu
         let t0 = Instant::now();
         let (gs, best) = kbest::find_best(g, src, sink, p.max_haplotypes_per_graph, &|x| p.log10(x))?;
         add_time(5, t0);
+        if best.len() >= p.max_haplotypes_per_graph { capped = true; }
         let t0 = Instant::now();
         for kb in &best {
             let bases = kb.bases(&gs).clone();
@@ -190,6 +192,7 @@ pub fn assemble(reads: &[Read], refb: &[u8], p: &Params, tr: &mut Trace) -> Resu
             any = true;
         }
     }
+    if capped { crate::progress::capped(); }
     if !any {
         return Ok(vec![Hap { bases: refb.to_vec(), is_ref: true, cigar: vec![(b'M', ref_hap_len)], score: f64::NAN, kmer: 0 }]);
     }

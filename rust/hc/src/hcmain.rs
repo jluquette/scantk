@@ -485,6 +485,7 @@ pub fn hc_mode(a: &[String]) -> ! {
         }
     };
     let t1 = std::time::Instant::now();
+    crate::progress::start(&if many { format!("{} (MAPQ {}+)", outp, opts.call_mmq) } else { outp.clone() }, positions, threads);
     let mut total = DriveStats::default();
     let mut nu_all = 0;
     let mut forced_reader = alleles.as_ref().map(|p| crate::dbsnp::Forced::open(p).unwrap_or_else(|e| die(&e)));
@@ -498,6 +499,9 @@ pub fn hc_mode(a: &[String]) -> ! {
         let units = if threads > 1 || unit_size > 0 { make_units(civs, threads, unit_size, padding, unit_random.as_mut()) } else { vec![Unit::new(0, lo, lo, civs, padding)] };
         let nu = units.len();
         nu_all += nu;
+        crate::progress::contig(contig, nu);
+        // a unit's span for progress: from its start to the next unit's
+        let uspan = |i: usize| (units[i].a.max(lo), units.get(i + 1).map_or(hi, |n| n.a - 1));
         let add = |t: &mut DriveStats, o: &DriveStats| { t.regions += o.regions; t.active += o.active; t.lines += o.lines; };
         if threads == 1 && nu == 1 {
             // one unit: its text straight to the writer
@@ -512,7 +516,10 @@ pub fn hc_mode(a: &[String]) -> ! {
                     fresh = false;
                 }
             };
+            crate::progress::worker(0);
+            crate::progress::unit_start(0, lo, hi);
             let mut o = drive_unit(unsafe { &mut *sp }, contig, &units[0], None, &forced, Some(&mut f)).unwrap_or_else(|e| die(&e));
+            crate::progress::unit_done();
             let g = gz.finish().unwrap_or_else(|e| die(&e));
             ix.feed(w, contig, g, fresh).unwrap_or_else(|e| die(&format!("writing {}: {}", outp, e)));
             rs_close(sp);
@@ -539,6 +546,7 @@ pub fn hc_mode(a: &[String]) -> ! {
             for _ in 0..threads.min(nu) {
                 sc.spawn(|| {
                     let me = wid.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    crate::progress::worker(me);
                     unsafe { sk_set_ftz() };
                     let sp = open_source(&reads, &refp, &r, dbsnp.as_deref(), alleles.as_deref(), iout.is_some()).unwrap_or_else(|e| die(&e));
                     let s = unsafe { &mut *sp };
@@ -555,8 +563,11 @@ pub fn hc_mode(a: &[String]) -> ! {
                         let mut gz = Gz::default();
                         let mut gerr: Option<String> = None;
                         let mut f = |t: &str| if let Err(e) = gz.push(t) { gerr.get_or_insert(e); };
+                        let (pa, pb) = uspan(i);
+                        crate::progress::unit_start(i, pa, pb);
                         let res = drive_unit(s, contig, &units[i], units.get(i + 1), &forced, Some(&mut f))
                             .and_then(|o| match gerr.take() { Some(e) => Err(e), None => gz.finish().map(|b| (o, b)) });
+                        crate::progress::unit_done();
                         let failed = res.is_err();
                         if let Ok((o, b)) = &res { held.fetch_add(unit_bytes(o, b), std::sync::atomic::Ordering::SeqCst); }
                         if utimes.is_some() { times.lock().unwrap().push((i, me, opened, u0 - w0, u0, t0.elapsed().as_secs_f64())); }
@@ -605,6 +616,7 @@ pub fn hc_mode(a: &[String]) -> ! {
     }
     let names: Vec<&str> = contigs.iter().map(|c| c.0.as_str()).collect();
     let label = if many { format!("{} (MAPQ {}+: {})", names.join(","), opts.call_mmq, outp) } else { names.join(",") };
+    crate::progress::stop();
     finish(w, ix, &outp, &label, nu_all, total, t0, t1, positions);
     }
     std::process::exit(0)

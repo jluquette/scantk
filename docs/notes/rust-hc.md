@@ -1064,3 +1064,16 @@ Against the lean JVM hc at 8 threads (613.3 CPU s): 79%. 32 threads cost 11% mor
 - Local CI on rust-hc after these: make all, _test, crev, preset, e2e (8 comparisons identical),
   per_contig_random, hc_sites, pack_read_span, units pass; libscantk-check pending (dev log). The
   walkthrough's 4643_neuron1 10 Mb hc (CRAM, --bulk) through the dictionary check: identical to before.
+
+### Progress display (2027-01-01, Joe)
+
+- Not GATK's progress meter (Joe). rust/hc/src/progress.rs, stderr only. On a terminal: a block redrawn
+  every 0.25 s: an overall line (bar, %, units done, elapsed, time left, threads, CPU s, regions at the
+  haplotype cap) and one line per worker thread (its unit's span, bar, %, time on the unit, active
+  regions, regions at the haplotype cap), so a unit that stalls stands out. Otherwise: one line per
+  finished unit that had an active region (thread, span, seconds, regions, active, at the cap); units
+  without non-reference evidence are only counted, in a status line each minute.
+- "At the haplotype cap": an active region where kbest returned --max-num-haplotypes-in-population paths
+  for some graph (counted once per region).
+- Workers keep their slot in a thread-local (no shared lock per region). PTA 10 Mb at -@4: records and I
+  reads identical to the JVM's; CPU 131.3 s (130.0 before).
