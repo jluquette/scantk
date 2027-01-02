@@ -573,7 +573,8 @@ fn text_lines(path: &str, header_only: bool) -> R<Vec<String>> {
     Ok(out)
 }
 
-pub fn stage6_from(c: &crate::combine::Combine, dir: &str) -> R<(String, Counts)> {
+/// `over`: the Rust stage 4's overrides per cell (None: Java's, from the dump).
+pub fn stage6_from(c: &crate::combine::Combine, dir: &str, over: Option<&[BTreeMap<i64, String>]>) -> R<(String, Counts)> {
     use std::collections::BTreeSet;
     let rd = |n: &str| std::fs::read_to_string(format!("{}/stage5.{}", dir, n)).map_err(|e| format!("{}/stage5.{}: {}", dir, n, e));
     // union / dropped positions and indel intervals, as Java left them after stage 5
@@ -605,10 +606,15 @@ pub fn stage6_from(c: &crate::combine::Combine, dir: &str) -> R<(String, Counts)
         let mut a = args.clone();
         a.contig = 0x4000_0000 + contigs.iter().position(|x| *x == w.contig).unwrap() as i32;
         let mut cells: Vec<CellRecs> = Vec::new();
-        for cell in &c.cells {
+        for (ci, cell) in c.cells.iter().enumerate() {
             let recs = GvcfStream::open(&cell.gvcf, &w.contig, w.start, w.end)?;
             let mut patch = BTreeMap::new();
-            for l in rd(&format!("override.{}.vcf", cell.sample))?.lines().filter(|l| !l.starts_with('#')) {
+            let java;
+            let lines: Vec<&str> = match over {
+                Some(o) => o[ci].values().map(|x| x.as_str()).collect(),
+                None => { java = rd(&format!("override.{}.vcf", cell.sample))?; java.lines().filter(|l| !l.starts_with('#')).collect() }
+            };
+            for l in lines {
                 let g = GRec::parse(l)?;
                 if l.split('\t').next() == Some(w.contig.as_str()) { patch.insert(g.start, Rc::new(g)); }
             }

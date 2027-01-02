@@ -106,3 +106,21 @@ are not ported: they stay runnable through Java combine until Java is removed.
   geno::calculate_genotypes_opt (samples without likelihoods) and annot::genotype_counts (shared by
   ExcessHet and the new InbreedingCoeff); make test and make e2e pass. To do with step 4: stage 5 and
   stage 6 need separate GenotypingEngine deletion memory (geno::upstream_save/restore).
+- 2027-01-02: step 3 done: rust/hc/src/combine4.rs, stage 4 (shared rescoring) as decodeOnce runs it. 3a: Java
+  dumps stage5.haps.tsv (each shared region's recorded pooled haplotypes) and stage4.random.tsv. 3b: the
+  rescoring regions (band-pass profile, every position active), the pooled read stream (every sample's
+  reads merged in htsjdk's coordinate order, HC filters at --mmq, one positional downsampler), finalizeRegion,
+  the participants screen, and the assembly with per-sample edge counts and ScantkBranchPrune (asm/rt.rs
+  branch_prune; settings from SCANTK_PRUNE*) at --max-haplotypes per graph: every recorded region equals
+  Java's (2,232 and 2,207 regions; bases, cigar, score bits, kmer). 3c: each lacking cell through the Rust hc
+  flow (source.rs score_region: callRegion with the recorded haplotypes replayed, the union as given
+  alleles, dbSNP, the MAPQ >= 1 pass; BP_RESOLUTION as Java's rescoring engine), each cell with its own
+  upstream-deletion state: every override record's text equals Java's (2,912 and 3,112). Stage 6 on the Rust
+  overrides (and Java's stage 5): combine.vcf equals Java's on both regions (checker: SAME, 0 other
+  differences). Found: combine downsamples in scantk's non-random mode (read-name hash), so GATK's random
+  state does not matter in stage 4; hc's SCANTK_HC_NHAP INFO key is off in combine (geno::set_nhap).
+  Known, not modelled: ReadTape's catch-up drops a cell's not-yet-read reads ending below the tape floor
+  before its downsampler sees them; that could change downsampling only where reads of one start span more
+  than ~2 kb. CPU (one thread, wall = CPU): assembly 7.5 / 8.8 s (Java 12.0 / 13.4), scoring 14.2 / 24.6 s
+  (Java 7.2 / 9.0): the Rust scoring decodes each cell's reads again and sets up an engine per cell; step 5
+  decodes once. make test and make e2e pass.

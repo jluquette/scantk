@@ -1440,6 +1440,11 @@ pub fn gls_impl(ints: &[i32], bytes: &[u8], out: &mut Vec<i32>,
 }
 
 /// 4g (ii): the upstream-deletion state (GenotypingEngine.upstreamDeletionsLoc), to run a region twice.
+thread_local! {
+    /// scantk hc's SCANTK_HC_NHAP INFO key on variant records (combine's engines do not add it)
+    static NHAP: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+pub fn set_nhap(on: bool) { NHAP.with(|x| x.set(on)); }
 pub fn upstream_save() -> (i32, Vec<(i64, i64)>) { UPSTREAM_DELS.with(|u| u.borrow().clone()) }
 pub fn upstream_restore(v: (i32, Vec<(i64, i64)>)) { UPSTREAM_DELS.with(|u| *u.borrow_mut() = v); }
 /// 4g (ii): the text gls_impl built for the last region (region mode), taken.
@@ -1485,7 +1490,7 @@ fn region_lines(x: &RecCtx, rb: &[i32], pcalls: &[PhaseCall], vrecs: &[VRec], ph
                     info.push(("MLEAC".into(), int_list(&v.mleac)));
                     info.push(("MLEAF".into(), v.mleaf.iter().map(|&f| fmt_double(f)).collect::<Vec<_>>().join(",")));
                 }
-                if pc.alleles.iter().skip(1).any(|a| a != NON_REF) {
+                if pc.alleles.iter().skip(1).any(|a| a != NON_REF) && NHAP.with(|x| x.get()) {
                     info.push(("SCANTK_HC_NHAP".into(), nh.saturating_sub(1).to_string()));
                 }
                 let mut gts = Vec::with_capacity(v.gts.len());

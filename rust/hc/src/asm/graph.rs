@@ -17,16 +17,25 @@ pub struct EdgeData {
     /// MultiSampleEdge: the pruning multiplicity (its one-slot queue) and the current sample's count.
     pub prune: i32,
     pub cur: i32,
+    /// SCANTK (ScantkBranchPrune only): reads per sample (sample id, count), in first-recorded order; empty
+    /// is Java's null map (counts are recorded only when positive)
+    pub ps: Vec<(u32, i32)>,
 }
 
 impl EdgeData {
     /// MultiSampleEdge(isRef, multiplicity, 1) / BaseEdge(isRef, multiplicity)
-    pub fn new(is_ref: bool, mult: i32) -> EdgeData { EdgeData { src: 0, tgt: 0, mult, is_ref, prune: mult, cur: mult } }
+    pub fn new(is_ref: bool, mult: i32) -> EdgeData { EdgeData { src: 0, tgt: 0, mult, is_ref, prune: mult, cur: mult, ps: Vec::new() } }
     /// copy(): a new edge with the same multiplicity and ref flag (MultiSampleEdge: queue reset)
     pub fn copy(&self) -> EdgeData { EdgeData::new(self.is_ref, self.mult) }
     pub fn inc(&mut self, n: i32) { self.mult += n; self.cur += n; }
     /// flushSingleSampleMultiplicity with one pruning sample
     pub fn flush(&mut self) { self.prune = self.prune.max(self.cur); self.cur = 0; }
+    /// SCANTK: MultiSampleEdge.scantkRecordSample (before the flush)
+    pub fn record_sample(&mut self, sample: u32) {
+        if self.cur > 0 {
+            match self.ps.iter_mut().find(|x| x.0 == sample) { Some(x) => x.1 += self.cur, None => self.ps.push((sample, self.cur)) }
+        }
+    }
 }
 
 #[derive(Clone)]

@@ -43,11 +43,13 @@ pub fn ref_has_non_unique_kmers(refb: &[u8], k: usize) -> bool {
 impl RtGraph {
     /// Builds the graph from the pending sequences, grouped by sample in first-seen order (the reference
     /// is its own sample, first): buildGraphIfNecessary.
-    pub fn build(k: usize, samples: &[Vec<SeqForKmers>], min_matching_dangling: i32) -> Result<RtGraph, String> {
+    /// `samples`: (sample id, sequences), the reference first with id u32::MAX; `track`: record per-sample
+    /// counts on the edges (ScantkBranchPrune; never for the reference's anonymous sample).
+    pub fn build(k: usize, samples: &[(u32, Vec<SeqForKmers>)], min_matching_dangling: i32, track: bool) -> Result<RtGraph, String> {
         let t0 = std::time::Instant::now();
         let mut non_unique: HashSet<Vec<u8>> = HashSet::default();
         let (mut all, mut dup) = (HashSet::default(), Vec::new());
-        for s in samples.iter().flatten() {
+        for s in samples.iter().flat_map(|x| x.1.iter()) {
             dup.clear();
             non_unique_kmers(s, k, &mut all, &mut dup);
             for &km in &dup { if !non_unique.contains(km) { non_unique.insert(km.to_vec()); } }
@@ -55,9 +57,14 @@ impl RtGraph {
         super::add_time(11, t0);
         let mut rt = RtGraph { g: Graph::new(k), k, kmer_map: HashMap::default(), non_unique, ref_source: None,
                                min_matching_dangling };
-        for sample in samples {
+        for (id, sample) in samples {
             for s in sample { rt.thread(s)?; }
-            for e in rt.g.edges() { rt.g.ed_mut(e).flush(); }
+            let rec = track && *id != u32::MAX;
+            for e in rt.g.edges() {
+                let d = rt.g.ed_mut(e);
+                if rec { d.record_sample(*id); }
+                d.flush();
+            }
         }
         Ok(rt)
     }
@@ -147,6 +154,77 @@ impl RtGraph {
     /// ChainPruner.pruneLowWeightChains with LowWeightChainPruner(pruneFactor), then the read-threading
     /// graph's removeSingletonOrphanVertices (in and out degree 0).
     pub fn prune_low_weight_chains(&mut self, prune_factor: i32) {
+        let chains = self.chains();
+        let g = &self.g;
+        let rm: Vec<E> = chains.iter()
+            .filter(|c| c.iter().all(|&e| g.ed(e).prune < prune_factor && !g.ed(e).is_ref))
+            .flatten().copied().collect();
+        self.remove_chains(&rm);
+    }
+
+    /// removeAllEdges, then removeSingletonOrphanVertices (in and out degree 0)
+    fn remove_chains(&mut self, rm: &[E]) {
+        self.g.remove_edges(rm);
+        let orphans: Vec<V> = self.g.vertices().into_iter().filter(|&v| self.g.in_degree(v) == 0 && self.g.out_degree(v) == 0).collect();
+        for v in orphans { self.remove_vertex(v); }
+    }
+
+    /// SCANTK: ScantkBranchPrune.apply (after the chain pruning): non-reference chains whose per-sample support
+    /// looks like noise. Returns (chains with per-sample data, chains pruned).
+    pub fn branch_prune(&mut self, bp: &super::BranchPrune) -> (u64, u64) {
+        let chains = self.chains();
+        let g = &self.g;
+        // competitors: the other edges at a branch point, summed per sample (None: none has per-sample data)
+        let comp = |edges: &[E], me: E| -> Option<Vec<(u32, i32)>> {
+            let mut c: Option<Vec<(u32, i32)>> = None;
+            for &e in edges {
+                if e == me || g.ed(e).ps.is_empty() { continue; }
+                let c = c.get_or_insert_with(Vec::new);
+                for &(smp, n) in &g.ed(e).ps {
+                    match c.iter_mut().find(|x| x.0 == smp) { Some(x) => x.1 += n, None => c.push((smp, n)) }
+                }
+            }
+            c
+        };
+        let (mut seen, mut pruned) = (0u64, 0u64);
+        let mut rm: Vec<E> = Vec::new();
+        for chain in &chains {
+            let mut best: Vec<(u32, i32)> = Vec::new();
+            let mut usable = true;
+            for &e in chain {
+                let d = g.ed(e);
+                if d.is_ref || d.ps.is_empty() { usable = false; break; }
+                for &(smp, n) in &d.ps {
+                    match best.iter_mut().find(|x| x.0 == smp) { Some(x) => x.1 = x.1.max(n), None => best.push((smp, n)) }
+                }
+            }
+            if !usable || best.is_empty() { continue; }
+            seen += 1;
+            let total: i32 = best.iter().map(|x| x.1).sum();
+            let exempt = best.iter().any(|x| bp.exempt.contains(&x.0));
+            let scatter = bp.scatter && best.len() >= bp.min_samples && total == best.len() as i32 + 1;
+            let lonepair = bp.lonepair && best.len() == 1 && total == 2;
+            let lowvaf = bp.lowvaf && !exempt && !scatter && !lonepair && {
+                let (first, last) = (chain[0], chain[chain.len() - 1]);
+                match comp(&g.outs[g.src(first) as usize], first).or_else(|| comp(&g.ins[g.tgt(last) as usize], last)) {
+                    None => false,
+                    Some(c) => best.iter().all(|&(smp, a)| {
+                        let r = c.iter().find(|x| x.0 == smp).map_or(0, |x| x.1);
+                        !(a as f64 > bp.max_vaf * (a + r) as f64)
+                    }),
+                }
+            };
+            if !exempt && (scatter || lonepair || lowvaf) {
+                rm.extend_from_slice(chain);
+                pruned += 1;
+            }
+        }
+        self.remove_chains(&rm);
+        (seen, pruned)
+    }
+
+    /// ChainPruner.findAllChains
+    fn chains(&self) -> Vec<Vec<E>> {
         let g = &self.g;
         let mut starts: std::collections::VecDeque<V> = g.sources().into_iter().collect();
         let mut seen: HashSet<V> = starts.iter().copied().collect();
@@ -168,12 +246,7 @@ impl RtGraph {
                 if seen.insert(last) { starts.push_back(last); }
             }
         }
-        let rm: Vec<E> = chains.iter()
-            .filter(|c| c.iter().all(|&e| g.ed(e).prune < prune_factor && !g.ed(e).is_ref))
-            .flatten().copied().collect();
-        self.g.remove_edges(&rm);
-        let orphans: Vec<V> = self.g.vertices().into_iter().filter(|&v| self.g.in_degree(v) == 0 && self.g.out_degree(v) == 0).collect();
-        for v in orphans { self.remove_vertex(v); }
+        chains
     }
 
     /// removePathsNotConnectedToRef (BaseGraph's, through this graph's removeVertex)

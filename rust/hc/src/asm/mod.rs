@@ -27,6 +27,36 @@ pub fn times_string() -> String {
 use rt::{RtGraph, SeqForKmers};
 use sw::{Cig, Overhang, SwParams};
 
+/// SCANTK: ScantkBranchPrune's settings (SCANTK_PRUNE=1 and its other variables; sample ids as in Read.sample).
+#[derive(Clone)]
+pub struct BranchPrune {
+    pub exempt: Vec<u32>,
+    pub min_samples: usize,
+    pub scatter: bool,
+    pub lonepair: bool,
+    pub lowvaf: bool,
+    pub max_vaf: f64,
+}
+
+/// ScantkBranchPrune's totals: graphs, non-ref chains with per-sample data, chains pruned.
+pub static PRUNE_COUNTS: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+
+impl BranchPrune {
+    /// From the environment as ScantkBranchPrune reads it; None unless SCANTK_PRUNE=1. `id`: sample name -> id.
+    pub fn from_env(id: &dyn Fn(&str) -> Option<u32>) -> Result<Option<BranchPrune>, String> {
+        if std::env::var("SCANTK_PRUNE").ok().as_deref() != Some("1") { return Ok(None); }
+        let exempt = std::env::var("SCANTK_PRUNE_EXEMPT").unwrap_or_default().split(',').filter(|x| !x.is_empty())
+            .filter_map(|x| id(x)).collect();
+        let min_samples = match std::env::var("SCANTK_PRUNE_MIN_SAMPLES") { Ok(v) => v.parse().map_err(|_| "SCANTK_PRUNE_MIN_SAMPLES")?, Err(_) => 2 };
+        let rules = std::env::var("SCANTK_PRUNE_RULES").unwrap_or_else(|_| "scatter,lonepair,lowvaf".into());
+        let rules: Vec<&str> = rules.split(',').collect();
+        for r in &rules { if !["scatter", "lonepair", "lowvaf"].contains(r) { return Err(format!("SCANTK_PRUNE_RULES: unknown rule {}", r)); } }
+        let max_vaf = match std::env::var("SCANTK_PRUNE_MAX_VAF") { Ok(v) => v.parse().map_err(|_| "SCANTK_PRUNE_MAX_VAF")?, Err(_) => 0.10 };
+        Ok(Some(BranchPrune { exempt, min_samples, scatter: rules.contains(&"scatter"), lonepair: rules.contains(&"lonepair"),
+                              lowvaf: rules.contains(&"lowvaf"), max_vaf }))
+    }
+}
+
 pub struct Params {
     pub kmer_sizes: Vec<usize>,
     pub dont_increase_kmer_sizes: bool,
@@ -43,6 +73,7 @@ pub struct Params {
     pub dangling_sw: SwParams,
     pub hap_sw: SwParams,
     pub log10: Vec<f64>,   // Math.log10(i) for i < len, from the JVM
+    pub branch_prune: Option<BranchPrune>,
 }
 
 impl Params {
@@ -53,6 +84,7 @@ impl Params {
 
 pub struct Read<'a> { pub bases: &'a [u8], pub quals: &'a [u8], pub sample: u32 }
 
+#[derive(Clone)]
 pub struct Hap { pub bases: Vec<u8>, pub is_ref: bool, pub cigar: Cig, pub score: f64, pub kmer: i32 }
 
 /// Debug dumps (per kmer size and stage) for shadow checks.
@@ -88,20 +120,19 @@ fn create_graph(reads: &[Read], refb: &[u8], k: usize, allow_low_complexity: boo
             }
         }
     }
-    let groups: Vec<Vec<SeqForKmers>> = samples.into_iter().map(|x| x.1).collect();
     let t0 = Instant::now();
-    let mut g = RtGraph::build(k, &groups, p.min_matching_dangling)?;
+    let mut g = RtGraph::build(k, &samples, p.min_matching_dangling, p.branch_prune.is_some())?;
     add_time(0, t0);
     tr.add(k, "built", || g.g.dump(true));
     let t0 = Instant::now();
-    if p.prune_before_cycle_counting { g.prune_low_weight_chains(p.prune_factor); }
+    if p.prune_before_cycle_counting { g.prune_low_weight_chains(p.prune_factor); branch_prune(&mut g, p); }
     add_time(1, t0);
     let t0 = Instant::now();
     if g.g.has_cycles() { tr.add(k, "cycles", String::new); add_time(2, t0); return Ok(None); }
     if !allow_low_complexity && g.is_low_quality() { tr.add(k, "lowq", String::new); add_time(2, t0); return Ok(None); }
     add_time(2, t0);
     // getAssemblyResult
-    if !p.prune_before_cycle_counting { g.prune_low_weight_chains(p.prune_factor); }
+    if !p.prune_before_cycle_counting { g.prune_low_weight_chains(p.prune_factor); branch_prune(&mut g, p); }
     tr.add(k, "pruned", || g.g.dump(true));
     if p.recover_dangling {
         let t0 = Instant::now();
@@ -119,6 +150,14 @@ fn create_graph(reads: &[Read], refb: &[u8], k: usize, allow_low_complexity: boo
     tr.add(k, "clean", || sg.dump(false));
     if p.recover_all_dangling && g.g.has_cycles() { return Ok(None); }
     Ok(Some(if var { Status::Variation(sg) } else { Status::Reference }))
+}
+
+fn branch_prune(g: &mut RtGraph, p: &Params) {
+    let Some(bp) = &p.branch_prune else { return };
+    let (seen, pruned) = g.branch_prune(bp);
+    PRUNE_COUNTS[0].fetch_add(1, Relaxed);
+    PRUNE_COUNTS[1].fetch_add(seen, Relaxed);
+    PRUNE_COUNTS[2].fetch_add(pruned, Relaxed);
 }
 
 /// BaseGraph.getReferenceBytes(source, sink, true, true)
@@ -216,8 +255,17 @@ thread_local! {
 #[no_mangle]
 pub extern "C" fn rs_asm_init(ints: *const i32, n: i32, log10: *const f64, nlog: i32) -> i32 {
     let v = unsafe { std::slice::from_raw_parts(ints, n as usize) };
-    if v.len() < 20 || v.len() != 20 + v[19] as usize { return -1; }
-    crate::rec::record("asm", &[&crate::rec::i32s(v), &crate::rec::f64s(unsafe { std::slice::from_raw_parts(log10, nlog as usize) })]);
+    let l = unsafe { std::slice::from_raw_parts(log10, nlog as usize) };
+    let Some(p) = Params::from_ints(v, l) else { return -1 };
+    crate::rec::record("asm", &[&crate::rec::i32s(v), &crate::rec::f64s(l)]);
+    let _ = PARAMS.set(p);
+    0
+}
+
+impl Params {
+    /// rs_asm_init's ints and table (no branch pruning); None if the ints are malformed.
+    pub fn from_ints(v: &[i32], log10: &[f64]) -> Option<Params> {
+    if v.len() < 20 || v.len() != 20 + v[19] as usize { return None; }
     let mut ks: Vec<usize> = v[20..].iter().map(|&x| x as usize).collect();
     ks.sort();
     let p = Params {
@@ -235,10 +283,11 @@ pub extern "C" fn rs_asm_init(ints: *const i32, n: i32, log10: *const f64, nlog:
         prune_before_cycle_counting: v[10] != 0,
         dangling_sw: SwParams { w_match: v[11], w_mismatch: v[12], w_open: v[13], w_extend: v[14] },
         hap_sw: SwParams { w_match: v[15], w_mismatch: v[16], w_open: v[17], w_extend: v[18] },
-        log10: unsafe { std::slice::from_raw_parts(log10, nlog as usize) }.to_vec(),
+        log10: log10.to_vec(),
+        branch_prune: None,
     };
-    let _ = PARAMS.set(p);
-    0
+    Some(p)
+    }
 }
 
 fn put_i32(o: &mut Vec<u8>, x: i32) { o.extend_from_slice(&x.to_le_bytes()); }

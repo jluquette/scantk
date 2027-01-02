@@ -19,12 +19,13 @@ extern "C" {
     fn sk_reads_close(r: *mut c_void);
     fn sk_reads_ncontigs(r: *mut c_void) -> c_int;
     fn sk_reads_contig_len(r: *mut c_void, tid: c_int) -> i64;
+    fn sk_reads_tid(r: *mut c_void, name: *const c_char) -> c_int;
     fn sk_tbx_open(path: *const c_char) -> *mut c_void;
     fn sk_tbx_fetch(h: *mut c_void, contig: *const c_char, beg: i64, end: i64, out: *mut *const u8, len: *mut usize) -> c_int;
     fn sk_tbx_close(h: *mut c_void);
 }
 
-type R<T> = Result<T, String>;
+pub(crate) type R<T> = Result<T, String>;
 
 /// ScantkCombine's constants and collate's settings (--gatk-accuracy default).
 const INDEL_SUPPORT_WINDOW: i64 = 10;
@@ -227,10 +228,10 @@ fn gvcf_sample(path: &str) -> R<String> {
 }
 
 /// A reads file: its records over a region, each with the sample of its read group.
-struct Reads { h: *mut c_void, rg_sample: HashMap<Vec<u8>, String>, contig_len: Vec<i64> }
+pub(crate) struct Reads { h: *mut c_void, pub rg_sample: HashMap<Vec<u8>, String>, pub contig_len: Vec<i64> }
 
 impl Reads {
-    fn open(path: &str, reference: &str) -> R<Reads> {
+    pub fn open(path: &str, reference: &str) -> R<Reads> {
         let (p, r) = (cstr(path)?, cstr(reference)?);
         let h = unsafe { sk_reads_open(p.as_ptr(), r.as_ptr(), 1) };
         if h.is_null() { return Err(format!("{}: cannot open the reads", path)); }
@@ -249,6 +250,26 @@ impl Reads {
         let nc = unsafe { sk_reads_ncontigs(h) };
         let contig_len = (0..nc).map(|t| unsafe { sk_reads_contig_len(h, t) }).collect();
         Ok(Reads { h, rg_sample, contig_len })
+    }
+    /// The contig's index in the header.
+    pub fn tid(&self, contig: &str) -> Option<usize> {
+        let c = CString::new(contig).ok()?;
+        let t = unsafe { sk_reads_tid(self.h, c.as_ptr()) };
+        if t < 0 { None } else { Some(t as usize) }
+    }
+    /// Starts a query of contig:beg-end (1-based); records come from next().
+    pub fn query(&mut self, contig: &str, beg: i64, end: i64) -> R<()> {
+        let q = cstr(&format!("{{{}}}:{}-{}", contig, beg, end))?;
+        if unsafe { sk_reads_query(self.h, q.as_ptr()) } != 0 { return Err(format!("cannot query the reads at {}:{}-{}", contig, beg, end)); }
+        Ok(())
+    }
+    /// The query's next record (BAM-encoded, valid until the next call), None at its end.
+    pub fn next(&mut self) -> R<Option<&[u8]>> {
+        let (mut p, mut n) = (std::ptr::null(), 0usize);
+        let r = unsafe { sk_reads_next(self.h, &mut p, &mut n) };
+        if r == 0 { return Ok(None); }
+        if r < 0 { return Err("error reading the reads".into()); }
+        Ok(Some(unsafe { std::slice::from_raw_parts(p, n) }))
     }
     /// Calls f on each record overlapping contig:beg-end (1-based).
     fn each(&mut self, contig: &str, beg: i64, end: i64, mut f: impl FnMut(&Rec, Option<&str>)) -> R<()> {
@@ -273,7 +294,7 @@ impl Reads {
 impl Drop for Reads { fn drop(&mut self) { unsafe { sk_reads_close(self.h) } } }
 
 /// 1-based alignment end (htsjdk getAlignmentEnd: start + reference length - 1).
-fn align_end(r: &Rec) -> i64 {
+pub(crate) fn align_end(r: &Rec) -> i64 {
     let rl: i64 = r.cigar().filter(|&(op, _)| matches!(op, bam::M | bam::D | bam::N | bam::EQ | bam::X)).map(|(_, l)| l as i64).sum();
     r.start() + rl - 1
 }
@@ -619,8 +640,29 @@ pub fn combine_mode(a: &[String]) -> ! {
     c.stages123().unwrap_or_else(|e| die(e));
     c.dump("stage3").unwrap_or_else(|e| die(e));
     if let Ok(dir) = std::env::var("SCANTK_COMBINE_FROM") {
-        // step 2: stage 6 on Java's stage 1-5 results
-        let (text, n) = crate::combine6::stage6_from(&c, &dir).unwrap_or_else(|e| die(e));
+        // step 3b: the shared rescoring's pooled assemblies, checked against Java's recorded haplotypes
+        let t0 = std::time::Instant::now();
+        let e = crate::combine4::Engine::new(&c).unwrap_or_else(|e| die(e));
+        let (shared, st) = crate::combine4::assemble_all(&c, &e).unwrap_or_else(|e| die(e));
+        let pc: Vec<u64> = crate::asm::PRUNE_COUNTS.iter().map(|x| x.load(std::sync::atomic::Ordering::Relaxed)).collect();
+        eprintln!("scantk-hc-rs combine: stage 4 assembly: {} regions, {} shared, {} recorded, {} haplotypes; merge ties {}, \
+                   downsampled away {}; branch prune: graphs {}, chains {}, pruned {}; {:.1} s",
+                  st.regions, st.shared, st.recorded, st.haps, st.ties, st.discarded, pc[0], pc[1], pc[2], t0.elapsed().as_secs_f64());
+        match crate::combine4::check_haps(&c, &shared, &format!("{}/stage5.haps.tsv", dir)) {
+            Ok(m) => eprintln!("scantk-hc-rs combine: stage 4 vs Java: {}", m),
+            Err(e) => eprintln!("scantk-hc-rs combine: stage 4 check: {}", e),
+        }
+        // step 3c: each lacking cell scored against the recorded haplotypes
+        let t1 = std::time::Instant::now();
+        let (over, sst) = crate::combine4::score_all(&c, &shared).unwrap_or_else(|e| die(e));
+        eprintln!("scantk-hc-rs combine: stage 4 scoring: {} scorings, {} overrides; {:.1} s", sst.scorings, sst.overrides, t1.elapsed().as_secs_f64());
+        match crate::combine4::check_overrides(&c, &over, &dir) {
+            Ok(m) => eprintln!("scantk-hc-rs combine: stage 4 vs Java: {}", m),
+            Err(e) => eprintln!("scantk-hc-rs combine: stage 4 check: {}", e),
+        }
+        // step 2: stage 6 on Java's stage 1-5 results, with Rust's stage 4 overrides (SCANTK_COMBINE_JAVA_OVERRIDES=1: Java's)
+        let java_over = std::env::var("SCANTK_COMBINE_JAVA_OVERRIDES").ok().as_deref() == Some("1");
+        let (text, n) = crate::combine6::stage6_from(&c, &dir, if java_over { None } else { Some(&over) }).unwrap_or_else(|e| die(e));
         std::fs::write(&c.o.output, text).unwrap_or_else(|e| die(format!("{}: {}", c.o.output, e)));
         eprintln!("scantk-hc-rs combine: stage 6 from {}: {} positions genotyped, {} skipped (alleles all dropped), low-pass allele mismatches {}",
                   dir, n.genotyped, n.dropped_skipped, n.low_mismatch);

@@ -63,7 +63,7 @@ pub struct RegionArgs {
 }
 
 /// ActivityProfile + BandPassActivityProfile: states from `start` on (contiguous).
-struct Profile {
+pub(crate) struct Profile {
     probs: Vec<f64>,
     start: i64,          // regionStartLoc (0: null)
     stop: i64,           // regionStopLoc (0: null)
@@ -74,6 +74,12 @@ struct Profile {
 pub struct Region { pub s: i64, pub e: i64, pub active: bool, pub ps: i64, pub pe: i64 }
 
 impl Profile {
+    pub(crate) fn new(contig_len: i64) -> Profile { Profile { probs: Vec::new(), start: 0, stop: 0, contig_len } }
+    /// ActivityProfile.isEmpty
+    pub(crate) fn is_empty(&self) -> bool { self.probs.is_empty() }
+    /// getEnd (regionStopLoc)
+    pub(crate) fn end(&self) -> i64 { self.stop }
+
     fn incorporate(&mut self, loc: i64, p: f64) -> Result<(), String> {
         let pos = loc - self.start;
         if pos >= 0 {
@@ -85,7 +91,7 @@ impl Profile {
         Ok(())
     }
 
-    fn add(&mut self, pos: i64, prob: f64, hq: Option<f64>, a: &RegionArgs) -> Result<(), String> {
+    pub(crate) fn add(&mut self, pos: i64, prob: f64, hq: Option<f64>, a: &RegionArgs) -> Result<(), String> {
         if self.start == 0 {
             self.start = pos;
             self.stop = pos;
@@ -121,7 +127,7 @@ impl Profile {
         Ok(())
     }
 
-    fn pop_ready(&mut self, a: &RegionArgs, force: bool, contig_len: i64, out: &mut VecDeque<Region>) {
+    pub(crate) fn pop_ready(&mut self, a: &RegionArgs, force: bool, contig_len: i64, out: &mut VecDeque<Region>) {
         loop {
             if self.probs.is_empty() { return; }
             if force {

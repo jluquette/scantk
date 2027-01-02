@@ -90,6 +90,8 @@ pub struct Source {
     flow: Option<FlowConsts>,               // 4g (ii): rs_set_flow
     forced: Option<crate::dbsnp::Forced>,   // its --alleles VCF
     flow_ref: Option<crate::regions::RefCache>,           // the current contig's reference for the flow
+    /// combine stage 4: haplotypes to genotype against instead of assembling (ScantkHaplotypeReuse.replay)
+    replay: Option<Vec<crate::asm::Hap>>,
     pub error: Option<String>,
 }
 
@@ -284,7 +286,7 @@ pub extern "C" fn rs_open(path: *const c_char, refp: *const c_char) -> *mut Sour
     Box::into_raw(Box::new(Source { c, contig_len, branches: Vec::new(), pileups: Vec::new(), consts: None, rc: None,
         fai, rargs: None, makers: Vec::new(), ended: false, region_out: Vec::new(),
         iread_hi: None, defer_inactive: false, pending_inactive: None, lean_hi: Vec::new(), lean_lo: Vec::new(), lean_bytes: Vec::new(), inactive_text: None, lean_span: (0, 0), lean_region: (0, 0), lean_ref: Vec::new(), geno_min_mq: 0, fin_token: 0, fin_reads: Vec::new(), fin_orig: Vec::new(), fin_off: Vec::new(), rg_sample: std::collections::HashMap::new(), geno: Vec::new(), geno_filt: Vec::new(), geno_out: Vec::new(), reach_at: [0, 0], reach: [0, 0], times: [0.0; 6],
-        store: Store::new(), store_off: Seq::new(), rank: Seq::new(), rank_at: (-2, -2, 0), query_from: 0, n: 0, lean: false, low_branch: None, compacted: 0, peak_held: 0, contig_name: String::new(), dbsnp: None, contig_tid: -1, flow: None, forced: None, flow_ref: None, error: None }))
+        store: Store::new(), store_off: Seq::new(), rank: Seq::new(), rank_at: (-2, -2, 0), query_from: 0, n: 0, lean: false, low_branch: None, compacted: 0, peak_held: 0, contig_name: String::new(), dbsnp: None, contig_tid: -1, flow: None, forced: None, flow_ref: None, replay: None, error: None }))
 }
 
 /// Branches k = 0..n: MAPQ in [min[k], max[k]); target 0: no downsampling.
@@ -371,22 +373,7 @@ pub extern "C" fn rs_set_rc_consts(s: *mut Source, d: *const f64, nd: c_int, b: 
     let b = unsafe { std::slice::from_raw_parts(b, 10) };
     let t = unsafe { std::slice::from_raw_parts(t, 65536) };
     crate::rec::record("rc_consts", &[&crate::rec::f64s(d), &crate::rec::i32s(b), t]);
-    let indel_gl: Vec<[f64; 3]> = d.chunks(3).map(|c| [c[0], c[1], c[2]]).collect();
-    s.rc = Some(RcConsts {
-        max_indel_informative: indel_gl.len() - 1,
-        indel_gl,
-        min_tail_qual: b[0] as u8,
-        mq_threshold: b[1],
-        low_scoring_min: b[2],
-        half_pcr_qual: b[3],
-        base_qual_threshold: b[4] as u8,
-        indel_size: b[5] as i64,
-        read_length_threshold: b[6] as i64,
-        correct_overlap: b[7] != 0,
-        intersect: t.to_vec(),
-        pairs: b[8] != 0,
-        low_mmq: b[9],
-    });
+    s.rc = Some(RcConsts::from_parts(d, b, t));
 }
 
 /// Piece D: the reference records of an inactive region (span and padded span 1-based, inclusive; refb the
@@ -1096,15 +1083,22 @@ fn flow(s: &mut Source, token: i64) -> Result<Option<String>, String> {
     }
     let reads: Vec<crate::asm::Read> = s.fin_reads.iter().zip(&clipped)
         .map(|(w, &(a, b, id))| crate::asm::Read { bases: &w.bases[a..b], quals: &w.quals[a..b], sample: id }).collect();
-    let mut tr = crate::asm::Trace::default();
-    let ah = crate::asm::assemble(&reads, &refhap, ap, &mut tr)?;
-    let dbg = std::env::var_os("SCANTK_FLOW_DEBUG").is_some();
-    if dbg { eprintln!("FLOWDBG {}:{}-{} reads={} haps={} given={}\nASMDBG flow {}", contig, rs, re, reads.len(), ah.len(), given.len(), crate::asm::digest(&reads, &refhap)); }
     let st = ps - f0;
     let ref_h = Hap { bases: refhap.clone(), cig: vec![(b'M', refhap.len() as u32)], st, is_ref: true, loc: (ps, pe), score: f64::NAN };
-    let haps: Vec<Hap> = if ah.len() == 1 { vec![ref_h] } else {
+    let dbg = std::env::var_os("SCANTK_FLOW_DEBUG").is_some();
+    let haps: Vec<Hap> = if let Some(rp) = &s.replay {
+        // the reference, then the recorded haplotypes (ReadThreadingAssembler's replay)
+        let mut v = vec![ref_h];
+        v.extend(rp.iter().map(|h| Hap { bases: h.bases.clone(), cig: h.cigar.clone(), st, is_ref: false, loc: (ps, pe), score: h.score }));
+        v
+    } else {
+    let mut tr = crate::asm::Trace::default();
+    let ah = crate::asm::assemble(&reads, &refhap, ap, &mut tr)?;
+    if dbg { eprintln!("FLOWDBG {}:{}-{} reads={} haps={} given={}\nASMDBG flow {}", contig, rs, re, reads.len(), ah.len(), given.len(), crate::asm::digest(&reads, &refhap)); }
+    if ah.len() == 1 { vec![ref_h] } else {
         ah.into_iter().map(|h| if h.is_ref { Hap { bases: refhap.clone(), cig: vec![(b'M', refhap.len() as u32)], st, is_ref: true, loc: (ps, pe), score: f64::NAN } }
             else { Hap { bases: h.bases, cig: h.cigar, st, is_ref: false, loc: (ps, pe), score: h.score } }).collect()
+    }
     };
     // trimming (AssemblyRegionTrimmer over the padded span's reference context)
     let mut maps = Vec::with_capacity(haps.len());
@@ -1159,6 +1153,45 @@ fn flow(s: &mut Source, token: i64) -> Result<Option<String>, String> {
     if s.geno_out.first().map_or(true, |&x| x < 0) { return skip(8); }
     Ok(crate::geno::take_last_lines())
 }
+
+// ---- combine stage 4: one cell's region through callRegion ----
+
+/// ScantkCombine.scoreShared's callLow on one cell's engine: the region (span and padded span), its reads
+/// (BAM records in the cell cursor's order), its lower-MAPQ reads, and the pooled haplotypes to replay
+/// (None: assemble as usual). The records' VCF text (one line per record). The caller keeps the cell's
+/// upstream-deletion state (geno::upstream_save/restore) across its regions.
+pub(crate) fn score_region(s: &mut Source, contig: &str, span: (i64, i64), pad: (i64, i64), hi: &[&[u8]], lo: &[&[u8]],
+                           replay: Option<&[crate::asm::Hap]>) -> Result<String, String> {
+    if s.contig_name != contig {
+        let c = std::ffi::CString::new(contig).map_err(|e| e.to_string())?;
+        let tid = unsafe { sk_reads_tid(s.c, c.as_ptr()) };
+        if tid < 0 { return Err(format!("{}: not in the reads' header", contig)); }
+        s.contig_name = contig.to_string();
+        s.contig_tid = tid;
+        s.flow_ref = Some(crate::regions::RefCache::new(contig));
+    }
+    s.store.clear();
+    s.store_off.clear();
+    s.lean_hi.clear();
+    s.lean_lo.clear();
+    for (i, r) in hi.iter().chain(lo.iter()).enumerate() {
+        s.store_off.push(s.store.len());
+        s.store.extend_from_slice(r);
+        if i < hi.len() { s.lean_hi.push(i as u32); } else { s.lean_lo.push(i as u32); }
+    }
+    s.lean_span = pad;
+    s.lean_region = span;
+    s.lean_ref = s.flow_ref.as_mut().unwrap().get(s.fai, pad.0, pad.1)?.to_vec();
+    lean_finalize(s)?;
+    s.replay = replay.map(|h| h.to_vec());
+    let _ = crate::geno::take_last_lines();
+    let r = flow(s, s.fin_token);
+    s.replay = None;
+    r?.ok_or_else(|| format!("{}:{}-{}: a region the Rust flow does not cover", contig, span.0, span.1))
+}
+
+/// combine: the --alleles records held in memory (the union), instead of a file.
+pub(crate) fn set_forced(s: &mut Source, f: crate::dbsnp::Forced) { s.forced = Some(f); }
 
 // ---- 4g (iii): the Rust-only hc's traversal ----
 

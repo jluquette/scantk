@@ -31,6 +31,7 @@ mod progress;
 mod hcpileup;
 mod ggvcf;
 mod combine;
+mod combine4;
 mod combine6;
 
 extern "C" {

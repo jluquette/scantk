@@ -337,7 +337,7 @@ fn header(refp: &str, sample: &str, low_mmq: i32, dbsnp: bool, cmd: &str) -> Res
 }
 
 /// A reader with every setting given (as ScantkHC gives them, in its order).
-fn open_source(reads: &str, refp: &str, r: &Recorded, dbsnp: Option<&str>, alleles: Option<&str>, ireads: bool) -> Result<*mut Source, String> {
+pub(crate) fn open_source(reads: &str, refp: &str, r: &Recorded, dbsnp: Option<&str>, alleles: Option<&str>, ireads: bool) -> Result<*mut Source, String> {
     let cs = |x: &str| CString::new(x).map_err(|e| e.to_string());
     let (cr, cf) = (cs(reads)?, cs(refp)?);
     let sp = rs_open(cr.as_ptr(), cf.as_ptr());

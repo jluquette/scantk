@@ -30,6 +30,28 @@ pub struct RcConsts {
     pub low_mmq: i32,             // 4g: the AD_MMQn/DP_MMQn key's n (-1: no lower-MAPQ branch)
 }
 
+impl RcConsts {
+    /// rs_set_rc_consts' input: the indel PLs (3 per count), 10 ints, the 256 x 256 intersect table.
+    pub fn from_parts(d: &[f64], b: &[i32], t: &[u8]) -> RcConsts {
+        let indel_gl: Vec<[f64; 3]> = d.chunks(3).map(|c| [c[0], c[1], c[2]]).collect();
+        RcConsts {
+            max_indel_informative: indel_gl.len() - 1,
+            indel_gl,
+            min_tail_qual: b[0] as u8,
+            mq_threshold: b[1],
+            low_scoring_min: b[2],
+            half_pcr_qual: b[3],
+            base_qual_threshold: b[4] as u8,
+            indel_size: b[5] as i64,
+            read_length_threshold: b[6] as i64,
+            correct_overlap: b[7] != 0,
+            intersect: t.to_vec(),
+            pairs: b[8] != 0,
+            low_mmq: b[9],
+        }
+    }
+}
+
 fn consumes_ref(op: u8) -> bool { matches!(op, M | D | N | EQ | X) }
 fn consumes_read(op: u8) -> bool { matches!(op, M | I | S | EQ | X) }
 fn is_clip(op: u8) -> bool { op == S || op == H }

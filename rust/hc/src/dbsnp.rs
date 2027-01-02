@@ -206,7 +206,18 @@ impl Forced {
         Ok(f)
     }
 
+    /// Records held in memory (one contig; start, end, filtered, REF, ALTs in position order), no files.
+    pub fn from_records(contig: &str, recs: Vec<(i64, i64, bool, Vec<u8>, Vec<Vec<u8>>)>) -> Forced {
+        Forced { hs: Vec::new(), contig: contig.to_string(), win: (i64::MIN, i64::MAX), recs }
+    }
+
     fn fill(&mut self, contig: &str, from: i64, to: i64) -> Result<(), String> {
+        if self.hs.is_empty() {
+            // in memory: every record is there (another contig: none)
+            if contig != self.contig { self.recs.clear(); self.contig = contig.to_string(); }
+            self.win = (i64::MIN, i64::MAX);
+            return Ok(());
+        }
         let c = CString::new(contig).map_err(|e| e.to_string())?;
         self.recs.clear();
         for &h in &self.hs {
