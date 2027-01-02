@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
-# scantk hcpileup (docs/notes/ireads-plan.md, stage A) is the Rust hc and pack's scheme-I pass in one process:
+# scantk hcpileup (docs/notes/ireads-plan.md) is the Rust hc and pack's scheme-I pass in one process, one pass over the
+# reads (the hc's workers do pack's pass on the reads they decode; SCANTK_HCPILEUP_TWO_PASS=1 keeps the second pass):
 #
 #   tests/hc/hcpileup.sh [OUTDIR]
 #
 # On the bundled PTA slice, over a 2 kb piece (22:25,310,001-25,312,000):
 #   - hcpileup's CREV equals scantk hc --i-reads-output then scantk-tools pack -s I --i-reads, member by member
+#     (every member, the indexes too, byte for byte)
 #     (the GVCF up to its command-line header line; the manifest up to the command lines and file names);
 #   - its reads are exactly the hc's I reads (name, flag, position), each with an XI tag, and the manifest says
 #     scheme I and counts them;
@@ -16,7 +18,8 @@
 #   - on two contigs (the slice copied to contig 21 as well; one GVCF per contig, linked into the CREV),
 #     with a bulk: hcpileup --is-bulk equals scantk hc then pack --is-bulk, and a cell's hcpileup --bulk equals
 #     scantk hc --bulk then pack -b, with the GVCF scan checked against pack's parser (SCANTK_PK_CHECK=1),
-#     and equals itself with the scan off (SCANTK_PK=0, pack reads the GVCFs back).
+#     and equals itself with the scan off (SCANTK_PK=0: two passes, pack reads the GVCFs back);
+#   - failures: pack failing after the hc leaves OUT.crev.partial (the members written so far), with either pass.
 # Needs samtools, bgzip and tabix on PATH, java for the bulk's GenotypeGVCFs, and `make all` run first; skipped without the Rust hc. Exits 1 on failure.
 set -euo pipefail
 
@@ -215,15 +218,25 @@ unzip -tq z64/cell.crev > /dev/null || fail "unzip -t: the ZIP64 CREV is not val
 cmp -s <(unzip -p z64/cell.crev hc/22.g.vcf.gz | zcat | grep -v '^##scantkCommandLine=') \
        <(unzip -p one/cell.crev hc/22.g.vcf.gz | zcat | grep -v '^##scantkCommandLine=') || fail "the ZIP64 CREV's GVCF differs"
 cmp -s <(unzip -p z64/cell.crev evidence/22.tsv.gz | zcat) <(unzip -p one/cell.crev evidence/22.tsv.gz | zcat) || fail "the ZIP64 CREV's evidence differs"
-# pack fails after the hc (it refuses --pileup-min-alt 0): one file, OUT.crev.partial, holds the hc's output
-"$S" hcpileup "${HC[@]}" --pileup-min-alt 0 -O fails/a.crev > fails/a.log 2>&1 && fail "--pileup-min-alt 0 was accepted"
+# pack fails after the hc (it refuses a --donor with '"'): one file, OUT.crev.partial, holds the hc's output, with
+# the single pass's members written so far (each contig's depth, evidence and reads)
+"$S" hcpileup "${HC[@]}" --donor 'a"b' -O fails/a.crev > fails/a.log 2>&1 && fail "--donor 'a\"b' was accepted"
 grep -q 'kept in fails/a.crev.partial' fails/a.log || { tail -5 fails/a.log >&2; fail "a failed pack does not say where the hc's output is"; }
 [ "$(ls fails | grep -v '\.log$')" = a.crev.partial ] || fail "a failed pack left other files: $(ls fails)"
-[ "$(unzip -Z1 fails/a.crev.partial | sort | tr '\n' ' ')" = "hc/22.g.vcf.gz hc/22.g.vcf.gz.tbi hc/ireads.bam " ] \
+[ "$(unzip -Z1 fails/a.crev.partial | sort | tr '\n' ' ')" = "depth/22.u16.gz depth/22.u16.gz.gzi evidence/22.tsv.gz evidence/22.tsv.gz.tbi hc/22.g.vcf.gz hc/22.g.vcf.gz.tbi reads/22.cram reads/22.cram.crai " ] \
     || fail "the partial CREV holds $(unzip -Z1 fails/a.crev.partial | tr '\n' ' ')"
 cmp -s <(unzip -p fails/a.crev.partial hc/22.g.vcf.gz | zcat | grep -v '^##scantkCommandLine=') \
        <(unzip -p one/cell.crev hc/22.g.vcf.gz | zcat | grep -v '^##scantkCommandLine=') || fail "the partial CREV's GVCF differs"
-cmp -s <(unzip -p fails/a.crev.partial hc/ireads.bam | samtools view | key) want.reads || fail "the partial CREV's I reads differ"
+cmp -s <(unzip -p fails/a.crev.partial reads/22.cram | samtools view -T ref.fa - | key) want.reads || fail "the partial CREV's I reads differ"
+# the same with the two passes (SCANTK_HCPILEUP_TWO_PASS=1): the partial CREV holds the GVCF and the hc's I-read BAM
+SCANTK_HCPILEUP_TWO_PASS=1 "$S" hcpileup "${HC[@]}" --pileup-min-alt 0 -O fails/c.crev > fails/c.log 2>&1 && fail "--pileup-min-alt 0 was accepted"
+grep -q 'kept in fails/c.crev.partial' fails/c.log || { tail -5 fails/c.log >&2; fail "a failed pack (two passes) does not say where the hc's output is"; }
+[ "$(unzip -Z1 fails/c.crev.partial | sort | tr '\n' ' ')" = "hc/22.g.vcf.gz hc/22.g.vcf.gz.tbi hc/ireads.bam " ] \
+    || fail "the partial CREV (two passes) holds $(unzip -Z1 fails/c.crev.partial | tr '\n' ' ')"
+cmp -s <(unzip -p fails/c.crev.partial hc/ireads.bam | samtools view | key) want.reads || fail "the partial CREV's I reads differ (two passes)"
+# --pileup-min-alt 0 is refused before the hc (the single pass piles up as it reads): nothing is left
+"$S" hcpileup "${HC[@]}" --pileup-min-alt 0 -O fails/d.crev > fails/d.log 2>&1 && fail "--pileup-min-alt 0 was accepted"
+[ -z "$(ls fails | grep '^d\.' | grep -v '^d\.log$')" ] || fail "a refused --pileup-min-alt left files: $(ls fails)"
 # the hc fails (a contig the reads do not have): nothing is left
 "$S" hcpileup -R ref.fa -I "$B" -L nosuch:1-100 -O fails/b.crev > fails/b.log 2>&1 && fail "-L on a missing contig was accepted"
 [ -z "$(ls fails | grep '^b\.' | grep -v '^b\.log$')" ] || fail "a failed hc left files: $(ls fails)"

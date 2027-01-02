@@ -28,7 +28,15 @@ typedef struct {
     int pending;    /* the current record is not yet handed out (sk_reads_batch) */
     uint8_t *batch; /* sk_reads_batch: records, concatenated */
     size_t bcap;
+    /* scantk hcpileup's single pass: every record read, in order, is also given to hook (pack_scan.c's
+     * pk_unit_read); last_start: the last record's start; ended: the query has no more records */
+    int (*hook)(void *, const bam1_t *);
+    void *hctx;
+    int64_t last_start;
+    int ended;
 } sk_reads;
+
+void sk_reads_set_hook(sk_reads *r, int (*hook)(void *, const bam1_t *), void *ctx) { r->hook = hook; r->hctx = ctx; }
 
 sk_reads *sk_reads_open(const char *path, const char *ref, int threads) {
     sk_reads *r = calloc(1, sizeof *r);
@@ -66,6 +74,7 @@ const char *sk_reads_header(sk_reads *r, size_t *len) {
 
 int sk_reads_query(sk_reads *r, const char *region) {
     if (r->itr) hts_itr_destroy(r->itr);
+    r->ended = 0; r->last_start = -1;
     r->itr = sam_itr_querys(r->idx, r->hdr, region);
     return r->itr ? 0 : -1;
 }
@@ -73,7 +82,7 @@ int sk_reads_query(sk_reads *r, const char *region) {
 /* Query by contig index and 0-based half-open [beg, end) (names may hold ':'). */
 int sk_reads_queryi(sk_reads *r, int tid, int64_t beg, int64_t end) {
     if (r->itr) hts_itr_destroy(r->itr);
-    r->pending = 0;
+    r->pending = 0; r->ended = 0; r->last_start = -1;
     r->itr = sam_itr_queryi(r->idx, tid, beg, end);
     return r->itr ? 0 : -1;
 }
@@ -81,7 +90,7 @@ int sk_reads_queryi(sk_reads *r, int tid, int64_t beg, int64_t end) {
 /* Reads overlapping any of the regions (htslib region strings), each read once, in coordinate order. */
 int sk_reads_query_multi(sk_reads *r, char **regs, unsigned n) {
     if (r->itr) hts_itr_destroy(r->itr);
-    r->pending = 0;
+    r->pending = 0; r->ended = 0; r->last_start = -1;
     r->itr = sam_itr_regarray(r->idx, r->hdr, regs, n);
     return r->itr ? 0 : -1;
 }
@@ -95,9 +104,13 @@ static int put32(uint8_t *p, int32_t v) { memcpy(p, &v, 4); return 4; }   /* x86
 
 /* Next record as BAM bytes (block_size, then the record); 1 = record, 0 = end, <0 = error. */
 int sk_reads_next(sk_reads *r, const uint8_t **out, size_t *len) {
+    if (r->ended) return 0;
     int ret = sam_itr_next(r->fp, r->itr, r->b);
+    if (ret == -1) r->ended = 1;
     if (ret < 0) return ret == -1 ? 0 : ret;
     const bam1_t *b = r->b;
+    r->last_start = b->core.pos;
+    if (r->hook && r->hook(r->hctx, b) < 0) return -3;
     /* htslib pads the name with l_extranul NULs (to align the CIGAR); BAM on disk has none. */
     int lq = b->core.l_qname - b->core.l_extranul;
     size_t n = 4 + 32 + (size_t) b->l_data - b->core.l_extranul;
@@ -128,6 +141,20 @@ int sk_reads_next(sk_reads *r, const uint8_t **out, size_t *len) {
     *out = r->buf;
     *len = n;
     return 1;
+}
+
+/* Reads the query on (to the hook only) until a record starting at or after `until` (0-based) has been read, or
+ * to its end. The records are not handed out: for after the hc's traversal of a unit. 0, or < 0 on error. */
+int sk_reads_drain(sk_reads *r, int64_t until) {
+    r->pending = 0;   /* already read (and given to the hook) */
+    while (!r->ended && r->last_start < until) {
+        const uint8_t *rec;
+        size_t rl;
+        int ret = sk_reads_next(r, &rec, &rl);
+        if (ret < 0) return ret;
+        if (ret == 0) break;
+    }
+    return 0;
 }
 
 /* The query's next records (at least one, then up to about `want` bytes), concatenated BAM-encoded.

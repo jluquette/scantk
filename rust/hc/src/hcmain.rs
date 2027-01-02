@@ -24,12 +24,19 @@ extern "C" {
     fn pk_unit_done(u: *mut c_void) -> c_int;
     fn pk_commit(s: *mut c_void, u: *mut c_void) -> c_int;
     fn pk_unit_free(u: *mut c_void);
+    fn pk_contig_close(s: *mut c_void, chrom: *const c_char, ireads: *const u8, len: usize) -> c_int;
 }
 
 /// scantk hcpileup: pack's scan of the GVCF lines (c/tools/pack_scan.c), run on each unit's final lines as
 /// the workers write them, the units committed in output order by the writer; null for a plain hc
 static PK: std::sync::atomic::AtomicPtr<c_void> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
 pub fn set_pack_scan(s: *mut c_void) { PK.store(s, std::sync::atomic::Ordering::SeqCst); }
+
+/// scantk hcpileup's single pass (pk_scan_single): the workers also give every read of their units to the
+/// unit's pileup pass, and the writer closes each contig in the scan after its GVCF member (pk_contig_close:
+/// depth, evidence and the I reads into the CREV) instead of writing --i-reads-output
+static SINGLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub fn set_single(on: bool) { SINGLE.store(on, std::sync::atomic::Ordering::SeqCst); }
 
 /// scantk hcpileup --is-bulk: genotype the bulk as the GVCF is written (ggvcf::Stream): workers set aside the
 /// lines genotyping looks at, the writer genotypes them in order and, when a contig's GVCF is closed, writes
@@ -553,10 +560,20 @@ pub fn hc_run(a: &[String], cmd: Option<String>) {
         if unsafe { sk_bgzf_write(w, b.as_ptr(), b.len()) } != 0 { die(&format!("writing {} failed", p)); }
         w
     });
+    let single = SINGLE.load(std::sync::atomic::Ordering::SeqCst);
+    if single && (!per_contig || iout.is_some() || PK.load(std::sync::atomic::Ordering::SeqCst).is_null()) {
+        die("the single pass needs --per-contig-output, the pack scan and no --i-reads-output");
+    }
     let mut icounts = [0u64; 16];
     let mut ibuf: Vec<u8> = Vec::new();
+    // the single pass: the contig's I reads, handed to pk_contig_close after its GVCF member
+    let iblob = std::cell::RefCell::new(Vec::<u8>::new());
     let mut iflush = |ir: &mut crate::ireads::IReads| {
-        if let Some(w) = iw {
+        if single {
+            let mut b = iblob.borrow_mut();
+            b.clear();
+            ir.flush_single(&mut b, &mut icounts).unwrap_or_else(|e| die(&e));
+        } else if let Some(w) = iw {
             ibuf.clear();
             ir.flush(&mut ibuf, &mut icounts);
             if unsafe { sk_bgzf_write(w, ibuf.as_ptr(), ibuf.len()) } != 0 { die("writing the I reads failed"); }
@@ -567,7 +584,14 @@ pub fn hc_run(a: &[String], cmd: Option<String>) {
     let mut total = DriveStats::default();
     let mut nu_all = 0;
     let mut forced_reader = alleles.as_ref().map(|p| crate::dbsnp::Forced::open(p).unwrap_or_else(|e| die(&e)));
+    let contig_close = |contig: &str, blob: &[u8]| if single {
+        let c = cs(contig);
+        if unsafe { pk_contig_close(PK.load(std::sync::atomic::Ordering::SeqCst), c.as_ptr(), blob.as_ptr(), blob.len()) } != 0 {
+            die(&format!("{}: the pileup pass failed", contig));
+        }
+    };
     for (contig, civs) in &contigs {
+        if single && civs.len() != 1 { die(&format!("{}: scantk hcpileup takes one interval per contig (-L)", contig)); }
         let outp = if per_contig { contig_path(contig) } else { outp.clone() };
         if per_contig { cur = Some(open_out(&outp)); }
         let (w, ix) = { let c = cur.as_mut().unwrap(); (c.0, &mut c.1) };
@@ -586,9 +610,10 @@ pub fn hc_run(a: &[String], cmd: Option<String>) {
         let add = |t: &mut DriveStats, o: &DriveStats| { t.regions += o.regions; t.active += o.active; t.lines += o.lines; };
         if threads == 1 && nu == 1 {
             // one unit: its text straight to the writer
-            let sp = open_source(&reads, &refp, &r, dbsnp.as_deref(), alleles.as_deref(), iout.is_some()).unwrap_or_else(|e| die(&e));
+            let sp = open_source(&reads, &refp, &r, dbsnp.as_deref(), alleles.as_deref(), iout.is_some() || single).unwrap_or_else(|e| die(&e));
             // streamed: blocks compressed here and written raw as they fill (about 1 MB at a time)
             let mut gz = Gz { pk: PkUnit::new(), ..Default::default() };
+            let pk = if single { gz.pk.0 } else { std::ptr::null_mut() };
             let mut fresh = true;
             let mut f = |t: &str| {
                 gz.push(t).unwrap_or_else(|e| die(&e));
@@ -599,7 +624,7 @@ pub fn hc_run(a: &[String], cmd: Option<String>) {
             };
             crate::progress::worker(0);
             crate::progress::unit_start(0, lo, hi);
-            let mut o = drive_unit(unsafe { &mut *sp }, contig, &units[0], None, &forced, Some(&mut f)).unwrap_or_else(|e| die(&e));
+            let mut o = drive_unit(unsafe { &mut *sp }, contig, &units[0], None, &forced, Some(&mut f), pk).unwrap_or_else(|e| die(&e));
             crate::progress::unit_done();
             let mut g = gz.finish().unwrap_or_else(|e| die(&e));
             g.pk.commit().unwrap_or_else(|e| die(&e));
@@ -607,7 +632,7 @@ pub fn hc_run(a: &[String], cmd: Option<String>) {
             rs_close(sp);
             iflush(&mut o.ireads);
             add(&mut total, &o.stats);
-            if per_contig { let (w, ix) = cur.take().unwrap(); close_out(w, ix, &outp); geno_finish(&mut geno, contig); }
+            if per_contig { let (w, ix) = cur.take().unwrap(); close_out(w, ix, &outp); geno_finish(&mut geno, contig); contig_close(contig, &iblob.borrow()); }
             continue;
         }
         // workers take units in order, at most 4 x threads ahead of the writer, or up to 64 x threads ahead
@@ -631,7 +656,7 @@ pub fn hc_run(a: &[String], cmd: Option<String>) {
                     let me = wid.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     crate::progress::worker(me);
                     unsafe { sk_set_ftz() };
-                    let sp = open_source(&reads, &refp, &r, dbsnp.as_deref(), alleles.as_deref(), iout.is_some()).unwrap_or_else(|e| die(&e));
+                    let sp = open_source(&reads, &refp, &r, dbsnp.as_deref(), alleles.as_deref(), iout.is_some() || single).unwrap_or_else(|e| die(&e));
                     let s = unsafe { &mut *sp };
                     let opened = t0.elapsed().as_secs_f64();
                     loop {
@@ -644,11 +669,12 @@ pub fn hc_run(a: &[String], cmd: Option<String>) {
                         if i >= nu { break; }
                         let u0 = t0.elapsed().as_secs_f64();
                         let mut gz = Gz { pk: PkUnit::new(), ..Default::default() };
+                        let pk = if single { gz.pk.0 } else { std::ptr::null_mut() };
                         let mut gerr: Option<String> = None;
                         let mut f = |t: &str| if let Err(e) = gz.push(t) { gerr.get_or_insert(e); };
                         let (pa, pb) = uspan(i);
                         crate::progress::unit_start(i, pa, pb);
-                        let res = drive_unit(s, contig, &units[i], units.get(i + 1), &forced, Some(&mut f))
+                        let res = drive_unit(s, contig, &units[i], units.get(i + 1), &forced, Some(&mut f), pk)
                             .and_then(|o| match gerr.take() { Some(e) => Err(e), None => gz.finish().map(|b| (o, b)) });
                         crate::progress::unit_done();
                         let failed = res.is_err();
@@ -692,7 +718,11 @@ pub fn hc_run(a: &[String], cmd: Option<String>) {
             let mut o = std::fs::OpenOptions::new().create(true).append(true).open(f).unwrap_or_else(|e| die(&format!("{}: {}", f, e)));
             o.write_all(txt.as_bytes()).unwrap_or_else(|e| die(&format!("{}: {}", f, e)));
         }
-        if per_contig { let (w, ix) = cur.take().unwrap(); close_out(w, ix, &outp); geno_finish(&mut geno, contig); }
+        if per_contig { let (w, ix) = cur.take().unwrap(); close_out(w, ix, &outp); geno_finish(&mut geno, contig); contig_close(contig, &iblob.borrow()); }
+    }
+    if single {
+        let c: Vec<String> = (1..16).map(|k| format!("{}={}", k, icounts[k])).collect();
+        eprintln!("scantk-hc-rs hc: I reads by XI flags (1 hap indel, 2 informative, 4 CIGAR indel, 8 companion): {}", c.join(" "));
     }
     if let (Some(w), Some(p)) = (iw, iout.as_ref()) {
         if unsafe { sk_bgzf_close(w) } != 0 { die(&format!("closing {} failed", p)); }

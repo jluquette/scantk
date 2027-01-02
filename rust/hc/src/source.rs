@@ -19,6 +19,11 @@ extern "C" {
     fn sk_reads_tid(r: *mut c_void, name: *const c_char) -> c_int;
     fn sk_fai_load(path: *const c_char) -> *mut c_void;
     fn sk_fai_destroy(f: *mut c_void);
+    fn sk_reads_set_hook(r: *mut c_void, hook: Option<unsafe extern "C" fn(*mut c_void, *const c_void) -> c_int>, ctx: *mut c_void);
+    fn sk_reads_drain(r: *mut c_void, until: i64) -> c_int;
+    fn pk_unit_read(u: *mut c_void, b: *const c_void) -> c_int;
+    fn pk_unit_own(u: *mut c_void, tid: c_int, clen: i64, lo: i64, hi: i64, qstart: i64, qend: i64, first: c_int, last: c_int);
+    fn pk_unit_floor(u: *mut c_void, q: i64);
 }
 
 /// A branch: reads with min <= MAPQ < max that pass HaplotypeCaller's standard filters, downsampled.
@@ -70,6 +75,10 @@ pub struct Source {
     reach: [i64; 2],              // max end of raw reads starting before reach_at[0]; of those also reaching reach_at[1]
     store: Store,         // records kept by some branch's filters in this query (BAM-encoded)
     store_off: Seq<usize>,  // per query index: absolute offset in store (usize::MAX: not stored)
+    rank: Seq<u32>,         // per query index: reads of the query before it at the same start (its place in the file)
+    rank_at: (i32, i64, u32),
+    /// the current query's first position (0-based): a read starting there or later has its true rank
+    pub(crate) query_from: i64,
     n: u32,                 // records handed out in this query
     lean: bool,             // lean mode seen in this query (store compaction on)
     low_branch: Option<usize>,   // lean mode: the lower-MAPQ branch (read through the makers' low windows)
@@ -93,6 +102,8 @@ impl Source {
         self.reach = [0, 0];
         self.store.clear();
         self.store_off.clear();
+        self.rank.clear();
+        self.rank_at = (-2, -2, 0);
         self.lean = false;
         self.low_branch = None;
         self.pileups = self.branches.iter().map(|_| Pileup::new()).collect();
@@ -110,6 +121,9 @@ impl Source {
             let idx = self.n;
             self.n += 1;
             self.store_off.push(usize::MAX);
+            let at = (r.tid(), r.pos() as i64);
+            if (at.0, at.1) == (self.rank_at.0, self.rank_at.1) { self.rank_at.2 += 1; } else { self.rank_at = (at.0, at.1, 0); }
+            self.rank.push(self.rank_at.2);
             if self.reach_at[0] > 0 || self.reach_at[1] > 0 {
                 // ScantkHC's Unit.reach / nextReach, over the raw reads (GATKRead getStart/getEnd: 0 when unmapped)
                 let mapped = r.flag() & 0x4 == 0 && r.tid() >= 0 && r.pos() >= 0;
@@ -251,6 +265,7 @@ impl Source {
             self.store.drop_before(min_off);
             self.compacted += dead;
             self.store_off.drop_before(min_idx);
+            self.rank.drop_before(min_idx);
         }
     }
 }
@@ -269,7 +284,7 @@ pub extern "C" fn rs_open(path: *const c_char, refp: *const c_char) -> *mut Sour
     Box::into_raw(Box::new(Source { c, contig_len, branches: Vec::new(), pileups: Vec::new(), consts: None, rc: None,
         fai, rargs: None, makers: Vec::new(), ended: false, region_out: Vec::new(),
         iread_hi: None, defer_inactive: false, pending_inactive: None, lean_hi: Vec::new(), lean_lo: Vec::new(), lean_bytes: Vec::new(), inactive_text: None, lean_span: (0, 0), lean_region: (0, 0), lean_ref: Vec::new(), geno_min_mq: 0, fin_token: 0, fin_reads: Vec::new(), fin_orig: Vec::new(), fin_off: Vec::new(), rg_sample: std::collections::HashMap::new(), geno: Vec::new(), geno_filt: Vec::new(), geno_out: Vec::new(), reach_at: [0, 0], reach: [0, 0], times: [0.0; 6],
-        store: Store::new(), store_off: Seq::new(), n: 0, lean: false, low_branch: None, compacted: 0, peak_held: 0, contig_name: String::new(), dbsnp: None, contig_tid: -1, flow: None, forced: None, flow_ref: None, error: None }))
+        store: Store::new(), store_off: Seq::new(), rank: Seq::new(), rank_at: (-2, -2, 0), query_from: 0, n: 0, lean: false, low_branch: None, compacted: 0, peak_held: 0, contig_name: String::new(), dbsnp: None, contig_tid: -1, flow: None, forced: None, flow_ref: None, error: None }))
 }
 
 /// Branches k = 0..n: MAPQ in [min[k], max[k]); target 0: no downsampling.
@@ -1262,8 +1277,10 @@ pub fn check_handover(prev: &UnitOut, this: &UnitOut, u: &Unit, contig: &str) ->
 /// of the regions between its cuts (ScantkHC.unitGate; no next unit: to the end), or hands it to `emit` as
 /// it goes. Only one output branch
 /// (plus the lower-MAPQ branch) is supported.
+/// `pk` (scantk hcpileup's single pass, else null): the unit's pileup pass (pack_scan.c), given every read of
+/// the query as it is read, and which reads it counts (those starting from this unit's core to the next's).
 pub(crate) fn drive_unit(s: &mut Source, contig: &str, u: &Unit, next: Option<&Unit>, forced: &[(i64, i64)],
-                         mut emit: Option<&mut dyn FnMut(&str)>) -> Result<UnitOut, String> {
+                         mut emit: Option<&mut dyn FnMut(&str)>, pk: *mut c_void) -> Result<UnitOut, String> {
     let c = std::ffi::CString::new(contig).map_err(|e| e.to_string())?;
     let tid = unsafe { sk_reads_tid(s.c, c.as_ptr()) };
     if tid < 0 { return Err(format!("contig {} is not in the reads' header", contig)); }
@@ -1276,6 +1293,33 @@ pub(crate) fn drive_unit(s: &mut Source, contig: &str, u: &Unit, next: Option<&U
     let mut regs: Vec<*mut c_char> = qs.iter().map(|q| q.as_ptr() as *mut c_char).collect();
     s.reset();
     if unsafe { sk_reads_query_multi(s.c, regs.as_mut_ptr(), regs.len() as u32) } != 0 { return Err(format!("cannot query {}:{}", contig, u.a)); }
+    let qstart = u.ivs.first().map_or(u.a, |i| (i.0 - pad).max(1)) - 1;
+    let qend = u.ivs.last().map_or(u.a, |i| (i.1 + pad).min(clen));
+    s.query_from = qstart;
+    if !pk.is_null() {
+        if u.ivs.len() != 1 { return Err(format!("{}: the single pass takes one interval per contig", contig)); }
+        let lo = if u.index == 0 { qstart } else { u.s - 1 };
+        let hi = next.map_or(i64::MAX, |n| n.s - 1);
+        unsafe {
+            pk_unit_own(pk, tid, clen, lo, hi, qstart, qend, (u.index == 0) as c_int, next.is_none() as c_int);
+            sk_reads_set_hook(s.c, Some(pk_unit_read), pk);
+        }
+    }
+    let r = drive_unit_inner(s, contig, u, next, forced, emit.take(), pk, clen, &c);
+    if !pk.is_null() {
+        // every read the unit counts (starting before the next unit's core) is read, or the query's end for the last
+        let until = next.map_or(i64::MAX, |n| n.s - 1);
+        let d = if r.is_ok() { unsafe { sk_reads_drain(s.c, until) } } else { 0 };
+        unsafe { sk_reads_set_hook(s.c, None, std::ptr::null_mut()); }
+        if d != 0 { return Err(format!("{}: reading past unit {}'s traversal failed", contig, u.index)); }
+    }
+    r
+}
+
+#[allow(clippy::too_many_arguments)]
+fn drive_unit_inner(s: &mut Source, contig: &str, u: &Unit, next: Option<&Unit>, forced: &[(i64, i64)],
+                    mut emit: Option<&mut dyn FnMut(&str)>, pk: *mut c_void, clen: i64, c: &std::ffi::CString) -> Result<UnitOut, String> {
+    let _ = clen;
     let ivs: Vec<i64> = u.ivs.iter().flat_map(|&(a, b)| [a, b]).collect();
     let fl: Vec<i64> = forced.iter().filter(|f| u.ivs.iter().any(|i| f.1 >= i.0 && f.0 <= i.1)).flat_map(|&(a, b)| [a, b]).collect();
     if rs_shard(s, c.as_ptr(), ivs.as_ptr(), u.ivs.len() as c_int, fl.as_ptr(), (fl.len() / 2) as c_int) != 0 {
@@ -1313,7 +1357,10 @@ pub(crate) fn drive_unit(s: &mut Source, contig: &str, u: &Unit, next: Option<&U
             continue;
         }
         if !emitting {
-            if !flip || !u.cut_ok(q, reach[0]) { continue; }
+            if !flip || !u.cut_ok(q, reach[0]) {
+                if !pk.is_null() { unsafe { pk_unit_floor(pk, q) }; }   // no line of this unit before q
+                continue;
+            }
             emitting = true;
             o.cut_from = q;
         }
@@ -1344,8 +1391,12 @@ pub(crate) fn drive_unit(s: &mut Source, contig: &str, u: &Unit, next: Option<&U
         if ir {
             // ScantkHC.collectIReads: the region's reads as they entered the engine, with the flow's marks
             let marks = if active { crate::ireads::finish() } else { Default::default() };
-            let (store, offs) = (&s.store, &s.store_off);
-            o.ireads.collect(s.iread_hi.as_ref().unwrap().iter().map(|&i| Rec::at(&store[offs[i as usize] as usize..]).0), &marks);
+            let (store, offs, rank, from) = (&s.store, &s.store_off, &s.rank, s.query_from);
+            o.ireads.collect(s.iread_hi.as_ref().unwrap().iter().map(|&i| {
+                let r = Rec::at(&store[offs[i as usize] as usize..]).0;
+                let exact = r.pos() as i64 >= from;
+                (r, rank[i as usize], exact)
+            }), &marks);
         }
         o.stats.lines += text.bytes().filter(|&b| b == b'\n').count();
         match emit.as_mut() { Some(f) => f(&text), None => o.text.push_str(&text) }

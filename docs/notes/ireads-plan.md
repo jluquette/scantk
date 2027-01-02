@@ -57,7 +57,7 @@ decode that stage B removes.
 
 ## Stages
 
-Status (2027-01-02): A built as below with one deviation, D done, B built in another form (below); E next; C after A, B, D.
+Status (2027-01-02): A built as below with one deviation, D done, B built in another form (below), then the single pass (below); C done; E next.
 - A as built: the hc runs, then pack's pass (linked in, `pack -s I --i-reads`) finishes the CREV. Since the
   direct-to-CREV change (below) a cell's GVCFs go straight into the CREV; the I reads go to
   OUT.crev.tmp.ireads.bam (pack's pass reads them back), removed at the end. The
@@ -102,10 +102,20 @@ Status (2027-01-02): A built as below with one deviation, D done, B built in ano
   region's contig's members); `scantk crev url FILE.crev CONTIG` names a contig's reads. This is the layout the
   single-pass hcpileup will flush contig by contig. Records identical to format 2 (tests/hc/hcpileup.sh,
   hc_sites.sh, make test, make e2e).
-- Single pass (Joe chose it over threading the second pass, 2027-01-02; fall back to threading with per-contig
-  flushing if it gets too complicated): the hc workers see every decoded read (Source::see) and do pack's depth,
-  pileup and background counting for their unit; the existing writer thread, which already puts units in order,
-  also writes depth, reads and evidence and flushes them into the CREV at the end of each contig. Not started.
+- Single pass: done 2027-01-02 (Joe chose it over threading the second pass). The reads' reader (c/hc/shim.c)
+  gives every record a worker decodes to the unit's pileup pass (c/tools/pack_scan.c, pk_unit_read): the reads
+  starting in the unit's core (to the next unit's core) are counted (input, drops, depth changes), and the unit
+  piles up its own GVCF lines' positions from every read of its query, keeping MAPQ-60 reads only until its output
+  has passed them. The writer commits units in order (counts, depth, evidence rows as their positions become final)
+  and, after each contig's GVCF member, writes the contig's depth/, evidence/ and reads/ members straight into the
+  CREV (pk_contig_close; indexes built while writing; members opened while another streams wait in memory,
+  c/crev/hfile_crevout.c). Partial contigs: the writer reads the padded span's edges beyond the hc's queries. The
+  I reads keep the input's order (each read's place among the reads at its start). pack_main then reads no reads
+  and writes the manifest and the small members (crev_build's external reads). No temporary files; one -L
+  interval per contig. SCANTK_HCPILEUP_TWO_PASS=1 (tests) keeps the second pass.
+  Identical CREVs (every member; CRAM up to its file id) to the two passes: tests/hc/hcpileup.sh (single unit);
+  whole chr22 at -@ 6, 4643_liver --is-bulk 595 vs 632.5 CPU s (1.5 GB RSS) and 4643_neuron1 --bulk 277.6 vs
+  288.1 CPU s (1.35 vs 1.27 GB); 22:25-35 Mb (edges) 87.2 vs 90.7 CPU s.
 
 **A. One binary, two passes (exact against hc + pack).** scantk-hc-rs gains the hcpileup mode: the hc writes the
 GVCF members and the I reads into a new CREV (zip writer from c/crev, linked in), then pack's C code, linked into the

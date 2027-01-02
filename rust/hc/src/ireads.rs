@@ -89,7 +89,9 @@ fn best(l: &[Vec<f64>], k: usize, nh: usize, prio: &[f64]) -> (usize, f64) {
     (b, if lb == ls { 0.0 } else { lb - ls })
 }
 
-pub struct IRead { rec: Vec<u8>, flags: u8, events: BTreeSet<String> }
+/// rank: reads before it at its start in the query it was collected from, its place in the input file when
+/// `exact` (the read starts inside that query, so the query returned every read at its start)
+pub struct IRead { rec: Vec<u8>, flags: u8, events: BTreeSet<String>, rank: u32, exact: bool }
 
 /// ScantkHC's iBuffer (one contig, or one unit's part of it).
 #[derive(Default)]
@@ -119,15 +121,20 @@ fn cigar_has_indel(r: &crate::bam::Rec) -> bool { r.cigar().any(|(op, _)| op == 
 impl IReads {
 
     /// ScantkHC.collectIReads for one region: its reads (BAM records, region order) and its marks.
-    pub fn collect<'a>(&mut self, recs: impl Iterator<Item = crate::bam::Rec<'a>>, marks: &Marks) {
-        for r in recs {
+    pub fn collect<'a>(&mut self, recs: impl Iterator<Item = (crate::bam::Rec<'a>, u32, bool)>, marks: &Marks) {
+        for (r, rank, exact) in recs {
             let key = key(r.name(), r.flag());
             let mk = marks.get(&key);
             let f = mk.map_or(0, |x| x.0) | if cigar_has_indel(&r) { CIGAR_INDEL } else { 0 };
             let i = match self.idx.get(&key) {
-                Some(&i) => { self.v[i].flags |= f; Some(i) }
+                Some(&i) => {
+                    let x = &mut self.v[i];
+                    x.flags |= f;
+                    if exact && !x.exact { x.rank = rank; x.exact = true; }
+                    Some(i)
+                }
                 None if f != 0 => {
-                    self.v.push(IRead { rec: r.b.to_vec(), flags: f, events: BTreeSet::new() });
+                    self.v.push(IRead { rec: r.b.to_vec(), flags: f, events: BTreeSet::new(), rank, exact });
                     self.idx.insert(key, self.v.len() - 1);
                     Some(self.v.len() - 1)
                 }
@@ -141,7 +148,12 @@ impl IReads {
     pub fn merge(&mut self, o: IReads) {
         for (ir, key) in o.v.into_iter().zip(keys_in_order(&o.idx)) {
             match self.idx.get(&key) {
-                Some(&i) => { self.v[i].flags |= ir.flags; self.v[i].events.extend(ir.events); }
+                Some(&i) => {
+                    let x = &mut self.v[i];
+                    x.flags |= ir.flags;
+                    x.events.extend(ir.events);
+                    if ir.exact && !x.exact { x.rank = ir.rank; x.exact = true; }
+                }
                 None => { self.v.push(ir); self.idx.insert(key, self.v.len() - 1); }
             }
         }
@@ -168,6 +180,35 @@ impl IReads {
             counts[(ir.flags & 15) as usize] += 1;
         }
         self.idx.clear();
+    }
+}
+
+impl IReads {
+    /// scantk hcpileup's single pass: the buffered reads in the input file's order (start, then place among the
+    /// reads at that start), as pack's pass keeps them, for pk_contig_close: per read its record, XI (1 byte),
+    /// XE's length (4 bytes) and XE. Counts by flags as flush.
+    pub fn flush_single(&mut self, out: &mut Vec<u8>, counts: &mut [u64; 16]) -> Result<(), String> {
+        let key = |x: &IRead| { let r = crate::bam::Rec::at(&x.rec).0; (r.tid(), r.pos(), x.rank) };
+        self.v.sort_by_key(key);
+        for w in self.v.windows(2) {
+            // reads at one start all have places from one query (exact), or are all before the contig's first query
+            // (the first unit's, which alone returned them, in file order)
+            if key(&w[0]) == key(&w[1]) || (key(&w[0]).1 == key(&w[1]).1 && w[0].exact != w[1].exact) {
+                let r = crate::bam::Rec::at(&w[1].rec).0;
+                return Err(format!("the I reads at {} cannot be put in the input's order (a read's place is not known)", r.pos() + 1));
+            }
+        }
+        for ir in self.v.drain(..) {
+            out.extend_from_slice(&ir.rec);
+            out.push(ir.flags);
+            let ev: Vec<&str> = ir.events.iter().map(|s| s.as_str()).collect();
+            let xe = ev.join(";");
+            out.extend_from_slice(&(xe.len() as u32).to_le_bytes());
+            out.extend_from_slice(xe.as_bytes());
+            counts[(ir.flags & 15) as usize] += 1;
+        }
+        self.idx.clear();
+        Ok(())
     }
 }
 

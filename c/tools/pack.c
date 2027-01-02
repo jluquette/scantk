@@ -79,7 +79,7 @@
 #include "tools.h"
 
 #define TOOL "pack"
-#define READ_PAD 10000   /* bases of reads kept on each side of the GVCFs' coverage */
+#define READ_PAD PACK_READ_PAD
 
 typedef struct { const char *path; long long first; } part_t;
 
@@ -130,6 +130,8 @@ typedef struct {
     pthread_t join_th; pthread_mutex_t jmu; int join_started, jstop, join_err;
     /* scheme I (scantk hcpileup): the hc's I reads (--i-reads), walked along with the pass over the reads */
     const char *ireads_path; samFile *ifp; sam_hdr_t *ihdr; bam1_t *irec; int ihave;
+    /* scantk hcpileup's single pass: the hc read the reads (pack_scan.c); nothing is read here */
+    int single; crev_external_t ext;
     int gtid; long long gpos;                     /* the position whose I reads are in G */
     struct iread { char *key; int xi; char *xe; int used; } *G; int ng, mg;
     long long n_i, n_i_unmatched;
@@ -450,31 +452,6 @@ static int erow_cmp(const void *a, const void *b)
     return x->seq < y->seq ? -1 : x->seq > y->seq;
 }
 
-/* Length of ref and alt once their common suffix is trimmed (keeping one base of each): the
- * GVCF pads every allele of a record to one REF (CTTT>CTT), the pileup writes them minimally (CT>C). */
-static void trim_len(const char *r, size_t lr, const char *a, size_t la, size_t *tr, size_t *ta)
-{
-    while (lr > 1 && la > 1 && r[lr - 1] == a[la - 1]) { lr--; la--; }
-    *tr = lr; *ta = la;
-}
-
-/* Does the GVCF's call at the anchor ("REF\tALT,ALT,...") name this allele? */
-static int in_call(const char *pv, const char *ref, const char *alt)
-{
-    const char *tab = strchr(pv, '\t');
-    if (!tab) return 0;
-    size_t lr0 = (size_t)(tab - pv), r1, a1;
-    trim_len(ref, strlen(ref), alt, strlen(alt), &r1, &a1);
-    for (const char *a = tab + 1; a; ) {
-        const char *c = strchr(a, ',');
-        size_t l = c ? (size_t)(c - a) : strlen(a), r2, a2;
-        trim_len(pv, lr0, a, l, &r2, &a2);
-        if (r2 == r1 && a2 == a1 && strncmp(pv, ref, r1) == 0 && strncmp(a, alt, a1) == 0) return 1;
-        a = c ? c + 1 : NULL;
-    }
-    return 0;
-}
-
 static void ev_file(const pack_t *P, int k, kstring_t *s) { ksprintf(s, "%s.%s.tsv.gz", P->ev_path, P->J[k].chrom); }
 
 /* contig k's evidence table (member evidence/CONTIG.tsv.gz): header, rows, then its tabix index */
@@ -531,7 +508,7 @@ static int finish_job(pack_t *P, int k)
             int sref = q < 0 ? t->cnt[ri] : t->iref[ap == t->pos ? 1 : 0];
             int salt = q < 0 ? t->cnt[bi] : t->ind[q].n;
             if (salt < P->pmin) continue;
-            if (q >= 0 && ap == t->pos - 1 && j->pv[ti] && in_call(j->pv[ti], ref, alt)) { P->n_in_gvcf++; continue; }
+            if (q >= 0 && ap == t->pos - 1 && j->pv[ti] && pk_in_call(j->pv[ti], ref, alt)) { P->n_in_gvcf++; continue; }
             o.l = 0;
             ksprintf(&o, "%s\t%lld\t%s\t%s\t%s\t%d\t%d\n", j->chrom, ap, ref, alt, q < 0 ? "snv" : "indel", sref, salt);
             if (nr == mr) { mr = mr ? 2 * mr : 65536; R = realloc(R, mr * sizeof *R); if (!R) { tool_err(TOOL, "out of memory"); ret = -1; goto out; } }
@@ -862,6 +839,11 @@ static int on_done(void *ctx, const sam_hdr_t *hdr, kstring_t *m)
         if (ireads_finish(P) < 0) return -1;
         ksprintf(m, "  \"i_reads\": {\"hc\": %lld},\n", P->n_i);
     }
+    if (P->single) {   /* the hc wrote the evidence; the jobs give the coverage */
+        ksprintf(m, "  \"i_reads\": {\"hc\": %lld},\n", P->n_i);
+        for (int k = 0; k < P->nj; k++) if (wait_job(P, k) < 0) return -1;
+        P->jfin = P->nj;
+    }
     if (finish_before(P, P->nj) < 0) return -1;
     if (P->join_started) { pthread_join(P->join_th, NULL); P->join_started = 0; }
     if (P->join_err) return -1;
@@ -917,7 +899,7 @@ static int add_members(void *ctx, crev_zip *z)
     pack_t *P = ctx;
     kstring_t a = {0}, b = {0};
     int ret = 0;
-    for (int k = 0; k < P->nj && ret == 0; k++) {   /* evidence/CONTIG.tsv.gz and its index */
+    for (int k = 0; k < P->nj && ret == 0 && !P->single; k++) {   /* evidence/CONTIG.tsv.gz and its index */
         a.l = 0; b.l = 0;
         ksprintf(&a, "evidence/%s.tsv.gz", P->J[k].chrom); ev_file(P, k, &b);
         if (crev_zip_add_file(z, a.s, b.s) < 0) ret = -1;
@@ -1088,7 +1070,9 @@ int pack_main(int argc, char **argv)
         }
     }
     if (!ref || !out || !P.ngvcf || optind != argc - 1) { usage(stderr); free(P.gvcf_paths); free(P.bulks); return 2; }
-    if ((scheme == 3) != (P.ireads_path != NULL)) { tool_err(TOOL, "--scheme I and --i-reads go together"); free(P.gvcf_paths); free(P.bulks); return 2; }
+    P.single = pk_single(pack_prescanned);
+    if (P.single && (scheme != 3 || P.ireads_path)) { tool_err(TOOL, "the single pass writes scheme I, without --i-reads"); free(P.gvcf_paths); free(P.bulks); return 2; }
+    if (!P.single && (scheme == 3) != (P.ireads_path != NULL)) { tool_err(TOOL, "--scheme I and --i-reads go together"); free(P.gvcf_paths); free(P.bulks); return 2; }
     if (P.is_bulk && P.nbulk) { tool_err(TOOL, "--is-bulk and -b: a bulk is not packed against another bulk"); free(P.gvcf_paths); free(P.bulks); return 2; }
     if (P.jopts && !P.is_bulk) { tool_err(TOOL, "--java-options is for --is-bulk (the bulk's GenotypeGVCFs)"); free(P.gvcf_paths); free(P.bulks); return 2; }
     if (donor_opt && !crev_meta_valid(donor_opt)) {
@@ -1257,11 +1241,18 @@ int pack_main(int argc, char **argv)
         if (pthread_create(&th[w], NULL, worker, &P) != 0) { tool_err(TOOL, "cannot start threads"); break; }
         started++;
     }
+    if (started == nworkers && P.single) {
+        long long ev[5];
+        if (pk_single_result(pack_prescanned, &P.ext, ev, &P.n_i) < 0) started = -1;
+        else { P.n_pos = ev[0]; P.n_rows = ev[1]; P.n_snv = ev[2]; P.n_indel = ev[3]; P.n_in_gvcf = ev[4]; }
+    }
     if (started == nworkers) {
         crev_build_t o = {"pack", "scantk pack", in, ref, out, threads, scheme, 37, 0, on_read, on_done, add_members, &P,
-                          P.spans, P.nj, P.ireads_path ? select_iread : NULL, pack_gvcfs_in_crev, 1};
+                          P.spans, P.nj, P.ireads_path || P.single ? select_iread : NULL, pack_gvcfs_in_crev, 1,
+                          P.single ? &P.ext : NULL};
         ret = crev_build(&o);
     }
+    if (started < 0) started = nworkers;
     pthread_mutex_lock(&P.mu); P.stop = 1; pthread_cond_broadcast(&P.cv); pthread_mutex_unlock(&P.mu);
     for (int w = 0; w < started; w++) pthread_join(th[w], NULL);
     if (ret == 0)

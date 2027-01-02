@@ -12,8 +12,11 @@
 #ifndef SCANTK_PACK_SCAN_H
 #define SCANTK_PACK_SCAN_H
 
+#include "crev_build.h"
 #include "gvcf_pile.h"
 #include "pack_bg.h"
+
+#define PACK_READ_PAD 10000   /* bases of reads kept on each side of the GVCFs' coverage */
 
 typedef struct pk_scan pk_scan_t;
 typedef struct pk_unit pk_unit_t;
@@ -42,6 +45,29 @@ int pk_pmin(const pk_scan_t *s);
 int pk_nbulk(const pk_scan_t *s);
 /* Bytes held for the positions to pile up (compact), for the log. */
 size_t pk_bytes(const pk_scan_t *s);
+
+/* ---- the single pass (scantk hcpileup; docs/notes/ireads-plan.md): the hc's workers also do pack's pass over
+ * the reads of their units, and its writer writes each contig's members into the CREV; pack_main then reads no
+ * reads and adds only the manifest and its small members. ----
+ * in: the reads (edges of partial contigs, the I reads' CRAM header); before the hc runs. 0, or -1 (printed). */
+int pk_scan_single(pk_scan_t *s, const char *in, int pairs_once);
+int pk_single(const pk_scan_t *s);
+/* A unit (worker, before its reads): its contig (tid, length), the reads it counts (0-based start in [lo, hi)),
+ * its query (0-based start, 1-based end), whether it is the contig's first or last unit. */
+void pk_unit_own(pk_unit_t *u, int tid, long long clen, long long lo, long long hi, long long qstart, long long qend, int first, int last);
+/* no line of the unit comes before position q (1-based): reads ending before it can be let go */
+void pk_unit_floor(pk_unit_t *u, long long q);
+/* every read of the unit's query, in file order (the reads' hook); < 0 on error (printed) */
+int pk_unit_read(void *u, const bam1_t *b);
+/* The writer, after the contig's GVCF member is closed (its units all committed): the contig's depth, evidence
+ * and I reads (blob: per read its BAM record, block_size first, then XI as 1 byte, XE's length as 4 bytes and XE,
+ * in output order) written into the CREV being built. 0, or -1 (printed). */
+int pk_contig_close(pk_scan_t *s, const char *chrom, const uint8_t *ireads, size_t len);
+/* After the last contig: the read counts and depth (crev_build's external reads), the evidence counts (positions,
+ * rows, SNV, indel, left out as in the GVCF) and the I reads written. */
+int pk_single_result(pk_scan_t *s, crev_external_t *x, long long ev[5], long long *n_i);
+/* pack's test of an indel against the GVCF's call at its anchor ("REF\tALT,..."). */
+int pk_in_call(const char *pv, const char *ref, const char *alt);
 
 /* pack_main uses this scan instead of reading the GVCFs (set by scantk hcpileup before it calls pack_main). */
 extern pk_scan_t *pack_prescanned;

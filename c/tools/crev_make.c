@@ -86,8 +86,6 @@ static char *abspath(const char *p)
     return r ? r : strdup(p);
 }
 
-enum { N_INPUT, N_KEPT, N_UNMAPPED, N_SECONDARY, N_QCFAIL, N_DUP, N_MAPQ0,
-       N_GHOST, N_BASES, N_EXACT, N_NOTSEL, N_COUNTS };
 
 /*
  * A ghost: the record without bases, qualities or tags other than RG. htsjdk
@@ -153,11 +151,18 @@ static long long rewrite_quals(bam1_t *b, const sam_hdr_t *hdr, refcache *rc,
                                enum scheme sch, uint8_t strong)
 {
     uint8_t *q = bam_get_qual(b);
+    if (b->core.l_qseq == 0 || q[0] == 0xff) return 0;   /* no qualities stored */
+    if (ref_load(rc, hdr, b->core.tid) < 0) return -1;
+    return crev_rewrite_quals(b, rc->seq, rc->len, sch == SCHEME_W || sch == SCHEME_I, strong);
+}
+
+long long crev_rewrite_quals(bam1_t *b, const char *refseq, long long reflen, int ins, uint8_t strong)
+{
+    uint8_t *q = bam_get_qual(b);
     int n = b->core.l_qseq;
     if (n == 0 || q[0] == 0xff) return 0;   /* no qualities stored */
-    if (ref_load(rc, hdr, b->core.tid) < 0) return -1;
-    static uint8_t *keep = NULL;
-    static int keep_cap = 0;
+    static __thread uint8_t *keep = NULL;
+    static __thread int keep_cap = 0;
     if (n > keep_cap) {
         keep_cap = n;
         if (!(keep = realloc(keep, (size_t)keep_cap))) { keep_cap = 0; return -1; }
@@ -172,10 +177,10 @@ static long long rewrite_quals(bam1_t *b, const sam_hdr_t *hdr, refcache *rc,
         int t = bam_cigar_type(op);   /* bit 1: consumes query, bit 2: consumes reference */
         if ((t & 3) == 3) {           /* M, =, X: compare with the reference */
             for (int k = 0; k < len; k++) {
-                char rb = rp + k < rc->len ? rc->seq[rp + k] : 'N';
+                char rb = rp + k < reflen ? refseq[rp + k] : 'N';
                 if (seq_nt16_str[bam_seqi(seq, qp + k)] != rb) keep[qp + k] = 1;
             }
-        } else if (op == BAM_CINS && (sch == SCHEME_W || sch == SCHEME_I)) {
+        } else if (op == BAM_CINS && ins) {
             memset(keep + qp, 1, (size_t)len);
         }
         if (t & 1) qp += len;
@@ -228,7 +233,7 @@ int crev_make_main(int argc, char **argv)
     }
     if (!ref || !out || optind != argc - 1) { usage(stderr); return 2; }
     crev_build_t o = {"crev make", "scantk crev make", argv[optind], ref, out, threads, (int)sch, strong, ghosts,
-                      NULL, NULL, NULL, NULL, NULL, 0, NULL, 0, 0};
+                      NULL, NULL, NULL, NULL, NULL, 0, NULL, 0, 0, NULL};
     return crev_build(&o);
 }
 
@@ -327,6 +332,7 @@ int crev_build(const crev_build_t *o)
     const char *in = o->in, *ref = o->ref, *out = o->out, *T = o->tool;
     int threads = o->threads, strong = o->strong, ghosts = o->ghosts;
     enum scheme sch = (enum scheme)o->scheme;
+    const crev_external_t *ext = o->ext;
 
     kstring_t tmp_cram = {0}, tmp_crai = {0}, tmp_out = {0}, manifest = {0}, manifest_extra = {0};
     ksprintf(&tmp_cram, "%s.tmp.reads.cram", out);
@@ -346,7 +352,8 @@ int crev_build(const crev_build_t *o)
     dtrack_t dt;
     dtrack_init(&dt, T, out);
     if (o->spans) dtrack_set_spans(&dt, o->spans, o->nspans);
-    if (sch != SCHEME_K && !(rc.fai = fai_load(ref))) {
+    if (ext && (!pc || !o->spans)) { tool_err(T, "reads handled elsewhere: needs one CRAM per contig and the spans"); return 1; }
+    if (sch != SCHEME_K && !ext && !(rc.fai = fai_load(ref))) {
         tool_err(T, "cannot load the index of reference %s", ref); return 1;
     }
 
@@ -354,6 +361,7 @@ int crev_build(const crev_build_t *o)
     if (hts_set_fai_filename(fin, ref) < 0) { tool_err(T, "cannot use reference %s", ref); goto done; }
     if (!(hdr = sam_hdr_read(fin))) { tool_err(T, "cannot read the header of %s", in); goto done; }
     if (pc && !o->spans) { tool_err(T, "one CRAM per contig needs the spans"); goto done; }
+    if (ext) { memcpy(n, ext->n, sizeof n); goto reads_done; }
     if (!pc) {
         if (!(fout = sam_open(tmp_cram.s, "wc"))) { tool_err(T, "cannot create %s: %s", tmp_cram.s, strerror(errno)); goto done; }
         if (hts_set_fai_filename(fout, ref) < 0 || hts_set_opt(fout, CRAM_OPT_VERSION, "3.1") < 0) {
@@ -435,10 +443,12 @@ int crev_build(const crev_build_t *o)
         n[N_KEPT]++;
     }
     if (r < -1) { tool_err(T, "error reading %s (record %lld)", in, n[N_INPUT] + 1); goto done; }
+ reads_done:
     if (o->on_done && o->on_done(o->ctx, hdr, &manifest_extra) < 0) goto done;
-    if (dtrack_finish(&dt) < 0) goto done;
-    dtrack_manifest(&dt, &manifest_extra);
-    if (pc) {
+    if (!ext && dtrack_finish(&dt) < 0) goto done;
+    dtrack_manifest(ext ? ext->depth : &dt, &manifest_extra);
+    if (ext) ;
+    else if (pc) {
         if (pcw_finish(&pw) < 0) goto done;
     } else {
         if (sam_close(fout) < 0) { fout = NULL; tool_err(T, "cannot finish %s", tmp_cram.s); goto done; }
@@ -495,9 +505,10 @@ int crev_build(const crev_build_t *o)
     if (!z) { tool_err(T, "cannot create %s: %s", tmp_out.s, strerror(errno)); goto done; }
     if (crev_zip_add_bytes(z, "manifest.json", manifest.s, manifest.l) < 0 ||
         (o->add_members && o->add_members(o->ctx, z) < 0) ||
-        dtrack_add_members(&dt, z) < 0 ||
+        (!ext && dtrack_add_members(&dt, z) < 0) ||
+        (ext ? 0 :
         (pc ? pcw_add(&pw, z) < 0 :
-         (crev_zip_add_file(z, "reads.cram.crai", tmp_crai.s) < 0 || crev_zip_add_file(z, "reads.cram", tmp_cram.s) < 0))) {
+         (crev_zip_add_file(z, "reads.cram.crai", tmp_crai.s) < 0 || crev_zip_add_file(z, "reads.cram", tmp_cram.s) < 0)))) {
         tool_err(T, "cannot write %s: %s", tmp_out.s, strerror(errno));
         crev_zip_abort(z);
         goto done;

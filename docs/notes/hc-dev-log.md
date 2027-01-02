@@ -2997,4 +2997,24 @@ region assembly (AssemblyRegionIterator's read cache) is a separate later step.
   .forced.vcf.gz (with indexes) into the CREV when the contig's GVCF member closes. Replaces the in-process
   step between the hc and pack (and its temporary files) from earlier the same day. About 1.3 CPU s per chr22
   on the writer. Whole chr22 4643_liver: records identical to GATK's; indexes equal tabix's.
+- Single pass for hcpileup (Joe, 2027-01-02: "start the work on the single pass"). Decisions made while Joe was away:
+  - Read ownership is fixed in advance, not tied to the GVCF cuts: unit k counts (reads, drops, depth) the reads
+    starting in [its core start, the next unit's core start); the contig's first unit from its query start. Each
+    unit's query already returns all of them (the traversal passes the next core start before it cuts), and a
+    drain after the traversal makes sure. Pileups are per position: a unit piles up the positions of its own GVCF
+    lines from every read its query returned, keeping MAPQ-60 reads only until its output has passed them
+    (pk_unit_floor lets go of reads before the first line).
+  - Partial contigs (-L): the padded span (10 kb each side) reaches past the hc's query; the writer reads those
+    two edges itself (counts and depth only). One -L interval per contig in hcpileup (as pack's gap rule).
+  - I reads keep the input's order (pack wrote them in file order): each read carries its place among the reads
+    at its start in the query it came from (exact when it starts inside that query); sorted by start, place.
+  - The writer writes each contig's depth, evidence and I-read CRAM into the CREV when the contig's GVCF member is
+    closed. Members opened while another is streamed (the depth track during the GVCF, the indexes) are held in
+    memory by crevout and added after (the depth of chr1 compressed is tens of MB). Evidence rows are written as
+    their positions become final (a later position adds rows only at its anchor - 1). Indexes (.tbi, .crai, .gzi)
+    are built as the files are written.
+  - pack_main still writes the manifest and the small members (crev_build's external-reads mode), so the manifest
+    is the same code. SCANTK_HCPILEUP_TWO_PASS=1 (test switch) keeps the second pass for comparisons; SCANTK_PK=0
+    implies it.
+  - Test data: every member byte-identical to hc + pack (tests/hc/hcpileup.sh, single unit).
 
