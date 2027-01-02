@@ -2927,3 +2927,8 @@ region assembly (AssemblyRegionIterator's read cache) is a separate later step.
 - Joe: "the forced.vcf.gz file seems like something that could be computed at pack time" (it is: bulk/CHROM.forced.vcf.gz);
   the per-cell temp file was only an extracted copy + bcftools concat (2-4 CPU s). The Rust hc now reads the
   members in place, --alleles repeatable with the union in Rust (docs/notes/rust-hc.md, "--bulk forced sites read in place").
+- I reads become standard (docs/notes/ireads-plan.md, Joe's decisions): `scantk hcpileup` = Rust hc + pack's pass
+  (scheme I: only the hc's I reads, with XI/XE) in one binary (stage A; pack.c linked into scantk-hc-rs, pack_main
+  called in-process). collate: panel samples read their I reads; other panel reads only with an explicit READS; run
+  samples' I reads refused (stage D). --bulk without -L now takes the chromosomes from the bulk's forced members
+  (a bulk packed over part of a chromosome still needs -L).

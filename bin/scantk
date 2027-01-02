@@ -186,7 +186,7 @@ iv_bounds() {  # iv_bounds CHROM[:START[-END]]: "START END" (END 0: to the chrom
 # sites into this sample's calling: the union of every bulk's bulk/CHROM.forced.vcf.gz (written by
 # scantk pack --is-bulk) for the chromosomes named by -L goes to HaplotypeCaller's --alleles, so each site is
 # active and its alleles are assembled and scored even where this sample's own reads would not
-# trigger it. Needs -L. The Rust hc reads the members in place; the Java hc (extracted, merged) needs bcftools and tabix.
+# trigger it. -L CHROM or CHROM:START-END (without -L: every chromosome the bulk has). The Rust hc reads the members in place; the Java hc (extracted, merged) needs bcftools and tabix.
 #
 # Defaults (SCAN2's settings; each is added only when the command line does not set that option,
 # by its long or short name; --arguments_file contents are not checked):
@@ -198,6 +198,17 @@ iv_bounds() {  # iv_bounds CHROM[:START[-END]]: "START END" (END 0: to the chrom
 #                                          --mmq-output is given, and only with ERC BP_RESOLUTION or NONE
 # (So a GATK-style run that sets --minimum-mapping-quality itself gets no --call-mmq.)
 # The defaults are not printed (--trace shows the full command).
+# hc_exec ARGS: run the hc (scantk hc: Rust or Java, run_java decides), or for scantk hcpileup (HC_MODE) the
+# Rust binary's hcpileup mode: the hc, then pack's pass, into one CREV (docs/notes/ireads-plan.md)
+hc_exec() {
+    if [ "${HC_MODE:-hc}" = hcpileup ]; then
+        [ -x "$ROOT/build/scantk-hc-rs" ] || die "scantk hcpileup needs build/scantk-hc-rs (make on Linux x86_64)"
+        export HTS_PATH="$ROOT/build${HTS_PATH:+:$HTS_PATH}"
+        trace "scantk-hc-rs hcpileup $(q "$@")"
+        exec "$ROOT/build/scantk-hc-rs" hcpileup "$@"
+    fi
+    run_java io.github.jluquette.scantk.hc.ScantkMain ScantkHC "$@"
+}
 # rust_hc: true when scantk hc runs the Rust hc (see run_java)
 rust_hc() { [ "${SCANTK_RUST_HC:-}" != 0 ] && [ "${SCANTK_RUST_READS:-}" != 1 ] && [ -x "$ROOT/build/scantk-hc-rs" ]; }
 hc_main() {
@@ -232,12 +243,17 @@ hc_main() {
     fi
     args+=(${defs[@]+"${defs[@]}"})
     if [ ${#bulks[@]} -eq 0 ]; then
-        run_java io.github.jluquette.scantk.hc.ScantkMain ScantkHC ${args[@]+"${args[@]}"}
+        hc_exec ${args[@]+"${args[@]}"}
     fi
     for a in ${args[@]+"${args[@]}"}; do [ "$a" != --alleles ] || die "--bulk and --alleles cannot be combined"; done
-    [ ${#ivals[@]} -gt 0 ] || die "--bulk needs -L (the chromosomes whose bulk sites are forced)"
     local chroms=() L c
-    for L in "${ivals[@]}"; do
+    # no -L: every chromosome the (first) bulk has forced sites for (a whole-genome run)
+    if [ ${#ivals[@]} -eq 0 ]; then
+        [ -f "${bulks[0]}" ] || die "bulk CREV ${bulks[0]} not found"
+        while IFS= read -r c; do chroms+=("$c"); done < <(unzip -Z1 "${bulks[0]}" 2> /dev/null | sed -n 's#^bulk/\(.*\)\.forced\.vcf\.gz$#\1#p')
+        [ ${#chroms[@]} -gt 0 ] || die "${bulks[0]} has no bulk/CHROM.forced.vcf.gz members: make the bulk's CREV with --is-bulk"
+    fi
+    for L in ${ivals[@]+"${ivals[@]}"}; do
         [ ! -f "$L" ] || die "--bulk needs -L CHROM or CHROM:START-END, not an interval file ($L)"
         c=$(printf '%s\n' "$L" | sed -E 's/:[0-9,]+(-[0-9,]+)?$//')
         case " ${chroms[*]-} " in *" $c "*) ;; *) chroms+=("$c") ;; esac
@@ -256,10 +272,11 @@ hc_main() {
             # the part of the chromosome the bulk covers (bulk/CHROM.interval.txt; absent: the whole chromosome)
             local biv=
             ! grep -qxF "bulk/$c.interval.txt" <<< "$members" || biv=$(unzip -p "$b" "bulk/$c.interval.txt" 2> /dev/null | head -1 || true)
+            [ -z "$biv" ] || [ ${#ivals[@]} -gt 0 ] || die "the bulk $b covers only $biv of chromosome $c (its GVCF from scantk hc -L $biv): give -L inside $biv"
             if [ -n "$biv" ]; then
                 local bs be L2 cs ce
                 read -r bs be < <(iv_bounds "$biv")
-                for L2 in "${ivals[@]}"; do
+                for L2 in ${ivals[@]+"${ivals[@]}"}; do
                     [ "$(printf '%s\n' "$L2" | sed -E 's/:[0-9,]+(-[0-9,]+)?$//')" = "$c" ] || continue
                     read -r cs ce < <(iv_bounds "$L2")
                     if [ "$cs" -lt "$bs" ] || { [ "$be" -ne 0 ] && { [ "$ce" -eq 0 ] || [ "$ce" -gt "$be" ]; }; }; then
@@ -271,13 +288,15 @@ hc_main() {
     done
     # The Rust hc reads the members in place (crev:BULK!/bulk/CHROM.forced.vcf.gz with its stored index), one
     # --alleles per bulk and chromosome, and takes their union itself.
-    if rust_hc; then
+    # scantk hcpileup also passes each bulk on (pack's background tables).
+    if [ "${HC_MODE:-hc}" = hcpileup ] || rust_hc; then
         local ab
         for b in "${bulks[@]}"; do
             ab=$(cd "$(dirname "$b")" && pwd)/$(basename "$b")
             for c in "${chroms[@]}"; do args+=(--alleles "crev:$ab!/bulk/$c.forced.vcf.gz"); done
+            [ "${HC_MODE:-hc}" != hcpileup ] || args+=(--bulk "$ab")
         done
-        run_java io.github.jluquette.scantk.hc.ScantkMain ScantkHC ${args[@]+"${args[@]}"}
+        hc_exec ${args[@]+"${args[@]}"}
     fi
     # The Java hc takes one --alleles file: the members are extracted and merged (bcftools builds may not load
     # the crev: plugin).
@@ -373,6 +392,10 @@ case $cmd in
         preset_opts "ref=-R,--reference" "dbsnp=--dbsnp,-D" -- "$@"
         preset_echo hc ${PRESET_OPTS[@]+"${PRESET_OPTS[@]}"} "$@"
         hc_main ${PRESET_OPTS[@]+"${PRESET_OPTS[@]}"} "$@" ;;
+    hcpileup)  # step 1 of the three-step model: one sample's CREV (GVCF, I reads, pileup evidence) from its CRAM
+        preset_opts "ref=-R,--reference" "dbsnp=--dbsnp,-D" -- "$@"
+        preset_echo hcpileup ${PRESET_OPTS[@]+"${PRESET_OPTS[@]}"} "$@"
+        HC_MODE=hcpileup hc_main ${PRESET_OPTS[@]+"${PRESET_OPTS[@]}"} "$@" ;;
     preset)  # resource presets (libexec/scantk-preset)
         exec "$ROOT/libexec/scantk-preset" "$@" ;;
     crev)

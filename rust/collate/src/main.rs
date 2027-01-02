@@ -33,8 +33,9 @@ more cells show non-reference reads than their noise tables (scantk pack) allow.
                          reads.cram: a .cram or .bam path with its index next to it, or a crev:\n\
                          URL crev:FILE.crev!/MEMBER.cram with MEMBER.cram.crai in that CREV.\n\
                          The run's bulk and cells must be read losslessly (their CRAM/BAM or a\n\
-                         K CREV): W and W0 CREV reads (scantk pack's default) are for panel\n\
-                         samples only. Paths with ',' go in --samples-file\n\
+                         K CREV). A panel sample is read from its CREV's I reads (scantk\n\
+                         hcpileup); a panel CREV with other reads is refused unless READS is\n\
+                         given. Paths with ',' go in --samples-file\n\
   --samples-file FILE    samples, one per line: CREV or CREV<TAB>READS (with or instead of --sample)\n\
   -@, --threads N        samples read in parallel (default 1)\n\
   --alpha-gain P         sharing p-value at or below which a position's alleles join the catalog [1e-6]\n\

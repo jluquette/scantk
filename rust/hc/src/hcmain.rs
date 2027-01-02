@@ -309,6 +309,13 @@ fn open_source(reads: &str, refp: &str, r: &Recorded, dbsnp: Option<&str>, allel
 }
 
 pub fn hc_mode(a: &[String]) -> ! {
+    hc_run(a, None);
+    std::process::exit(0)
+}
+
+/// The hc: runs to the end, or exits the process on an error (die). scantk hcpileup runs pack's pass after it.
+/// `cmd`: the command line the GVCF header records (None: this hc's own)
+pub fn hc_run(a: &[String], cmd: Option<String>) {
     let t0 = std::time::Instant::now();
     // glibc malloc: keep freed heap tops (16 MB pad, trim above 256 MB) and a fixed 32 MB mmap threshold
     // (setting any of these turns off the dynamic one). With the defaults every arena's heap kept shrinking
@@ -443,7 +450,7 @@ pub fn hc_mode(a: &[String]) -> ! {
         }
     }
     if samples.len() != 1 { die(&format!("{} samples in the reads' header (the Rust-only hc takes one)", samples.len())); }
-    let cmd = format!("scantk-hc-rs hc {}", a.join(" "));
+    let cmd = cmd.clone().unwrap_or_else(|| format!("scantk-hc-rs hc {}", a.join(" ")));
     let h = header(&refp, &samples[0], low_mmq, dbsnp.is_some(), &cmd).unwrap_or_else(|e| die(&e));
     // as GATK (htsjdk's writer by extension): .gz/.bgz block-compressed with a tabix index, anything else
     // plain text (GATK would add a Tribble .idx, which nothing in scantk reads; not written)
@@ -619,7 +626,6 @@ pub fn hc_mode(a: &[String]) -> ! {
     crate::progress::stop();
     finish(w, ix, &outp, &label, nu_all, total, t0, t1, positions);
     }
-    std::process::exit(0)
 }
 
 /// GATK's sequence dictionary validation of the reads against the reference (SequenceDictionaryUtils, as

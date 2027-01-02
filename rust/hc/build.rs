@@ -7,7 +7,8 @@ fn main() {
     println!("cargo:rustc-link-lib=static=scantkhcrs");
     println!("cargo:rustc-link-search=native={}/lib", hts);
     println!("cargo:rustc-link-lib=dylib=hts");
-    println!("cargo:rustc-link-lib=dylib=deflate");   // sk_bgzf_compress (htslib's own libdeflate)
+    println!("cargo:rustc-link-lib=dylib=deflate");
+    println!("cargo:rustc-link-lib=dylib=z");         // pack (hcpileup): zip CRC-32   // sk_bgzf_compress (htslib's own libdeflate)
     println!("cargo:rustc-link-arg=-Wl,-rpath,{}/lib", hts);
     println!("cargo:rustc-link-search=native={}/lib/server", java);
     println!("cargo:rustc-link-lib=dylib=jvm");

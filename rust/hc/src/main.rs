@@ -28,6 +28,7 @@ mod settings;
 mod jvm_math;
 mod ireads;
 mod progress;
+mod hcpileup;
 
 extern "C" {
     fn sk_reads_open(path: *const c_char, refp: *const c_char, threads: c_int) -> *mut c_void;
@@ -110,6 +111,7 @@ fn main() {
     let a: Vec<String> = std::env::args().collect();
     if a.get(1).map(|x| x.as_str()) == Some("java") { java_mode(&a[2..]); }
     if a.get(1).map(|x| x.as_str()) == Some("hc") { hcmain::hc_mode(&a[2..]); }
+    if a.get(1).map(|x| x.as_str()) == Some("hcpileup") { hcpileup::hcpileup_mode(&a[2..]); }
     if a.get(1).map(|x| x.as_str()) == Some("settings-check") { settings::check_mode(&a[2..]); }
     let get = |k: &str| a.iter().position(|x| x == k).and_then(|i| a.get(i + 1)).cloned();
     let reads = get("--reads").unwrap_or_else(|| die("--reads"));

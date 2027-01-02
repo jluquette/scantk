@@ -87,7 +87,7 @@ static char *abspath(const char *p)
 }
 
 enum { N_INPUT, N_KEPT, N_UNMAPPED, N_SECONDARY, N_QCFAIL, N_DUP, N_MAPQ0,
-       N_GHOST, N_BASES, N_EXACT, N_COUNTS };
+       N_GHOST, N_BASES, N_EXACT, N_NOTSEL, N_COUNTS };
 
 /*
  * A ghost: the record without bases, qualities or tags other than RG. htsjdk
@@ -113,8 +113,9 @@ static int make_ghost(bam1_t *g, const bam1_t *b)
     return 0;
 }
 
-enum scheme { SCHEME_K, SCHEME_W0, SCHEME_W };
-static const char *scheme_name[] = {"K", "W0", "W"};
+/* I (scantk hcpileup): W's qualities, only the reads the hook o->select keeps (the sample's I reads) */
+enum scheme { SCHEME_K, SCHEME_W0, SCHEME_W, SCHEME_I };
+static const char *scheme_name[] = {"K", "W0", "W", "I"};
 
 /* The reference sequence of the contig being written; reads arrive sorted,
  * so each contig is loaded once. */
@@ -174,7 +175,7 @@ static long long rewrite_quals(bam1_t *b, const sam_hdr_t *hdr, refcache *rc,
                 char rb = rp + k < rc->len ? rc->seq[rp + k] : 'N';
                 if (seq_nt16_str[bam_seqi(seq, qp + k)] != rb) keep[qp + k] = 1;
             }
-        } else if (op == BAM_CINS && sch == SCHEME_W) {
+        } else if (op == BAM_CINS && (sch == SCHEME_W || sch == SCHEME_I)) {
             memset(keep + qp, 1, (size_t)len);
         }
         if (t & 1) qp += len;
@@ -227,7 +228,7 @@ int crev_make_main(int argc, char **argv)
     }
     if (!ref || !out || optind != argc - 1) { usage(stderr); return 2; }
     crev_build_t o = {"crev make", "scantk crev make", argv[optind], ref, out, threads, (int)sch, strong, ghosts,
-                      NULL, NULL, NULL, NULL, NULL, 0};
+                      NULL, NULL, NULL, NULL, NULL, 0, NULL};
     return crev_build(&o);
 }
 
@@ -314,6 +315,11 @@ int crev_build(const crev_build_t *o)
             free(rgv);
             if (!ok) { tool_err(T, "out of memory"); goto done; }
         }
+        if (o->select) {   /* scheme I: the hook keeps the I reads (and adds their XI/XE tags) */
+            int k = o->select(o->ctx, hdr, b);
+            if (k < 0) goto done;
+            if (k == 0) { n[N_NOTSEL]++; continue; }
+        }
         if (sch != SCHEME_K) {
             long long e = rewrite_quals(b, hdr, &rc, sch, (uint8_t)strong);
             if (e < 0) {
@@ -353,7 +359,7 @@ int crev_build(const crev_build_t *o)
         ksprintf(&manifest,
             "  \"qualities\": {\"below_10\": 2, \"below_18\": 11, \"strong\": %d, "
             "\"exact\": [\"mismatches\"%s], \"bases\": %lld, \"bases_exact\": %lld},\n",
-            strong, sch == SCHEME_W ? ", \"insertions\"" : "", n[N_BASES], n[N_EXACT]);
+            strong, sch == SCHEME_W || sch == SCHEME_I ? ", \"insertions\"" : "", n[N_BASES], n[N_EXACT]);
     kputs("  \"made_by\": ", &manifest); json_str(&manifest, o->made_by);
     kputs(",\n  \"scantk_version\": ", &manifest);
     json_str(&manifest, SCANTK_VERSION);
@@ -365,9 +371,11 @@ int crev_build(const crev_build_t *o)
     ksprintf(&manifest,
         "  \"reads\": {\"input\": %lld, \"kept\": %lld, \"dropped\": {\"unmapped\": %lld, "
         "\"secondary\": %lld, \"qc_fail\": %lld, \"duplicate\": %lld, \"mapq_0\": %lld}, "
-        "\"ghosts\": %lld, \"ghosts_kept\": %s},\n",
-        n[N_INPUT], n[N_KEPT], n[N_UNMAPPED], n[N_SECONDARY], n[N_QCFAIL], n[N_DUP], n[N_MAPQ0], n[N_GHOST], ghosts ? "true" : "false");
-    kputs("  \"tags_kept\": [\"RG\"],\n", &manifest);
+        "\"ghosts\": %lld, \"ghosts_kept\": %s%s",
+        n[N_INPUT], n[N_KEPT], n[N_UNMAPPED], n[N_SECONDARY], n[N_QCFAIL], n[N_DUP], n[N_MAPQ0], n[N_GHOST], ghosts ? "true" : "false",
+        o->select ? "" : "},\n");
+    if (o->select) ksprintf(&manifest, ", \"not_i_reads\": %lld},\n", n[N_NOTSEL]);
+    kputs(o->select ? "  \"tags_kept\": [\"RG\", \"XI\", \"XE\"],\n" : "  \"tags_kept\": [\"RG\"],\n", &manifest);
     kputs("  \"members\": {\"reads\": \"reads.cram\", \"reads_index\": \"reads.cram.crai\"},\n", &manifest);
     if (manifest_extra.l) kputsn(manifest_extra.s, manifest_extra.l, &manifest);
     kputs("  \"cram_version\": \"3.1\"\n}\n", &manifest);
@@ -393,6 +401,10 @@ int crev_build(const crev_build_t *o)
         for (int k = 0; k < 5; k++)
             if (n[why[k]] > 0) ksprintf(&d, "%s%lld %s", d.l ? ", " : "", n[why[k]], wname[k]);
         double pc = n[N_INPUT] > 0 ? 100.0 / n[N_INPUT] : 0.0;
+        if (o->select)
+            fprintf(stderr, "%s: %s: scheme %s, kept %lld I reads of %lld reads (%.1f%%); dropped %s\n",
+                    T, out, scheme_name[sch], n[N_KEPT], n[N_INPUT], pc * n[N_KEPT], d.l ? d.s : "none");
+        else
         fprintf(stderr, "%s: %s: scheme %s, kept %lld of %lld reads (%.1f%%), %lld more as ghosts; dropped %s\n",
                 T, out, scheme_name[sch], n[N_KEPT], n[N_INPUT], pc * n[N_KEPT], n[N_GHOST], d.l ? d.s : "none");
         free(d.s);

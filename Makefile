@@ -41,7 +41,7 @@ else
   PLUGIN_LDFLAGS := -shared
 endif
 CREV_SRC := c/crev/zipmember.c c/crev/hfile_crev.c
-TOOLS_SRC := c/tools/main.c c/tools/crev_make.c c/tools/crev_info.c c/tools/crev_add.c c/tools/crev_meta.c c/tools/crev_inspect.c c/tools/count_cigars.c c/tools/hc_sites.c c/tools/gvcf_pile.c c/tools/pack.c c/tools/pack_bg.c c/tools/depth_track.c c/tools/hc_score.c c/rough/hc_score_core.c \
+TOOLS_SRC := c/tools/main.c c/tools/tool_err.c c/tools/crev_make.c c/tools/crev_info.c c/tools/crev_add.c c/tools/crev_meta.c c/tools/crev_inspect.c c/tools/count_cigars.c c/tools/hc_sites.c c/tools/gvcf_pile.c c/tools/pack.c c/tools/pack_bg.c c/tools/depth_track.c c/tools/hc_score.c c/rough/hc_score_core.c \
 	c/tools/libscantk_check.c c/crev/zipwrite.c $(CREV_SRC)
 C_HDR := $(wildcard c/crev/*.h c/tools/*.h c/rough/*.h)
 
@@ -87,7 +87,10 @@ build/scantk-collate: build/libscantkcollate.a $(wildcard rust/collate/src/*.rs)
 	cp build/rust/release/scantk-collate $@.new && mv $@.new $@
 
 # Rust scantk hc, stage 1 prototype (docs/notes/rust-hc.md): htslib reads into an embedded JVM.
-build/libscantkhcrs.a: c/hc/shim.c $(wildcard c/gkl_sw/*.cc c/gkl_sw/*.h c/gkl_pairhmm/*.cc c/gkl_pairhmm/*.h)
+# pack's pass (scantk hcpileup runs it in the same process): these C files, linked into scantk-hc-rs
+HCRS_PACK_SRC := c/tools/pack.c c/tools/pack_bg.c c/tools/depth_track.c c/tools/crev_make.c c/tools/crev_meta.c \
+	c/tools/tool_err.c c/tools/gvcf_pile.c c/crev/zipwrite.c c/crev/zipmember.c
+build/libscantkhcrs.a: c/hc/shim.c $(HCRS_PACK_SRC) $(C_HDR) $(wildcard c/gkl_sw/*.cc c/gkl_sw/*.h c/gkl_pairhmm/*.cc c/gkl_pairhmm/*.h)
 	@test -f "$(JAVA_HOME)/include/jni.h" || { echo "jni.h not found under JAVA_HOME=$(JAVA_HOME)" >&2; exit 2; }
 	mkdir -p build/hcrs-obj
 	$(CC) $(C_ARCH) $(C_CFLAGS) -I"$(JAVA_HOME)/include" -I"$(JAVA_HOME)/include/$(JNI_OS)" -c c/hc/shim.c -o build/hcrs-obj/shim.o
@@ -101,7 +104,8 @@ build/libscantkhcrs.a: c/hc/shim.c $(wildcard c/gkl_sw/*.cc c/gkl_sw/*.h c/gkl_p
 	$(CXX) -O3 -fPIC -fwrapv -fno-strict-overflow -fno-delete-null-pointer-checks -fno-exceptions -fno-rtti -mavx -mavx2 -mavx512f -mavx512dq -mavx512vl \
 		-Ic/gkl_pairhmm -c c/gkl_pairhmm/avx512_impl.cc -o build/hcrs-obj/gkl_ph_avx512.o
 	$(CXX) -O3 -fPIC -fwrapv -fno-strict-overflow -fno-delete-null-pointer-checks -fno-exceptions -fno-rtti -c c/gkl_pairhmm/pairhmm_common.cc -o build/hcrs-obj/gkl_ph_common.o
-	ar rcs $@.new build/hcrs-obj/shim.o build/hcrs-obj/gkl_sw_avx512.o build/hcrs-obj/gkl_sw_avx2.o build/hcrs-obj/gkl_sw_common.o \
+	for f in $(HCRS_PACK_SRC); do $(CC) $(C_ARCH) $(C_CFLAGS) -c $$f -o build/hcrs-obj/pack_$$(basename $$f .c).o || exit 1; done
+	ar rcs $@.new build/hcrs-obj/pack_*.o build/hcrs-obj/shim.o build/hcrs-obj/gkl_sw_avx512.o build/hcrs-obj/gkl_sw_avx2.o build/hcrs-obj/gkl_sw_common.o \
 		build/hcrs-obj/gkl_ph_sk.o build/hcrs-obj/gkl_ph_avx.o build/hcrs-obj/gkl_ph_avx512.o build/hcrs-obj/gkl_ph_common.o && mv $@.new $@
 
 build/scantk-hc-rs: build/libscantkhcrs.a $(wildcard rust/hc/src/*.rs rust/hc/src/asm/*.rs) rust/hc/Cargo.toml rust/hc/build.rs
@@ -159,11 +163,12 @@ test: build/test-classes/.built $(NATIVE_LIB) build/scantk-tools $(PLUGIN)
 	tests/preset/run.sh
 
 # End-to-end check on the bundled NA12878 slice (about a minute), then the hc tests (seconds).
-e2e: build/scantk-hc.jar $(NATIVE_LIB) build/scantk-tools
+e2e: build/scantk-hc.jar $(NATIVE_LIB) build/scantk-tools $(RUST_HC)
 	tests/e2e/run.sh
 	tests/hc/per_contig_random.sh
 	tests/hc/hc_sites.sh
 	tests/hc/pack_read_span.sh
+	tests/hc/hcpileup.sh
 	tests/hc/units.sh
 
 clean:

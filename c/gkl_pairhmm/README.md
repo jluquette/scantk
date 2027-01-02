@@ -7,3 +7,7 @@ doing what IntelPairHmm.cc does: float first, double below MIN_ACCEPTED). Compil
 (-O3 -fwrapv -fno-strict-overflow -fno-delete-null-pointer-checks; -mavx for avx_impl.cc, -mavx
 -mavx2 -mavx512f -mavx512dq -mavx512vl for avx512_impl.cc), sk_gkl_pairhmm.cc first and without AVX
 flags as IntelPairHmm.cc is in GKL's library. See the Makefile. Used by rust/hc/src/lik.rs.
+
+Why vendored: GKL ships only as a Java jar whose native libraries export JNI entry points that take a JNIEnv
+and Java arrays (the tables are set up in initNative); there is no C API or system package to link against
+without a JVM.
