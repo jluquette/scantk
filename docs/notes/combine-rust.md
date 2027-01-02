@@ -195,3 +195,7 @@ are not ported: they stay runnable through Java combine until Java is removed.
   upstream-deletion state per cell, thread-local geno settings, gathered in cell order). SAME at --threads
   1 and 4. --threads 4: stage 4 20 -> 14 s; wall 81 / 110 s, CPU 129 / 200 s; peak 3.1 / 2.8 GB (several
   cells' engines live at once).
+- 2027-01-02: step 5h: stages 1-2 per sample in parallel (combine::par_map): each GVCF's candidates and
+  each reads file's pileup into its own tables, merged in sample order (pileup merges are sums and set
+  unions). SAME at --threads 1 and 4. --threads 4: stages 1-3 18 -> 8 s; wall 73 / 97 s (Java 359 / 489 CPU
+  s, single-threaded), CPU 131 / 202 s.

@@ -178,6 +178,10 @@ impl Cell {
     pub fn held_ad(&self, p: i64, lr: &str, a: &str) -> i32 { self.held(p, lr, a).unwrap_or(-1) }
 }
 
+/// One reads file's stage 2 tables for one sample (merged into its Cell).
+#[derive(Default)]
+struct Acc { pile: HashMap<i64, HashMap<String, i32>>, read_events: HashSet<(i64, i64)> }
+
 /// What stages 1-3 found in one interval (ScantkCombine.Work).
 pub struct Work {
     pub contig: String,
@@ -261,6 +265,25 @@ pub(crate) fn tbx_each(path: &str, contig: &str, beg: i64, end: i64, each: &mut 
     })();
     unsafe { sk_tbx_close(h) };
     r
+}
+
+/// f(0..n) on up to `threads` threads, results in index order.
+pub(crate) fn par_map<T: Send>(n: usize, threads: usize, f: &(dyn Fn(usize) -> T + Sync)) -> Vec<T> {
+    let nt = threads.min(n).max(1);
+    if nt <= 1 { return (0..n).map(f).collect(); }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let slots: Vec<std::sync::Mutex<Option<T>>> = (0..n).map(|_| std::sync::Mutex::new(None)).collect();
+    std::thread::scope(|sc| {
+        for _ in 0..nt {
+            sc.spawn(|| loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if i >= n { break; }
+                let r = f(i);
+                *slots[i].lock().unwrap() = Some(r);
+            });
+        }
+    });
+    slots.into_iter().map(|m| m.into_inner().unwrap().expect("par_map: every index runs")).collect()
 }
 
 /// The sample a one-sample GVCF holds.
@@ -405,10 +428,12 @@ impl Combine {
     /// Stage 1: candidates.
     fn candidates(&mut self, wi: usize) -> R<()> {
         let (contig, s, e) = { let w = &self.works[wi]; (w.contig.clone(), w.start, w.end) };
-        for ci in 0..self.cells.len() {
-            let gvcf = self.cells[ci].gvcf.clone();
-            let (cells, works) = (&mut self.cells, &mut self.works);
-            tbx_each(&gvcf, &contig, s, e, &mut |l: &str| -> R<()> {
+        // each cell's GVCF read on its own thread; merged in cell order, as one after another
+        let gvcfs: Vec<String> = self.cells.iter().map(|x| x.gvcf.clone()).collect();
+        let found = par_map(gvcfs.len(), self.o.threads, &|ci: usize| -> R<Vec<(i64, Cand)>> {
+            let gvcf = &gvcfs[ci];
+            let mut v = Vec::new();
+            tbx_each(gvcf, &contig, s, e, &mut |l: &str| -> R<()> {
                 // most lines are reference blocks: look at ALT before splitting the rest
                 let Some(alt) = l.splitn(6, '\t').nth(4) else { return Ok(()) };
                 if !alt.split(',').any(real_alt) { return Ok(()); }
@@ -427,12 +452,18 @@ impl Combine {
                     if real_alt(a) { ads.push(gad.as_ref().and_then(|v| v.get(i + 1).copied()).unwrap_or(0)); }
                 }
                 let alts: Vec<String> = all_alts.iter().filter(|a| real_alt(a)).map(|a| a.to_string()).collect();
-                cells[ci].cands.insert(pos, Cand { rref: f[3].to_string(), alts, pl0: pl.as_ref().and_then(|v| v.first().copied()).unwrap_or(0), ads });
-                let w = &mut works[wi];
-                let longer = w.refs.get(&pos).map_or(true, |x| f[3].len() > x.len());
-                if longer { w.refs.insert(pos, f[3].to_string()); }
+                v.push((pos, Cand { rref: f[3].to_string(), alts, pl0: pl.as_ref().and_then(|v| v.first().copied()).unwrap_or(0), ads }));
                 Ok(())
             })?;
+            Ok(v)
+        });
+        for (ci, v) in found.into_iter().enumerate() {
+            for (pos, k) in v? {
+                let w = &mut self.works[wi];
+                let longer = w.refs.get(&pos).map_or(true, |x| k.rref.len() > x.len());
+                if longer { w.refs.insert(pos, k.rref.clone()); }
+                self.cells[ci].cands.insert(pos, k);
+            }
         }
         let ex = self.extra_in(s, e)?;
         {
@@ -480,12 +511,18 @@ impl Combine {
         let ev_mapq: u8 = if self.o.mmq >= 60 { 60 } else { 1 };
         let mmq = self.o.mmq;
         let (contig, s, e) = (w.contig.clone(), w.start, w.end);
-        let cells = &mut self.cells;
-        for rd in reads.iter_mut() {
+        // each reads file on its own thread, into its own tables; merged after (sums and set unions, so the
+        // same as one file after another)
+        let paths: Vec<String> = self.cells.iter().map(|x| x.reads.clone()).collect();
+        let reference = self.o.reference.clone();
+        let _ = &reads;
+        let got = par_map(paths.len(), self.o.threads, &|fi: usize| -> R<HashMap<usize, Acc>> {
+            let mut rd = Reads::open(&paths[fi], &reference)?;
+            let mut acc: HashMap<usize, Acc> = HashMap::new();
             let clen = rd.contig_len.clone();
             rd.each(&contig, (s - margin).max(1), e + margin, |r, sm| {
                 let Some(&ci) = sm.and_then(|x| by_sample.get(x)) else { return };
-                let c = &mut cells[ci];
+                let c = acc.entry(ci).or_default();
                 let fl = r.flag();
                 if fl & (bam::FLAG_UNMAPPED | bam::FLAG_SECONDARY | bam::FLAG_QCFAIL | bam::FLAG_DUP) == 0 && r.tid() >= 0 && r.start() != 0
                     && r.mapq() >= ev_mapq {
@@ -536,6 +573,17 @@ impl Combine {
                     }
                 }
             })?;
+            Ok(acc)
+        });
+        for acc in got {
+            for (ci, a) in acc? {
+                let c = &mut self.cells[ci];
+                c.read_events.extend(a.read_events);
+                for (p, m) in a.pile {
+                    let t = c.pile.entry(p).or_default();
+                    for (k, v) in m { *t.entry(k).or_insert(0) += v; }
+                }
+            }
         }
         Ok(())
     }
