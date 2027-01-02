@@ -38,13 +38,6 @@ CELLS="4643_neuron1 4643_neuron2 4643_neuron3"
 mkdir -p $W && cd $W && mkdir -p bulk hc crev collate refine
 ```
 
-On O2, until the rust-hc branch is merged: the `scantk` on PATH (scantk-ireads) runs the Java hc. To
-use the Rust hc, run each `scantk hc` below as `$HC hc` (every other command stays `scantk`):
-
-```bash
-HC=/n/data1/hms/dbmi/park/jluquette/claude/scantk/scan2/src/scantk-rusthc/bin/scantk
-```
-
 Below, `&` runs a command in the background and `wait` waits for all of them. `hc -@ 4` uses 4 threads.
 
 `scantk hc` runs without a JVM (build/scantk-hc-rs, built by `make` on Linux x86_64 with cargo; same
