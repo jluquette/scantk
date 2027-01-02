@@ -102,7 +102,7 @@ int crev_set_main(int argc, char **argv)
     char *sample = NULL, *old = NULL;
     int r = crev_meta_read("crev set", crev, &sample, &old);
     if (r != 0) {
-        if (r == 1) tool_err("crev set", "%s has no %s (not made by scantk pack)", crev, CREV_META_MEMBER);
+        if (r == 1) tool_err("crev set", "%s has no %s (not made by scantk hcpileup)", crev, CREV_META_MEMBER);
         return 1;
     }
     if (old && strcmp(old, donor) == 0) {

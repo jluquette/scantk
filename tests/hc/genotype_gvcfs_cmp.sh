@@ -1,6 +1,6 @@
 #!/bin/bash
 # Compare scantk-hc-rs genotype-gvcfs with the GATK GenotypeGVCFs output stored in bulk CREVs (made by
-# scantk pack --is-bulk / hcpileup --is-bulk, libexec/scantk-bulk-genotype): for every contig C with both
+# scantk-tools pack --is-bulk / hcpileup --is-bulk, libexec/scantk-bulk-genotype): for every contig C with both
 # hc/C.g.vcf.gz and bulk/C.genotyped.vcf.gz, the records must be identical, and bulk/C.forced.vcf.gz must
 # name the same sites and alleles. Not part of make test (it needs real bulk CREVs).
 #   genotype_gvcfs_cmp.sh WORKDIR BULK.crev ...

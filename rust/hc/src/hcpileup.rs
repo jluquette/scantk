@@ -102,7 +102,7 @@ pub fn hcpileup_mode(a: &[String]) -> ! {
 
     // pack's scan of the GVCF runs on the hc's lines as they are written (c/tools/pack_scan.c); pack takes its
     // result instead of reading the GVCF back. pmin < 1 is left to pack to refuse.
-    let (tool, rc) = (cstr("scantk hcpileup"), cstr(&refp));
+    let (tool, rc) = (cstr("hcpileup"), cstr(&refp));
     let bc: Vec<CString> = bulks.iter().map(|b| cstr(b)).collect();
     let bp: Vec<*const c_char> = bc.iter().map(|c| c.as_ptr()).collect();
     if pk_off { pmin = 0; }

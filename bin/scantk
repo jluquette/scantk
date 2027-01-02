@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # scantk: command dispatcher.
 #
-#   scantk hc [-@ THREADS] [--java-options "..."] [--bulk BULK.crev ...] <HaplotypeCaller-style arguments>
+#   scantk hcpileup [-@ THREADS] (--is-bulk --donor ID | --bulk BULK.crev) -I SAMPLE.cram -L CONTIG ... -O SAMPLE.crev
+#                                   step 1: one sample's CREV (GVCF, I reads, pileup evidence; --is-bulk: genotyped bulk)
+#   scantk hc [-@ THREADS] [--bulk BULK.crev ...] <HaplotypeCaller-style arguments>  the hc alone (a development tool)
 #   scantk combine --gvcf G [--cell-reads crev:...] ...  joint phase of two-phase calling
-#   (scantk bulk was removed 2026-12-30: scantk pack --is-bulk genotypes the bulk)
-#   scantk pack -T REF -g CELL.g.vcf.gz [-g ...] -o CELL.crev CELL.bam  a cell's CREV: reads, GVCFs, pileup evidence
 #   scantk crev set FILE.crev donor=ID  change the donor a CREV records (meta/sample.json)
 #   scantk crev inspect FILE.crev [summary|burden|calls|fits|manifest|members]  scantk refine's results in it
 #   scantk crev cat [-z] FILE.crev MEMBER  a member's bytes (-z: decompressed)
@@ -184,7 +184,7 @@ iv_bounds() {  # iv_bounds CHROM[:START[-END]]: "START END" (END 0: to the chrom
 }
 # scantk hc [--bulk BULK.crev ...] ARGS: --bulk (repeatable) forces the bulk's non-reference
 # sites into this sample's calling: the union of every bulk's bulk/CHROM.forced.vcf.gz (written by
-# scantk pack --is-bulk) for the chromosomes named by -L goes to HaplotypeCaller's --alleles, so each site is
+# scantk hcpileup --is-bulk) for the contigs named by -L goes to HaplotypeCaller's --alleles, so each site is
 # active and its alleles are assembled and scored even where this sample's own reads would not
 # trigger it. -L CHROM or CHROM:START-END (without -L: every chromosome the bulk has). The Rust hc reads the members in place; the Java hc (extracted, merged) needs bcftools and tabix.
 #
@@ -266,8 +266,8 @@ hc_main() {
         for c in "${chroms[@]}"; do
             if ! grep -qxF "bulk/$c.forced.vcf.gz" <<< "$members" || ! grep -qxF "bulk/$c.forced.vcf.gz.tbi" <<< "$members"; then
                 local old; old=$(grep "^bulk/${c}_[0-9].*\.forced\.vcf\.gz$" <<< "$members" | head -1 || true)
-                [ -z "$old" ] || die "$b has $old: an older scantk bulk named a part of chromosome $c that way. Pack the bulk again with scantk pack --is-bulk."
-                die "$b has no bulk/$c.forced.vcf.gz (with its .tbi): pack the bulk with scantk pack --is-bulk (with a GVCF for $c)"
+                [ -z "$old" ] || die "$b has $old: an older scantk bulk named a part of chromosome $c that way. Make the bulk's CREV again with scantk hcpileup --is-bulk."
+                die "$b has no bulk/$c.forced.vcf.gz (with its .tbi): make the bulk's CREV with scantk hcpileup --is-bulk -L $c"
             fi
             # the part of the chromosome the bulk covers (bulk/CHROM.interval.txt; absent: the whole chromosome)
             local biv=
@@ -280,7 +280,7 @@ hc_main() {
                     [ "$(printf '%s\n' "$L2" | sed -E 's/:[0-9,]+(-[0-9,]+)?$//')" = "$c" ] || continue
                     read -r cs ce < <(iv_bounds "$L2")
                     if [ "$cs" -lt "$bs" ] || { [ "$be" -ne 0 ] && { [ "$ce" -eq 0 ] || [ "$ce" -gt "$be" ]; }; }; then
-                        die "the bulk $b covers only $biv (its GVCF from scantk hc -L $biv), and -L $L2 reaches outside it. Give -L inside $biv, or pack the bulk with a GVCF for all of chromosome $c."
+                        die "the bulk $b covers only $biv (its GVCF from scantk hc -L $biv), and -L $L2 reaches outside it. Give -L inside $biv, or make the bulk's CREV with scantk hcpileup --is-bulk -L $c."
                     fi
                 done
             fi
@@ -387,7 +387,9 @@ case $cmd in
     combine)
         run_java io.github.jluquette.scantk.hc.ScantkMain ScantkCombine "$@" ;;
     bulk)
-        die "scantk bulk was removed (2026-12-30): pack the bulk with scantk pack --is-bulk -g BULK.g.vcf.gz -o BULK.crev BULK.cram (its GVCF from scantk hc on the CRAM); pack genotypes it and stores the bulk/ members" ;;
+        die "scantk bulk was removed (2026-12-30): scantk hcpileup --is-bulk --donor ID -I BULK.cram -O BULK.crev genotypes the bulk and stores the bulk/ members" ;;
+    pack)
+        die "scantk pack was removed (2027-01-02): scantk hcpileup makes a sample's CREV in one pass (the same pileup pass; build/scantk-tools pack remains for tests)" ;;
     hc)
         preset_opts "ref=-R,--reference" "dbsnp=--dbsnp,-D" -- "$@"
         preset_echo hc ${PRESET_OPTS[@]+"${PRESET_OPTS[@]}"} "$@"
@@ -426,9 +428,9 @@ case $cmd in
                 echo "$ROOT/build:${HTS_PATH:-}" ;;
             *) die "usage: scantk crev make|info|add|recover|set|cat|inspect|url|htspath ..." ;;
         esac ;;
-    count-cigars|hc-sites|hc-score|pack)
+    count-cigars|hc-sites|hc-score)
         [ -x "$ROOT/build/scantk-tools" ] || die "$ROOT/build/scantk-tools not built: run 'make' in $ROOT"
-        case $cmd in count-cigars|pack) preset_opts "ref=-T,--reference" -- "$@" ;; esac
+        case $cmd in count-cigars) preset_opts "ref=-T,--reference" -- "$@" ;; esac
         preset_echo "$cmd" ${PRESET_OPTS[@]+"${PRESET_OPTS[@]}"} "$@"
         exec "$ROOT/build/scantk-tools" "$cmd" ${PRESET_OPTS[@]+"${PRESET_OPTS[@]}"} "$@" ;;
     gatk)  # any GATK tool, with scantk's jar on the class path so it reads crev: inputs
@@ -443,7 +445,7 @@ case $cmd in
     _test)  # unit tests (make test); not a user command
         SCANTK_EXTRA_CP=$ROOT/build/test-classes run_java io.github.jluquette.scantk.hc.TestMain test "$@" ;;
     help|-h|--help)
-        sed -n '2,22p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' ;;
+        sed -n '2,27p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' ;;
     *)
         die "unknown command '$cmd' (try: scantk help)" ;;
 esac

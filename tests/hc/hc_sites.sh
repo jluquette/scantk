@@ -9,9 +9,9 @@
 #   - a cell GVCF missing the chromosome's end is refused, naming the first missing position;
 #   - --partial accepts it;
 #   - -r mini:1-20000 warns that the region is part of a chromosome;
-#   - scantk pack --is-bulk: exactly its members (GVCF, genotyped and forced sites, interval), the
+#   - scantk-tools pack --is-bulk: exactly its members (GVCF, genotyped and forced sites, interval), the
 #     genotypes equal GenotypeGVCFs run directly, GVCF parts == whole; scantk hc --bulk;
-#     then scantk pack and scantk collate on that bulk CREV.
+#     then scantk-tools pack and scantk collate on that bulk CREV.
 # Needs samtools, bgzip and tabix on PATH, and `make` run first. Exits 1 on failure.
 set -euo pipefail
 
@@ -74,10 +74,10 @@ $T hc-sites -c cell.g.vcf.gz -b bulk.g.vcf.gz -p phased.tsv.gz -r mini:1-20000 -
     || { cat sub.err; fail "sub-chromosome region refused"; }
 grep -q "WARNING: mini:1-20000 is part of a chromosome" sub.err || fail "no warning for a sub-chromosome region"
 
-# the bulk's CREV: scantk pack --is-bulk. K here, because collate reads the run's bulk from it below
+# the bulk's CREV: scantk-tools pack --is-bulk. K here, because collate reads the run's bulk from it below
 # (the pipeline packs W and gives collate the CRAM); cell.crev (crev make) is for pack's reads check.
 "$ROOT/bin/scantk" crev make -T ref.fa -o cell.crev cell.bam > crev_cell.log 2>&1 || fail "crev make cell"
-bpack() { "$ROOT/bin/scantk" pack --is-bulk --donor lodato:mini --java-options "-Xmx1g" -T ref.fa "$@"; }
+bpack() { "$ROOT/build/scantk-tools" pack --is-bulk --donor lodato:mini --java-options "-Xmx1g" -T ref.fa "$@"; }
 bpack -s K -g bulk.g.vcf.gz -o bulk.crev bulk.bam > bulk.log 2>&1 || { tail -20 bulk.log >&2; fail "pack --is-bulk"; }
 bm=$(unzip -l bulk.crev | awk '$4 ~ /^(hc|bulk)\// {print $4}' | sort | tr '\n' ' ')
 [ "$bm" = "bulk/mini.forced.vcf.gz bulk/mini.forced.vcf.gz.tbi bulk/mini.genotyped.vcf.gz bulk/mini.genotyped.vcf.gz.tbi bulk/mini.interval.txt hc/mini.g.vcf.gz hc/mini.g.vcf.gz.tbi " ] \
@@ -122,7 +122,7 @@ if "$ROOT/bin/scantk" hc -R ref.fa -I cell.bam -L mini:20001-40000 --bulk bulkpa
 grep -q "covers only mini:1-30000" hcout.log || { cat hcout.log; fail "hc --bulk outside the interval: wrong message"; }
 # refusals: --is-bulk with -b; scantk bulk (removed)
 if bpack -b bulk.crev -g bulk.g.vcf.gz -o bad.crev bulk.bam > isb.log 2>&1; then fail "pack accepted --is-bulk with -b"; fi
-if "$ROOT/bin/scantk" pack --is-bulk -T ref.fa -g bulk.g.vcf.gz -o bad.crev bulk.bam > isd.log 2>&1; then fail "pack --is-bulk accepted no --donor"; fi
+if "$ROOT/build/scantk-tools" pack --is-bulk -T ref.fa -g bulk.g.vcf.gz -o bad.crev bulk.bam > isd.log 2>&1; then fail "pack --is-bulk accepted no --donor"; fi
 grep -q "\-\-is-bulk needs --donor" isd.log || { cat isd.log; fail "pack --is-bulk without --donor: wrong message"; }
 bname=$(tabix -H bulk.g.vcf.gz | awk '/^#CHROM/ {print $10}')
 cname=$(tabix -H cell.g.vcf.gz | awk '/^#CHROM/ {print $10}')
@@ -149,11 +149,11 @@ $T hc-sites -c cell.g.vcf.gz -b bulk.g.vcf.gz -p phased.tsv.gz -r mini -o pile.t
     || { cat pile.err; fail "hc-sites with --reads"; }
 np=$(($(gzip -dc pile.tsv.gz | wc -l) - 1))
 [ "$np" -gt "$n" ] || fail "the pileup added no rows ($np vs $n)"
-# scantk pack: the cell's CREV (reads, GVCFs, evidence table) in one pass over the BAM
-pack() { "$ROOT/bin/scantk" pack -T ref.fa "$@"; }
+# scantk-tools pack: the cell's CREV (reads, GVCFs, evidence table) in one pass over the BAM
+pack() { "$ROOT/build/scantk-tools" pack -T ref.fa "$@"; }
 # K: the reads are compared with crev make's below, and collate reads the run's samples from K CREVs here
-pack -@ 2 -s K -b bulk.crev -g cell.g.vcf.gz -o pack.crev cell.bam > pack.log 2>&1 || { cat pack.log; fail "scantk pack"; }
-pack -s K -b bulk.crev -g cellpart.g.vcf.gz -g cellpart2.g.vcf.gz -o pack2.crev cell.bam > pack2.log 2>&1 || { cat pack2.log; fail "scantk pack on two parts"; }
+pack -@ 2 -s K -b bulk.crev -g cell.g.vcf.gz -o pack.crev cell.bam > pack.log 2>&1 || { cat pack.log; fail "scantk-tools pack"; }
+pack -s K -b bulk.crev -g cellpart.g.vcf.gz -g cellpart2.g.vcf.gz -o pack2.crev cell.bam > pack2.log 2>&1 || { cat pack2.log; fail "scantk-tools pack on two parts"; }
 for m in manifest.json reads/mini.cram reads/mini.cram.crai evidence/mini.tsv.gz evidence/mini.tsv.gz.tbi hc/mini.g.vcf.gz hc/mini.g.vcf.gz.tbi; do
     unzip -l pack.crev | awk '{print $4}' | grep -qx "$m" || fail "pack.crev has no $m"
 done
@@ -179,7 +179,7 @@ samtools view -H cell.bam | awk -v l=$LEN '{print} /^@SQ.*SN:mini\t/ {print "@SQ
 samtools reheader two.h.sam cell.bam > cell2.bam && samtools index cell2.bam
 (gzip -dc cell.g.vcf.gz | grep '^##'; echo "##contig=<ID=mini2,length=$LEN>"; gzip -dc cell.g.vcf.gz | grep '^#CHROM'
  gzip -dc cell.g.vcf.gz | grep -v '^#'; gzip -dc cell.g.vcf.gz | grep -v '^#' | sed 's/^mini\t/mini2\t/') | bgzip > two.g.vcf.gz && tabix -p vcf two.g.vcf.gz
-"$ROOT/bin/scantk" pack -T ref2.fa -g two.g.vcf.gz -o two.crev cell2.bam > two.log 2>&1 || { cat two.log; fail "pack on a two-chromosome GVCF"; }
+"$ROOT/build/scantk-tools" pack -T ref2.fa -g two.g.vcf.gz -o two.crev cell2.bam > two.log 2>&1 || { cat two.log; fail "pack on a two-chromosome GVCF"; }
 for c in mini mini2; do
     cmp -s <(unzip -p two.crev hc/$c.g.vcf.gz | gzip -dc) <(tabix -h two.g.vcf.gz $c) || fail "pack: hc/$c.g.vcf.gz is not two.g.vcf.gz's $c"; done
 # every evidence row is a pileup row of hc-sites --reads, with the same counts, unless the GVCF names it
@@ -191,9 +191,9 @@ extra=$(comm -13 hs_pile.txt pk.txt | awk -F'\t' 'NR == FNR {h[$1] = 1; next} !(
 [ "$extra" -eq 0 ] || fail "pack has $extra evidence rows hc-sites --reads does not explain"
 pack -s K -b bulk.crev -g cellpart.g.vcf.gz -o pack3.crev cell.bam > pack3.log 2>&1 || { cat pack3.log; fail "pack refused a GVCF covering part of mini"; }
 grep -q "WARNING: the GVCFs cover only mini:1-40000 of mini" pack3.log || { cat pack3.log; fail "pack: no warning for a partial GVCF"; }
-unzip -p pack3.crev manifest.json | tr -d ' \n' | grep -q '"whole_chromosomes":false,"coverage":{"mini":"1-40000"}' \
+unzip -p pack3.crev manifest.json | tr -d ' \n' | grep -q '"whole_contigs":false,"coverage":{"mini":"1-40000"}' \
     || fail "pack: coverage not recorded in the manifest"
-unzip -p pack.crev manifest.json | tr -d ' \n' | grep -q '"whole_chromosomes":true,"coverage":{"mini":"1-50000"}' \
+unzip -p pack.crev manifest.json | tr -d ' \n' | grep -q '"whole_contigs":true,"coverage":{"mini":"1-50000"}' \
     || fail "pack: whole coverage not recorded in the manifest"
 bcftools view -r mini:1-20000 -Oz -o gapA.g.vcf.gz cell.g.vcf.gz && tabix -p vcf gapA.g.vcf.gz
 bcftools view -r mini:30001-$LEN -Oz -o gapB.g.vcf.gz cell.g.vcf.gz && tabix -p vcf gapB.g.vcf.gz
@@ -203,7 +203,7 @@ grep -q "have a gap: no record at mini:20001" pack5.log || { cat pack5.log; fail
 pack --partial -g gapA.g.vcf.gz -g gapB.g.vcf.gz -o pack4.crev cell.bam > pack4.log 2>&1 || { cat pack4.log; fail "pack --partial (gaps)"; }
 # background tables: noise always, germline with --bulk; both equal an independent recount
 unzip -l pack.crev | awk '{print $4}' | grep -qx stats/noise.tsv.gz || fail "pack.crev has no stats/noise.tsv.gz"
-pack -s K -g cell.g.vcf.gz -o packnob.crev cell.bam > packnob.log 2>&1 || { cat packnob.log; fail "scantk pack without -b"; }
+pack -s K -g cell.g.vcf.gz -o packnob.crev cell.bam > packnob.log 2>&1 || { cat packnob.log; fail "scantk-tools pack without -b"; }
 ! unzip -l packnob.crev | awk '{print $4}' | grep -qx stats/germline.tsv.gz || fail "pack without --bulk wrote a germline table"
 # meta/sample.json: the cell's donor comes from its -b bulk; none without -b or --donor; a --donor unlike the bulk's is refused
 [ "$(unzip -p pack.crev meta/sample.json)" = "{\"sample\": \"$cname\", \"donor\": \"lodato:mini\"}" ] || fail "pack -b: meta/sample.json is $(unzip -p pack.crev meta/sample.json)"
@@ -219,7 +219,7 @@ cmp -s <(unzip -p setd.crev manifest.json) <(unzip -p pack.crev manifest.json) |
 "$ROOT/bin/scantk" crev info setd.crev | grep -q "donor lodato:other, cell" || fail "crev info does not show the new donor"
 "$ROOT/bin/scantk" crev info bulk.crev | grep -q "donor lodato:mini, bulk" || fail "crev info does not show the bulk's kind"
 if "$ROOT/bin/scantk" crev set setd.crev donor='a b' 2> /dev/null; then fail "crev set accepted a donor with a space"; fi
-pack -b bulk.crev -g forced_bulk.g.vcf.gz -o packbg.crev cell.bam > packbg.log 2>&1 || { cat packbg.log; fail "scantk pack --bulk"; }
+pack -b bulk.crev -g forced_bulk.g.vcf.gz -o packbg.crev cell.bam > packbg.log 2>&1 || { cat packbg.log; fail "scantk-tools pack --bulk"; }
 "$ROOT/tests/hc/pack_bg_check.sh" packbg.crev forced_bulk.g.vcf.gz ref.fa bulk.geno.vcf.gz > bgcheck.log || { cat bgcheck.log; fail "pack's background tables"; }
 bgm=$(unzip -p packbg.crev manifest.json)
 num() { echo "$bgm" | grep -o "\"$1\": [0-9]*" | awk '{print $2}'; }
@@ -231,7 +231,7 @@ nb60=$(unzip -p packbg.crev stats/noise.tsv.gz | gzip -dc | awk -F'\t' '$2 == 60
 if pack -b pack.crev -g cell.g.vcf.gz -o packbad.crev cell.bam > packbad.log 2>&1; then fail "pack accepted a --bulk CREV without genotyped sites"; fi
 grep -q "has no bulk/mini.genotyped.vcf.gz" packbad.log || { cat packbad.log; fail "pack's --bulk refusal does not say why"; }
 # the default scheme, W: everything but the reads comes from the BAM, so it equals the K CREV's
-pack -b bulk.crev -g cell.g.vcf.gz -o packw.crev cell.bam > packw.log 2>&1 || { cat packw.log; fail "scantk pack (W)"; }
+pack -b bulk.crev -g cell.g.vcf.gz -o packw.crev cell.bam > packw.log 2>&1 || { cat packw.log; fail "scantk-tools pack (W)"; }
 unzip -p packw.crev manifest.json | tr -d ' \n' | grep -q '"scheme":"W"' || fail "pack: the default scheme is not W"
 for m in evidence/mini.tsv.gz stats/noise.tsv.gz hc/mini.g.vcf.gz hc/mini.g.vcf.gz.tbi; do
     cmp -s <(unzip -p packw.crev $m) <(unzip -p pack.crev $m) || fail "pack W: $m differs from pack K"; done

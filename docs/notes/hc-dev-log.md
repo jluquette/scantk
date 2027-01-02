@@ -3018,3 +3018,19 @@ region assembly (AssemblyRegionIterator's read cache) is a separate later step.
     implies it.
   - Test data: every member byte-identical to hc + pack (tests/hc/hcpileup.sh, single unit).
 
+
+## 2027-01-02: stage E, pack retired as a user command
+
+- `scantk pack` is gone from bin/scantk: it now stops with a message pointing to `scantk hcpileup`.
+  `build/scantk-tools pack` stays as the test tool (tests/hc/*.sh call it directly).
+- `scantk hc` stays, listed in `scantk help` as a development tool. `scantk hcpileup` is listed first.
+- The manifest object `"pack"` is renamed `"pileup"`. collate reads `"pileup"`, else `"pack"`, so CREVs made
+  before today still work. `"whole_chromosomes"` is renamed `"whole_contigs"`.
+  - The evidence entry now says `"members": "evidence/CONTIG.tsv.gz"`. The old `"member": "evidence.tsv.gz"`
+    was stale: the tables are per contig in both modes.
+- `made_by` is `scantk hcpileup`, or `scantk-tools pack` for the test tool. Messages from the pileup pass
+  inside hcpileup start with `scantk hcpileup:`, not `scantk pack:`. This also fixes a doubled
+  `scantk scantk hcpileup:` prefix in the pileup-scan errors.
+- The progress line printed the per-contig output name with the contig left out (`crevout:hc/.g.vcf.gz`;
+  reported by Joe). It now names the contig being written (`crevout:hc/22.g.vcf.gz`). Display only: the
+  members were always named correctly.

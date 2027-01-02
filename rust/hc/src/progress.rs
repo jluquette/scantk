@@ -174,7 +174,7 @@ fn overall(p: &Progress) -> (f64, String) {
     let eta = if f > 0.02 { hms(Duration::from_secs_f64(el.as_secs_f64() * (1.0 - f) / f)) } else { "?".into() };
     let cap = p.capped_total.load(Relaxed);
     (f, format!("scantk hc {} {} {:3.0}%  {}/{} units  elapsed {}  left ~{}  {} threads  CPU {:.0} s{}",
-        p.label, bar(f, 30), f * 100.0, p.units_done.load(Relaxed), p.units_total.load(Relaxed), hms(el), eta, p.threads,
+        p.label.replace("{contig}", &p.contig.lock().unwrap()), bar(f, 30), f * 100.0, p.units_done.load(Relaxed), p.units_total.load(Relaxed), hms(el), eta, p.threads,
         cpu_s(), if cap > 0 { format!("  {} regions at the haplotype cap", cap) } else { String::new() }))
 }
 

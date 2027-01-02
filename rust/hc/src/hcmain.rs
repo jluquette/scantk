@@ -580,7 +580,9 @@ pub fn hc_run(a: &[String], cmd: Option<String>) {
         }
     };
     let t1 = std::time::Instant::now();
-    crate::progress::start(&if many { format!("{} (MAPQ {}+)", outp, opts.call_mmq) } else { outp.clone() }, positions, threads);
+    // per-contig output: the label names the file being written now ({contig} is filled in by the progress line)
+    let plabel = if per_contig { contig_path("{contig}") } else { outp.clone() };
+    crate::progress::start(&if many { format!("{} (MAPQ {}+)", plabel, opts.call_mmq) } else { plabel }, positions, threads);
     let mut total = DriveStats::default();
     let mut nu_all = 0;
     let mut forced_reader = alleles.as_ref().map(|p| crate::dbsnp::Forced::open(p).unwrap_or_else(|e| die(&e)));

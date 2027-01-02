@@ -70,7 +70,7 @@ python3 - one/m/manifest.json two/m/manifest.json <<'EOF' || fail "the manifests
 import json, sys
 a, b = (json.load(open(p)) for p in sys.argv[1:3])
 def strip(o):
-    if isinstance(o, dict): return {k: strip(v) for k, v in o.items() if k not in ("command", "command_line", "argv", "gvcfs", "gvcf_sources", "gvcfs_from", "input", "created", "version")}
+    if isinstance(o, dict): return {k: strip(v) for k, v in o.items() if k not in ("command", "command_line", "argv", "gvcfs", "gvcf_sources", "gvcfs_from", "input", "created", "version", "made_by")}
     if isinstance(o, list): return [strip(v) for v in o]
     return o
 if strip(a) != strip(b):
@@ -105,6 +105,8 @@ EOF
 
 # the manifest names the command that wrote the GVCFs, not hcpileup's temporary files
 grep -q '"gvcfs_from": "scantk hcpileup"' one/m/manifest.json || fail "hcpileup's manifest has no gvcfs_from"
+grep -q '"made_by": "scantk hcpileup"' one/m/manifest.json || fail "hcpileup's manifest: made_by is not scantk hcpileup"
+grep -q '"made_by": "scantk-tools pack"' two/m/manifest.json || fail "pack's manifest: made_by is not scantk-tools pack"
 grep -q '"gvcf_sources"' one/m/manifest.json && fail "hcpileup's manifest names its temporary GVCFs"
 
 # Two contigs: the slice again as contig 21 (the reads' header has it; 21 is shorter than 22, the window fits)
@@ -147,7 +149,7 @@ same() {
             python3 - <(unzip -p $x $m) <(unzip -p $y $m) <<'EOF' || fail "$x, $y: the manifests differ"
 import json, sys
 def strip(o):
-    if isinstance(o, dict): return {k: strip(v) for k, v in o.items() if k not in ("command", "gvcf_sources", "gvcfs_from", "created", "source", "genotyper")}
+    if isinstance(o, dict): return {k: strip(v) for k, v in o.items() if k not in ("command", "gvcf_sources", "gvcfs_from", "created", "source", "genotyper", "made_by")}
     if isinstance(o, list): return [strip(v) for v in o]
     return o
 a, b = (strip(json.load(open(p))) for p in sys.argv[1:3])

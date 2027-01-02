@@ -227,7 +227,9 @@ fn peek(spec: &Spec) -> R<Peek> {
     let name = meta.get("sample").and_then(|x| x.str()).ok_or_else(|| format!("{}: meta/sample.json has no sample", path))?.to_string();
     let donor = meta.get("donor").and_then(|x| x.str()).map(|x| x.to_string());
     let man = crate::json::parse(&String::from_utf8_lossy(&zip_read(path, "manifest.json")?)).map_err(|e| format!("{}: manifest.json: {}", path, e))?;
-    let packed_against = man.get("pack").and_then(|p| p.get("background")).and_then(|b| b.get("bulk_samples")).and_then(|a| a.arr())
+    // the pileup pass's manifest object: "pileup" (scantk hcpileup), "pack" in CREVs made before 2027-01-02
+    let pile = man.get("pileup").or_else(|| man.get("pack"));
+    let packed_against = pile.and_then(|p| p.get("background")).and_then(|b| b.get("bulk_samples")).and_then(|a| a.arr())
         .map(|a| a.iter().filter_map(|x| x.str().map(|y| y.to_string())).collect()).unwrap_or_default();
     Ok(Peek { name, donor, is_bulk: members.iter().any(|m| m.starts_with("bulk/")), packed_against })
 }
@@ -300,11 +302,11 @@ fn assign_roles(o: &Opts) -> R<(Vec<(Spec, &'static str, Peek)>, Vec<String>)> {
 /// + the longest REF + 1) beyond the region; 2,000 leaves room. scantk pack keeps 10,000 (READ_PAD).
 const READ_REACH: u32 = 2000;
 
-/// The stretch of `chrom` a CREV holds reads and depth for (scantk pack's manifest pack.read_span); None:
+/// The stretch of `chrom` a CREV holds reads and depth for (the manifest's pileup.read_span, pack.read_span before 2027-01-02); None:
 /// every read of the input (CREVs from crev make, or from pack before read spans). (1, 0): none.
 fn read_span(crev: &str, chrom: &str) -> R<Option<(u32, u32)>> {
     let man = crate::json::parse(&String::from_utf8_lossy(&zip_read(crev, "manifest.json")?)).map_err(|e| format!("{}: manifest.json: {}", crev, e))?;
-    let Some(spans) = man.get("pack").and_then(|p| p.get("read_span")) else { return Ok(None) };
+    let Some(spans) = man.get("pileup").or_else(|| man.get("pack")).and_then(|p| p.get("read_span")) else { return Ok(None) };
     let Some(v) = spans.get(chrom).and_then(|x| x.str()) else { return Ok(Some((1, 0))) };
     let (a, b) = v.split_once('-').ok_or_else(|| format!("{}: manifest read_span {}: {:?}", crev, chrom, v))?;
     Ok(Some((a.parse().map_err(|_| format!("{}: manifest read_span {}: {:?}", crev, chrom, v))?,

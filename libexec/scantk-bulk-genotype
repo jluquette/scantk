@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# scantk-bulk-genotype: internal to scantk pack --is-bulk (not a user command). Genotypes the bulk's
+# scantk-bulk-genotype: internal to scantk-tools pack --is-bulk (a test tool; not a user command). Genotypes the bulk's
 # GVCFs, one chromosome per job, while pack reads the bulk's CRAM:
 #
 #   scantk-bulk-genotype -R REF.fa -o PREFIX [-j JOBS] [--java-options "..."] CHROM=GVCF ...
@@ -16,7 +16,7 @@
 # pack starts one per chromosome as its joined GVCF is ready. Up to JOBS chromosomes at once (default 1). Logs: PREFIX.CHROM.genotype.log (kept only on failure).
 set -euo pipefail
 
-die() { echo "scantk pack --is-bulk: $*" >&2; exit 2; }
+die() { echo "scantk-tools pack --is-bulk: $*" >&2; exit 2; }
 SCANTK=$(dirname "$0")/../bin/scantk
 q() { local a o=; for a in "$@"; do [ "$a" = "$SCANTK" ] && a=scantk; if [[ $a =~ ^[A-Za-z0-9_./=:,+@%^-]+$ ]]; then o+=" $a"; else o+=" '${a//\'/\'\\\'\'}'"; fi; done; printf '%s' "${o# }"; }
 trace() {   # as bin/scantk's note: "[scantk trace] ...", in color on a terminal
@@ -53,7 +53,7 @@ one() {   # one CHROM=GVCF[,GVCF...]
         local cmd=("$RS" genotype-gvcfs -V "$g" -L "$chrom" -O "$p.genotyped.vcf.gz" --forced "$p.forced.vcf.gz")
         trace "$(q "${cmd[@]}") >> $(q "$log") 2>&1"
         "${cmd[@]}" >> "$log" 2>&1 || { tail -20 "$log" >&2; die "genotyping failed on $chrom"; }
-        echo "scantk pack --is-bulk: $chrom: $(zcat "$p.forced.vcf.gz" | grep -vc '^#') non-reference sites" >&2
+        echo "scantk-tools pack --is-bulk: $chrom: $(zcat "$p.forced.vcf.gz" | grep -vc '^#') non-reference sites" >&2
         rm -f "$log"
         return 0
     fi
@@ -66,7 +66,7 @@ one() {   # one CHROM=GVCF[,GVCF...]
     { bcftools view --include 'GT="alt"' "$p.genotyped.vcf.gz" | bcftools view --drop-genotypes -Oz -o "$p.forced.vcf.gz" \
         && tabix -f -p vcf "$p.forced.vcf.gz"; } >> "$log" 2>&1 \
         || { tail -20 "$log" >&2; die "could not write the forced sites of $chrom"; }
-    echo "scantk pack --is-bulk: $chrom: $(bcftools view -H "$p.forced.vcf.gz" | wc -l) non-reference sites" >&2
+    echo "scantk-tools pack --is-bulk: $chrom: $(bcftools view -H "$p.forced.vcf.gz" | wc -l) non-reference sites" >&2
     rm -f "$log"
 }
 

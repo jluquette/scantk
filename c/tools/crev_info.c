@@ -247,7 +247,7 @@ int crev_info_main(int argc, char **argv)
             crev_free_entries(e, ne);
         }
         if (r == 0) printf("sample (%s): %s, donor %s, %s\n", CREV_META_MEMBER, ms, md ? md : "(none)", isbulk ? "bulk (has bulk/)" : "cell");
-        else if (r == 1) printf("sample: no %s (not made by scantk pack)\n", CREV_META_MEMBER);
+        else if (r == 1) printf("sample: no %s (not made by scantk hcpileup)\n", CREV_META_MEMBER);
         free(ms); free(md);
         if (print_files(fd) < 0) { tool_err("crev info", "cannot list the files of %s", path); free(buf); close(fd); return 1; }
     }

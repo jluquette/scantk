@@ -1,4 +1,5 @@
-/* scantk pack: a cell's CREV file, from its BAM and its GVCFs, in one pass over the reads.
+/* scantk-tools pack (a test tool; users run scantk hcpileup, which runs this same pileup pass in its
+ * single pass over the reads): a cell's CREV file, from its BAM and its GVCFs, in one pass over the reads.
  *
  * Step 1 of the three-step model (per cell: scantk hc, then scantk pack; then combine across
  * cells; then refine per cell). pack writes:
@@ -78,7 +79,9 @@
 #include "pack_bg.h"
 #include "tools.h"
 
-#define TOOL "pack"
+/* the command errors name: scantk-tools pack (a test tool), or scantk hcpileup, which runs this pass */
+static const char *pack_tool = "pack";
+#define TOOL pack_tool
 #define READ_PAD PACK_READ_PAD
 
 typedef struct { const char *path; long long first; } part_t;
@@ -140,7 +143,7 @@ typedef struct {
 static void usage(FILE *f)
 {
     fprintf(f,
-        "Usage: scantk pack [-@ THREADS] -T REF.fa -g SAMPLE.g.vcf.gz [-g ...] -o SAMPLE.crev SAMPLE.cram\n"
+        "Usage: scantk-tools pack [-@ THREADS] -T REF.fa -g SAMPLE.g.vcf.gz [-g ...] -o SAMPLE.crev SAMPLE.cram\n"
         "\n"
         "Writes a sample's CREV file (a cell's, or with --is-bulk the bulk's) in one pass over its\n"
         "coordinate-sorted CRAM or BAM: its reads (as scantk crev make keeps them, W qualities by\n"
@@ -160,7 +163,7 @@ static void usage(FILE *f)
         "  -s, --scheme NAME        base qualities in the CREV: K (unchanged), W0 or W (see crev make) [W];\n"
         "                           I: W's qualities, only the reads in --i-reads, with their XI/XE tags\n"
         "      --i-reads FILE       scheme I: the sample's I reads (scantk hc --i-reads-output, coordinate order)\n"
-        "  -b, --bulk FILE          the individual's bulk CREV (scantk pack --is-bulk); repeatable. For the\n"
+        "  -b, --bulk FILE          the individual's bulk CREV (scantk hcpileup --is-bulk); repeatable. For the\n"
         "                           background tables: noise leaves out positions near the bulks'\n"
         "                           variant sites, and the germline table counts the cell at them\n"
         "      --pileup-min-alt INT positions with at least this many <NON_REF> reads are piled up,\n"
@@ -274,9 +277,9 @@ static int remove_gvcfs(const pack_t *P, const char *crev)
         if (unlink(P->gvcf_paths[i]) < 0 || unlink(name.s) < 0) { tool_err(TOOL, "cannot delete %s or its index: %s", P->gvcf_paths[i], strerror(errno)); ret = -1; }
     }
     if (ret == 0)
-        fprintf(stderr, "scantk pack: %s: its GVCFs hold every record of the %d GVCF files; deleted the originals\n", crev, P->ngvcf);
+        fprintf(stderr, "scantk %s: %s: its GVCFs hold every record of the %d GVCF files; deleted the originals\n", TOOL, crev, P->ngvcf);
     else
-        fprintf(stderr, "scantk pack: %s is complete, but the GVCFs were not deleted\n", crev);
+        fprintf(stderr, "scantk %s: %s is complete, but the GVCFs were not deleted\n", TOOL, crev);
     free(name.s); free(jp.s); free(a.s); free(b.s); close(cfd);
     return ret;
 }
@@ -410,9 +413,9 @@ static int check_cover(pack_t *P, job_t *j)
         return -1;
     }
     if (j->cov_first != 1 || j->cov_last != j->length)
-        fprintf(stderr, "scantk pack: WARNING: the GVCFs cover only %s:%lld-%lld of %s (%lld positions). collate regions "
-                "must lie inside it; refine's AB model and phasing use whole chromosomes, so use whole chromosomes for "
-                "real runs.\n", j->chrom, j->cov_first, j->cov_last, j->chrom, j->length);
+        fprintf(stderr, "scantk %s: WARNING: the GVCFs cover only %s:%lld-%lld of %s (%lld positions). collate regions "
+                "must lie inside it; refine's AB model and phasing use whole contigs, so use whole contigs for "
+                "real runs.\n", TOOL, j->chrom, j->cov_first, j->cov_last, j->chrom, j->length);
     return 0;
 }
 
@@ -765,7 +768,7 @@ static pid_t geno_spawn(pack_t *P, int k)
     if (pid == 0) {
         setpgid(0, 0);
         execv(av[0], av);
-        fprintf(stderr, "scantk pack: cannot run %s: %s\n", av[0], strerror(errno));
+        fprintf(stderr, "scantk %s: cannot run %s: %s\n", TOOL, av[0], strerror(errno));
         _exit(127);
     }
     if (pid > 0) setpgid(pid, pid);
@@ -849,7 +852,7 @@ static int on_done(void *ctx, const sam_hdr_t *hdr, kstring_t *m)
     if (P->join_err) return -1;
     int whole = 1;
     for (int k = 0; k < P->nj; k++) if (P->J[k].cov_first != 1 || P->J[k].cov_last != P->J[k].length) whole = 0;
-    ksprintf(m, "  \"pack\": {\"pileup_min_alt\": %d, \"whole_chromosomes\": %s, %s\"coverage\": {", P->pmin, whole ? "true" : "false",
+    ksprintf(m, "  \"pileup\": {\"pileup_min_alt\": %d, \"whole_contigs\": %s, %s\"coverage\": {", P->pmin, whole ? "true" : "false",
              P->pairs_once ? "\"count_pairs_once\": true, " : "");
     for (int k = 0; k < P->nj; k++)
         ksprintf(m, "%s\"%s\": \"%lld-%lld\"", k ? ", " : "", P->J[k].chrom, P->J[k].cov_first, P->J[k].cov_last);
@@ -870,7 +873,7 @@ static int on_done(void *ctx, const sam_hdr_t *hdr, kstring_t *m)
             kputc(']', m);
         }
     }
-    ksprintf(m, "%s\"evidence\": {\"member\": \"evidence.tsv.gz\", \"positions\": %lld, \"rows\": %lld, \"snv\": %lld, "
+    ksprintf(m, "%s\"evidence\": {\"members\": \"evidence/CONTIG.tsv.gz\", \"positions\": %lld, \"rows\": %lld, \"snv\": %lld, "
              "\"indel\": %lld, \"left_out_in_gvcf\": %lld}", pack_gvcfs_from_hc ? ", " : "}, ", P->n_pos, P->n_rows, P->n_snv, P->n_indel, P->n_in_gvcf);
     if (pack_prescanned && pk_acc(pack_prescanned, &P->bg) < 0) return -1;
     if (bg_write(TOOL, &P->bg, P->noise_path, P->nbulk ? P->germ_path : NULL) < 0) return -1;
@@ -1042,6 +1045,7 @@ int pack_main(int argc, char **argv)
     P.pmin = 2;
     P.gvcf_paths = calloc((size_t)argc, sizeof *P.gvcf_paths);
     P.bulks = calloc((size_t)argc, sizeof *P.bulks);
+    pack_tool = pack_gvcfs_from_hc ? "hcpileup" : "pack";
     optind = 1;   /* pack_main may run more than once in a process (scantk hcpileup) */
     while ((c = getopt_long(argc, argv, "T:g:o:@:s:b:h", lopts, NULL)) >= 0) {
         switch (c) {
@@ -1105,7 +1109,7 @@ int pack_main(int argc, char **argv)
     for (int i = 0; i < P.nbulk; i++) {
         char *bd = NULL;
         int r = crev_meta_read(TOOL, P.bulks[i], &P.bulk_samples[i], &bd);
-        if (r == 1) tool_err(TOOL, "-b %s has no %s: pack it again with scantk pack --is-bulk --donor ID", P.bulks[i], CREV_META_MEMBER);
+        if (r == 1) tool_err(TOOL, "-b %s has no %s: make it again with scantk hcpileup --is-bulk --donor ID", P.bulks[i], CREV_META_MEMBER);
         else if (r == 0 && !bd) tool_err(TOOL, "-b %s (%s) records no donor: set one with scantk crev set %s donor=ID",
                                          P.bulks[i], P.bulk_samples[i], P.bulks[i]);
         else if (r == 0 && P.donor && strcmp(bd, P.donor) != 0)
@@ -1247,7 +1251,7 @@ int pack_main(int argc, char **argv)
         else { P.n_pos = ev[0]; P.n_rows = ev[1]; P.n_snv = ev[2]; P.n_indel = ev[3]; P.n_in_gvcf = ev[4]; }
     }
     if (started == nworkers) {
-        crev_build_t o = {"pack", "scantk pack", in, ref, out, threads, scheme, 37, 0, on_read, on_done, add_members, &P,
+        crev_build_t o = {TOOL, pack_gvcfs_from_hc ? "scantk hcpileup" : "scantk-tools pack", in, ref, out, threads, scheme, 37, 0, on_read, on_done, add_members, &P,
                           P.spans, P.nj, P.ireads_path || P.single ? select_iread : NULL, pack_gvcfs_in_crev, 1,
                           P.single ? &P.ext : NULL};
         ret = crev_build(&o);
@@ -1256,9 +1260,9 @@ int pack_main(int argc, char **argv)
     pthread_mutex_lock(&P.mu); P.stop = 1; pthread_cond_broadcast(&P.cv); pthread_mutex_unlock(&P.mu);
     for (int w = 0; w < started; w++) pthread_join(th[w], NULL);
     if (ret == 0)
-        fprintf(stderr, "scantk pack: %s: %d chromosomes; pileups at %lld reference-block positions with >= %d <NON_REF> reads: "
+        fprintf(stderr, "scantk %s: %s: %d contigs; pileups at %lld reference-block positions with >= %d <NON_REF> reads: "
                 "%lld evidence rows (%lld SNV, %lld indel; %lld indels the GVCF names left out)\n",
-                out, P.nj, P.n_pos, P.pmin, P.n_rows, P.n_snv, P.n_indel, P.n_in_gvcf);
+                TOOL, out, P.nj, P.n_pos, P.pmin, P.n_rows, P.n_snv, P.n_indel, P.n_in_gvcf);
     if (ret == 0 && P.remove_gvcfs && remove_gvcfs(&P, out) < 0) ret = 1;
 
  done:

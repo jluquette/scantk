@@ -114,7 +114,7 @@ pub fn run(args: &[String], command: String) -> R<()> {
     for b in &bulks {
         let member = format!("bulk/{}.genotyped.vcf.gz", c0);
         let mut t = Tbx::open(&indexed_url(&b.2, &member))
-            .map_err(|_| format!("{}: no {} (scantk pack --is-bulk writes it)", b.2, member))?;
+            .map_err(|_| format!("{}: no {} (scantk hcpileup --is-bulk writes it)", b.2, member))?;
         if t.query(&c0)? {
             while let Some(line) = t.next()? {
                 let line = std::str::from_utf8(line).map_err(|_| format!("{}: {} is not UTF-8", b.2, member))?;
