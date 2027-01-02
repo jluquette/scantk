@@ -55,7 +55,20 @@ are not ported: they stay runnable through Java combine until Java is removed.
    positions, intervals, screens) and of stage 4's patched records, for the steps below.
 1. Stages 1-3 in Rust, checked against the Java dump.
 2. Stage 6 on the Java stage 1-5 results (dumped), checked against combine.vcf.
-3. Stage 4, checked against the dumped patched records.
+3. Stage 4, checked against the dumped patched records. Sub-steps (2027-01-02):
+   3a. Java dump stage5.haps.tsv: each shared region's recorded pooled haplotypes (span, padded span,
+       reference span, start, cigar, score, kmer, bases).
+   3b. Rescoring regions (lacked positions outside indel intervals, +-25, merged; every position active, so
+       GATK's band-pass profile cuts them at 300 bp) and the pooled assembly: every sample's reads at
+       MAPQ >= 60 (HC filters, one positional downsampler), finalized as HC does, assembled from the
+       participants' reads only (bulks, and --rescore-finders finders), with per-sample edge counts and
+       ScantkBranchPrune (SCANTK_PRUNE=1, bulks exempt), at most --max-haplotypes per graph. Checked
+       against 3a's haplotypes.
+   3c. Each lacking cell scored against the recorded haplotypes: its own reads (HC filters, its own
+       positional downsampler and random stream from the stage-4 start state), the region forced to the
+       recorded span, HaplotypeCaller's callRegion with assembly replaced by the haplotypes (source.rs
+       flow), with the MAPQ >= 1 pass; records at the cell's lacked loci become its patches. Checked
+       against stage5.override.*; then stage 6 on Rust patches, against combine.vcf.
 4. Stage 5, checked against the indel-interval calls in combine.vcf.
 5. In collate, in process: CREV members and reads read in place, one pass over each sample's reads,
    no temporary files; windows cut where no indel interval or rescoring region crosses, run in

@@ -2200,6 +2200,15 @@ public final class ScantkCombine extends GATKTool {
         // each stream draws from its own state of GATK's global generators, all starting from the state here
         // (the old stage-by-stage order drew rescoring, then each cell, then the indel stage, one after another)
         final RandomState start = RandomState.capture();
+        if (DUMP != null) {
+            // GATK's java.util.Random as stage 4 (and the indel stage) start: each read stream draws from a copy
+            try {
+                Files.createDirectories(Paths.get(DUMP));
+                Files.write(Paths.get(DUMP, "stage4.random.tsv"), (RandomState.describe() + "\n").getBytes());
+            } catch (final IOException ex) {
+                throw new UserException.CouldNotCreateOutputFile(DUMP, ex);
+            }
+        }
         try {
             for (final Work w : works) {
                 // the rescoring regions, as sharedRescore makes them
@@ -2944,6 +2953,30 @@ public final class ScantkCombine extends GATKTool {
                 // GATK's java.util.Random as stage 6 starts (QualByDepth's jitter draws from it)
                 try (java.io.PrintWriter rw = new java.io.PrintWriter(d + ".random.tsv")) {
                     rw.println(RandomState.describe());
+                }
+                // each shared region's recorded (pooled) haplotypes, as replayed for the scored cells
+                try (java.io.PrintWriter hw = new java.io.PrintWriter(d + ".haps.tsv")) {
+                    hw.println("contig\tid\tspan_start\tspan_end\tpad_start\tpad_end\tref_start\tref_end\thap\tstart_wrt_ref\tcigar\tscore\tkmer\tbases");
+                    for (final Work w : works) {
+                        for (final Shared s : w.shared) {
+                            if (s.rec == null) {
+                                continue;
+                            }
+                            final ScantkHaplotypeReuse.Region r = s.rec;
+                            for (int i = 0; i < r.haplotypes.size(); i++) {
+                                final org.broadinstitute.hellbender.utils.haplotype.Haplotype x = r.haplotypes.get(i);
+                                hw.println(r.span.getContig() + "\t" + s.id + "\t" + r.span.getStart() + "\t" + r.span.getEnd() + "\t"
+                                        + r.paddedSpan.getStart() + "\t" + r.paddedSpan.getEnd() + "\t" + r.refLoc.getStart() + "\t"
+                                        + r.refLoc.getEnd() + "\t" + i + "\t" + x.getAlignmentStartHapwrtRef() + "\t" + x.getCigar() + "\t"
+                                        + x.getScore() + "\t" + x.getKmerSize() + "\t" + x.getBaseString());
+                            }
+                            if (r.haplotypes.isEmpty()) {
+                                hw.println(r.span.getContig() + "\t" + s.id + "\t" + r.span.getStart() + "\t" + r.span.getEnd() + "\t"
+                                        + r.paddedSpan.getStart() + "\t" + r.paddedSpan.getEnd() + "\t" + r.refLoc.getStart() + "\t"
+                                        + r.refLoc.getEnd() + "\t-1\t.\t.\t.\t.\t.");
+                            }
+                        }
+                    }
                 }
                 for (final Cell c : cells) {
                     final VCFHeader h = new VCFHeader(c.reader.getFileHeader().getMetaDataInInputOrder(), Collections.singletonList(c.sample));
