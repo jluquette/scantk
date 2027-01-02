@@ -1040,3 +1040,27 @@ Against the lean JVM hc at 8 threads (613.3 CPU s): 79%. 32 threads cost 11% mor
   about 5%. Left at the default (Joe to decide).
 - GKL: htslib does not use Intel's GKL. GKL's compression (IntelDeflater, ISA-L/zlib-based) is a Java/JNI
   library for htsjdk; the Rust hc compresses with libdeflate through htslib's settings.
+
+### Options the CI tests need; GATK's output-name rule (2027-01-01, Joe)
+
+- Joe: no joint calling in the Rust hc (several -I, --emit-ref-confidence NONE): scantk's pipeline never
+  runs it (the goal is the parts scantk's single-cell analysis uses, not GATK in Rust). tests/e2e's joint
+  passes run on the Java hc (SCANTK_RUST_HC=0); its per-cell GVCF passes use the default (Rust) hc, now also
+  from the cell's CREV.
+- --max-reads-per-alignment-start N (GATK's default 50; 0: no downsampling): the positional downsampler's
+  target (settings "configure"). tests/hc/units.sh runs with the Rust hc at 2. per_contig_random.sh: its
+  non-random solo/both runs use the Rust hc; random downsampling (-Dscantk.downsampling=random) and
+  --per-contig-random-state false exist only in the Java hc, so those runs use it. bin/scantk refuses
+  -Dscantk.* in --java-options with the Rust hc (they select Java test modes and would be ignored).
+- Sequence dictionary check (GATK's SequenceDictionaryUtils as HaplotypeCaller runs it): contigs named by
+  both the reads and the reference have equal lengths and the same relative order, at least one is shared,
+  and for CRAM the reference holds every contig of the reads' header (htsjdk's CRAM rule). The tests'
+  chr22-only reference fails that last rule for CRAM/CREV input, as in GATK:
+  --disable-sequence-dictionary-validation [true] skips the check.
+- crev: input: bin/scantk puts build/ on HTS_PATH (the hfile_crev plugin) for the Rust hc, and shim.c
+  names the index (URL + ".crai") since htslib looks for a crev: URL's index as a local file.
+- Output by name, as htsjdk's writer: .gz/.bgz BGZF with a .tbi; anything else plain text without an index
+  (GATK adds a Tribble .idx, which nothing in scantk reads); .bcf refused.
+- Local CI on rust-hc after these: make all, _test, crev, preset, e2e (8 comparisons identical),
+  per_contig_random, hc_sites, pack_read_span, units pass; libscantk-check pending (dev log). The
+  walkthrough's 4643_neuron1 10 Mb hc (CRAM, --bulk) through the dictionary check: identical to before.

@@ -81,6 +81,7 @@ struct Ix {
     uw: u64,                                    // uncompressed bytes written
     lines: Vec<u8>, at: usize, pending: usize,  // GzOut line varints not yet pushed
     beg: i64, u: u64,                           // the last pushed line's begin and end byte
+    plain: Option<std::fs::File>,               // uncompressed output (a name without .gz, as GATK): no index
 }
 
 impl Ix {
@@ -89,10 +90,19 @@ impl Ix {
         let idx = unsafe { sk_tbx_idx_new(addr << 16) };
         if idx.is_null() { die("cannot start the tabix index"); }
         Ix { idx, tid: -1, contig: String::new(), names: Vec::new(), addr, blocks: Default::default(), uw: 0,
-             lines: Vec::new(), at: 0, pending: 0, beg: 0, u: 0 }
+             lines: Vec::new(), at: 0, pending: 0, beg: 0, u: 0, plain: None }
+    }
+    /// uncompressed output (the header already written to `f`): text only, no index
+    fn plain(f: std::fs::File) -> Ix {
+        Ix { idx: std::ptr::null_mut(), tid: -1, contig: String::new(), names: Vec::new(), addr: 0, blocks: Default::default(), uw: 0,
+             lines: Vec::new(), at: 0, pending: 0, beg: 0, u: 0, plain: Some(f) }
     }
     /// writes `g` at `addr` and pushes the lines it completes; `fresh`: g starts a new Gz (begins restart)
     fn feed(&mut self, w: *mut c_void, contig: &str, g: GzOut, fresh: bool) -> Result<(), String> {
+        if let Some(f) = self.plain.as_mut() {
+            use std::io::Write;
+            return f.write_all(&g.bytes).map_err(|e| e.to_string());
+        }
         if unsafe { bgzf_raw_write(w, g.bytes.as_ptr() as *const c_void, g.bytes.len()) } != g.bytes.len() as isize { return Err("write failed".into()); }
         for &(c, n) in &g.blocks {
             self.blocks.push_back((self.addr, self.uw, n as u64));
@@ -128,7 +138,11 @@ impl Ix {
         self.at = 0;
         Ok(())
     }
-    fn save(self, path: &str) {
+    fn save(mut self, path: &str) {
+        if let Some(f) = self.plain.take() {
+            drop(f);
+            return;
+        }
         if self.pending != 0 { die("tabix index: lines left unwritten"); }
         let c = CString::new(path).unwrap();
         // the reader's offset at the end: the start of the EOF block, written at `addr`
@@ -152,6 +166,9 @@ fn unit_bytes(o: &UnitOut, g: &GzOut) -> usize {
 /// Also each line's tabix interval (parsed here, in the worker) and length, for the writer's index.
 #[derive(Default)]
 struct Gz { text: Vec<u8>, comp: usize, scanned: usize, last_beg: i64, out: GzOut }
+
+/// the current output is uncompressed (set per output, before its traversal)
+static PLAIN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// A unit's BGZF blocks: bytes, each block's (compressed, uncompressed) size, and per line the varints
 /// zigzag(begin - previous begin), zigzag(end - begin), length with the newline.
@@ -183,6 +200,11 @@ impl Gz {
         Ok(())
     }
     fn block(&mut self, at: usize, n: usize) -> Result<(), String> {
+        if PLAIN.load(std::sync::atomic::Ordering::Relaxed) {
+            self.out.bytes.extend_from_slice(&self.text[at..at + n]);
+            self.out.blocks.push((n as u32, n as u32));
+            return Ok(());
+        }
         let o = self.out.bytes.len();
         self.out.bytes.resize(o + BGZF_MAX_BLOCK_SIZE, 0);
         let mut dlen = BGZF_MAX_BLOCK_SIZE;
@@ -203,7 +225,7 @@ fn die(m: &str) -> ! { eprintln!("scantk-hc-rs hc: {}", m); std::process::exit(1
 
 const USAGE: &str = "scantk-hc-rs hc -R REF.fa -I READS [-L CHROM[:START-END]|FILE ...] -O OUT.g.vcf.gz --dont-use-soft-clipped-bases \
   --emit-ref-confidence BP_RESOLUTION [--min-base-quality-score N] [--minimum-mapping-quality N] [--call-mmq N] \
-  [--count-pairs-once] [--low-mmq-scoring-min N] [--mmq-output MMQ:OUT.g.vcf.gz ...] [--dbsnp VCF] [--alleles VCF] [-@ THREADS] [--unit-size N] \
+  [--count-pairs-once] [--low-mmq-scoring-min N] [--max-reads-per-alignment-start N] [--disable-sequence-dictionary-validation] [--mmq-output MMQ:OUT.g.vcf.gz ...] [--dbsnp VCF] [--alleles VCF] [-@ THREADS] [--unit-size N] \
   [--i-reads-output OUT.bam] [--unit-random-cuts SEED] [--per-contig-random-state true] [--settings RECORDED]";
 
 /// The header as ScantkHC writes it (meta lines in htsjdk's order), for one sample.
@@ -311,6 +333,8 @@ pub fn hc_mode(a: &[String]) -> ! {
     let (mut min_bq, mut base_mmq, mut call_mmq, mut pairs, mut no_soft, mut erc) = (10, 20, None, false, false, String::new());
     let (mut threads, mut unit_size) = (1usize, 0i64);
     let mut low_min = -1;
+    let mut max_start = 50;
+    let mut dict_check = true;
     let mut unit_seed: Option<i64> = None;
     let num = |v: &str, k: &str| -> i32 { v.parse().unwrap_or_else(|_| die(&format!("{}: not a number: {}", k, v))) };
     let mut i = 0;
@@ -324,6 +348,8 @@ pub fn hc_mode(a: &[String]) -> ! {
             "--dont-use-soft-clipped-bases" => { let (v, n) = flag(i); no_soft = v; i += n; continue; }
             // each contig starts from the state a run of it alone would have: the Rust hc keeps no random
             // state (non-random downsampling only), so only the default is possible
+            // GATK's check that the reference and the reads name the same contigs with the same lengths
+            "--disable-sequence-dictionary-validation" => { let (v, n) = flag(i); dict_check = !v; i += n; continue; }
             "--per-contig-random-state" => {
                 let (v, n) = flag(i);
                 if !v { die("the Rust hc supports only --per-contig-random-state true"); }
@@ -340,6 +366,7 @@ pub fn hc_mode(a: &[String]) -> ! {
             "--minimum-mapping-quality" => base_mmq = num(&v, &a[i]),
             "--call-mmq" => call_mmq = Some(num(&v, &a[i])),
             "--low-mmq-scoring-min" => low_min = num(&v, &a[i]),
+            "--max-reads-per-alignment-start" => max_start = num(&v, &a[i]).max(0),
             "--emit-ref-confidence" | "-ERC" => erc = v,
             "--settings" => settings = Some(v),
             "-R" | "--reference" => refp = Some(v),
@@ -365,7 +392,7 @@ pub fn hc_mode(a: &[String]) -> ! {
     let contigs = intervals(&ivals, &refp).unwrap_or_else(|e| die(&e));
     let positions: i64 = contigs.iter().flat_map(|c| c.1.iter()).map(|&(a, b)| b - a + 1).sum();
     let opts = crate::settings::Opts { min_bq, call_mmq: call_mmq.unwrap_or(base_mmq), low_mmq: if call_mmq.is_some() { base_mmq } else { -1 }, pairs,
-        low_min: if low_min >= 0 { low_min } else { 20 } };
+        low_min: if low_min >= 0 { low_min } else { 20 }, max_start };
     let g = |x: Result<Vec<i32>, String>| x.unwrap_or_else(|e| die(&e));
     let cs = |x: &str| CString::new(x).unwrap();
     let hdr = {
@@ -376,6 +403,10 @@ pub fn hc_mode(a: &[String]) -> ! {
         rs_close(sp);
         h
     };
+    if dict_check {
+        let cram = reads.ends_with(".cram") || reads.ends_with("!/reads.cram");
+        check_dict(&hdr, &refp, cram).unwrap_or_else(|e| die(&format!("{}\n(--disable-sequence-dictionary-validation true skips this check)", e)));
+    }
     let rg_ids: Vec<String> = hdr.lines().filter(|l| l.starts_with("@RG\t"))
         .filter_map(|l| l.split('\t').find_map(|f| f.strip_prefix("ID:")).map(|x| x.to_string())).collect();
     // the settings GATK's objects gave Rust: computed (settings.rs), or replayed from a recorded file (tests)
@@ -389,7 +420,7 @@ pub fn hc_mode(a: &[String]) -> ! {
         let m: i32 = m.parse().unwrap_or_else(|_| die(&format!("--mmq-output must be MMQ:PATH, got '{}'", spec)));
         if m < base_mmq { die(&format!("--mmq-output {}: MMQ {} is below --minimum-mapping-quality {}", spec, m, base_mmq)); }
         if path.is_empty() || jobs.iter().any(|j| j.1 == path) { die(&format!("--mmq-output {}: missing or repeated output path", spec)); }
-        jobs.push((crate::settings::Opts { min_bq, call_mmq: m, low_mmq: -1, pairs: false, low_min: 20 }, path.to_string(), None));
+        jobs.push((crate::settings::Opts { min_bq, call_mmq: m, low_mmq: -1, pairs: false, low_min: 20, max_start }, path.to_string(), None));
     }
     if jobs.len() > 1 && settings.is_some() { die("--settings cannot be combined with --mmq-output"); }
     let many = jobs.len() > 1;
@@ -414,15 +445,27 @@ pub fn hc_mode(a: &[String]) -> ! {
     if samples.len() != 1 { die(&format!("{} samples in the reads' header (the Rust-only hc takes one)", samples.len())); }
     let cmd = format!("scantk-hc-rs hc {}", a.join(" "));
     let h = header(&refp, &samples[0], low_mmq, dbsnp.is_some(), &cmd).unwrap_or_else(|e| die(&e));
-    let co = cs(&outp);
-    let w = unsafe { sk_bgzf_open(co.as_ptr()) };
-    if w.is_null() { die(&format!("cannot write {}", outp)); }
-    let put = |t: &str| { if unsafe { sk_bgzf_write(w, t.as_ptr(), t.len()) } != 0 { die(&format!("writing {} failed", outp)); } };
-    put(&h);
-    // the header in whole blocks; from here the writer knows the true file offset (Ix.addr), which bgzf's
-    // own stops tracking once workers' blocks are copied in raw
-    if unsafe { bgzf_flush(w) } != 0 { die(&format!("writing {} failed", outp)); }
-    let mut ix = Ix::new(unsafe { sk_bgzf_tell(w) } >> 16);
+    // as GATK (htsjdk's writer by extension): .gz/.bgz block-compressed with a tabix index, anything else
+    // plain text (GATK would add a Tribble .idx, which nothing in scantk reads; not written)
+    let plain = !(outp.ends_with(".gz") || outp.ends_with(".bgz"));
+    if outp.ends_with(".bcf") { die(&format!("{}: BCF output is not supported (use .g.vcf.gz)", outp)); }
+    PLAIN.store(plain, std::sync::atomic::Ordering::Relaxed);
+    let (w, mut ix) = if plain {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&outp).unwrap_or_else(|e| die(&format!("cannot write {}: {}", outp, e)));
+        f.write_all(h.as_bytes()).unwrap_or_else(|e| die(&format!("writing {} failed: {}", outp, e)));
+        (std::ptr::null_mut(), Ix::plain(f))
+    } else {
+        let co = cs(&outp);
+        let w = unsafe { sk_bgzf_open(co.as_ptr()) };
+        if w.is_null() { die(&format!("cannot write {}", outp)); }
+        if unsafe { sk_bgzf_write(w, h.as_ptr(), h.len()) } != 0 { die(&format!("writing {} failed", outp)); }
+        // the header in whole blocks; from here the writer knows the true file offset (Ix.addr), which bgzf's
+        // own stops tracking once workers' blocks are copied in raw
+        if unsafe { bgzf_flush(w) } != 0 { die(&format!("writing {} failed", outp)); }
+        let a = unsafe { sk_bgzf_tell(w) } >> 16;
+        (w, Ix::new(a))
+    };
     // --i-reads-output: BAM through the same BGZF writer (no index, as ScantkHC)
     let iw = iout.as_ref().map(|p| {
         let c = cs(p);
@@ -567,6 +610,36 @@ pub fn hc_mode(a: &[String]) -> ! {
     std::process::exit(0)
 }
 
+/// GATK's sequence dictionary validation of the reads against the reference (SequenceDictionaryUtils, as
+/// HaplotypeCaller runs it): the contigs both name must have the same lengths and the same relative order,
+/// there must be at least one, and for CRAM the reference must hold every contig of the reads' header.
+fn check_dict(hdr: &str, refp: &str, cram: bool) -> Result<(), String> {
+    let fai = std::fs::read_to_string(format!("{}.fai", refp)).map_err(|e| format!("{}.fai: {}", refp, e))?;
+    let rf: Vec<(&str, i64)> = fai.lines().filter_map(|l| { let mut t = l.split('\t'); Some((t.next()?, t.next()?.parse().ok()?)) }).collect();
+    let rd: Vec<(&str, i64)> = hdr.lines().filter(|l| l.starts_with("@SQ\t")).filter_map(|l| {
+        let sn = l.split('\t').find_map(|f| f.strip_prefix("SN:"))?;
+        let ln = l.split('\t').find_map(|f| f.strip_prefix("LN:"))?.parse().ok()?;
+        Some((sn, ln))
+    }).collect();
+    let rix: std::collections::HashMap<&str, (usize, i64)> = rf.iter().enumerate().map(|(i, &(n, l))| (n, (i, l))).collect();
+    let mut last: Option<(usize, &str)> = None;
+    let mut common = 0;
+    for &(n, l) in &rd {
+        match rix.get(n) {
+            Some(&(i, rl)) => {
+                if rl != l { return Err(format!("the reads and the reference disagree on {}'s length ({} vs {}): a different reference?", n, l, rl)); }
+                if let Some((j, m)) = last { if i < j { return Err(format!("the reads' contigs {} and {} are in the other order in the reference", m, n)); } }
+                last = Some((i, n));
+                common += 1;
+            }
+            None if cram => return Err(format!("CRAM input: the reference has no contig {} (the reads' header names it)", n)),
+            None => {}
+        }
+    }
+    if common == 0 && !rd.is_empty() { return Err("the reads and the reference share no contig".into()); }
+    Ok(())
+}
+
 /// The -L intervals by contig, in the reference's order, each contig's merged where they overlap or abut
 /// (GATK's default interval merging). As GATK takes them: CHROM, CHROM:POS, CHROM:START-END, CHROM:START+
 /// (1-based, inclusive), or a file: .bed (0-based starts), .interval_list / .picard (Picard's, 1-based, @
@@ -660,8 +733,8 @@ fn intervals(ivals: &[String], refp: &str) -> Result<Vec<(String, Vec<(i64, i64)
 #[allow(clippy::too_many_arguments)]
 fn finish(w: *mut c_void, ix: Ix, outp: &str, contig: &str, nu: usize, total: DriveStats, t0: std::time::Instant,
           t1: std::time::Instant, positions: i64) {
-    if unsafe { sk_bgzf_close(w) } != 0 { die(&format!("closing {} failed", outp)); }
-    ix.save(outp);   // hts_idx_save_as adds .tbi
+    if !w.is_null() && unsafe { sk_bgzf_close(w) } != 0 { die(&format!("closing {} failed", outp)); }
+    ix.save(outp);   // hts_idx_save_as adds .tbi (none for plain output)
     eprintln!("scantk-hc-rs hc: {} in {} units, {} regions ({} active), {} lines; setup {:.2} s, traversal {:.2} s (wall)",
         contig, nu, total.regions, total.active, total.lines, (t1 - t0).as_secs_f64(), t1.elapsed().as_secs_f64());
     if total.lines as i64 != positions { die(&format!("{} lines for {} positions", total.lines, positions)); }

@@ -38,7 +38,14 @@ sk_reads *sk_reads_open(const char *path, const char *ref, int threads) {
     if (ref && *ref) hts_set_fai_filename(r->fp, ref);
     if (threads > 0) hts_set_threads(r->fp, threads);
     r->hdr = sam_hdr_read(r->fp);
-    r->idx = sam_index_load(r->fp, path);
+    if (strncmp(path, "crev:", 5) == 0) {
+        /* htslib looks for a crev: URL's index as a local file; name it (the plugin serves reads.cram.crai) */
+        size_t n = strlen(path);
+        char *ix = malloc(n + 6);
+        if (ix) { memcpy(ix, path, n); memcpy(ix + n, ".crai", 6); r->idx = sam_index_load2(r->fp, path, ix); free(ix); }
+    } else {
+        r->idx = sam_index_load(r->fp, path);
+    }
     r->b = bam_init1();
     if (!r->hdr || !r->idx || !r->b) {
         if (r->b) bam_destroy1(r->b);

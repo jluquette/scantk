@@ -2882,3 +2882,18 @@ region assembly (AssemblyRegionIterator's read cache) is a separate later step.
   hc for tests. shim.c builds with the Makefile's -Werror flags (_POSIX_C_SOURCE); CI installs
   libdeflate-dev. Regression through the plain launcher identical; BGZF level measured (rust-hc.md); the
   walkthrough now names the Rust hc (walkthrough_chr22_v5).
+- 2027-01-01 (cont.): CI run locally on rust-hc (submodule cloned from the local main checkout; merged
+  linux-build-fixes, which CI's Linux build needs). Pass: make all, scantk _test, crev, preset, hc_sites,
+  pack_read_span; e2e's single-sample GVCF part identical to GATK with the Rust hc. Fail: libscantk-check
+  (dbinom 6 of 25 bit-identical on O2 x86; 25 of 25 on CI's macOS: expected values from a Mac, pre-existing);
+  e2e's joint VCF part (ERC NONE, several -I; CREV input needs --disable-sequence-dictionary-validation),
+  units.sh and per_contig_random.sh (--max-reads-per-alignment-start): options the Rust hc refuses. The Rust
+  hc also writes BGZF to a plain .vcf name. ~/scan2.sh now puts scantk-rusthc/bin first on PATH (was
+  scantk-ireads, which is the main branch); the walkthrough uses plain `scantk hc`.
+- 2027-01-01 (cont.): per Joe: joint calling not ported (e2e's joint passes on the Java hc); the Rust hc
+  gained --max-reads-per-alignment-start, GATK's sequence dictionary check (and its off switch), crev:
+  input, and plain-text output for names without .gz. Local CI passes except libscantk-check: on Linux its
+  expected dbinom values differ because r-scan2 computes its Gauss-Hermite nodes at load time
+  (fastGHQuad::gaussHermiteData(128), LAPACK eigen), and Linux's nodes differ from the Mac-made table in
+  c/rough/gh128.h in the last bits; with Linux's nodes the check matches r-scan2 on Linux 25 of 25 (asked
+  Joe how to resolve). The Java trace line is now printed only when the JVM runs.

@@ -120,7 +120,6 @@ run_java() {  # run_java <main class> <tool> args...
     for f in "$ROOT/build/libscantkhc.dylib" "$ROOT/build/libscantkhc.so"; do
         [ -f "$f" ] && native="-Dscantk.native.lib=$f" && break
     done
-    trace "java [JVM options${user_opts:+:$user_opts}; class path: $(q "$HC_JAR") + $(q "$gj")] $main $(q "$@")"
     # Same system properties as GATK's launcher for a local jar.
     # shellcheck disable=SC2086
     # SCANTK_RUST_READS=1 (tests only, docs/notes/rust-hc.md piece A): the Rust launcher, whose JVM reads
@@ -134,10 +133,15 @@ run_java() {  # run_java <main class> <tool> args...
         die "SCANTK_RUST_HC=1: build/scantk-hc-rs not built (make build/scantk-hc-rs)"
     fi
     if [ "$tool" = ScantkHC ] && [ "${SCANTK_RUST_HC:-}" != 0 ] && [ "${SCANTK_RUST_READS:-}" != 1 ] && [ -x "$ROOT/build/scantk-hc-rs" ]; then
+        # -Dscantk.* properties select Java-hc test modes (e.g. -Dscantk.downsampling=random): never ignore them
+        case " $user_opts " in *" -Dscantk."*) die "--java-options $user_opts: -Dscantk.* options are for the Java hc (set SCANTK_RUST_HC=0)" ;; esac
         shift
+        # crev: inputs through htslib's plugin (build/hfile_crev.so)
+        export HTS_PATH="$ROOT/build${HTS_PATH:+:$HTS_PATH}"
         trace "scantk-hc-rs hc $(q "$@")"
         exec "$ROOT/build/scantk-hc-rs" hc "$@"
     fi
+    trace "java [JVM options${user_opts:+:$user_opts}; class path: $(q "$HC_JAR") + $(q "$gj")] $main $(q "$@")"
     local launch=("${JAVA:-java}")
     if [ "${SCANTK_RUST_READS:-}" = 1 ] && [ "$tool" = ScantkHC ]; then
         [ -x "$ROOT/build/scantk-hc-rs" ] || die "SCANTK_RUST_READS=1: build/scantk-hc-rs not built (make build/scantk-hc-rs)"

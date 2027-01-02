@@ -13,6 +13,7 @@ pub struct Opts {
     pub low_mmq: i32,    // --minimum-mapping-quality below --call-mmq (-1: no lower-MAPQ branch)
     pub pairs: bool,     // --count-pairs-once
     pub low_min: i32,    // --low-mmq-scoring-min (GATK's default: 20, --mapping-quality-threshold-for-genotyping)
+    pub max_start: i32,  // --max-reads-per-alignment-start (GATK's default 50; 0: no downsampling)
 }
 
 fn bump(x: f64, d: i64) -> f64 { f64::from_bits((x.to_bits() as i64 + d) as u64) }
@@ -98,7 +99,7 @@ pub fn build(o: &Opts, rg_ids: &[String]) -> Recorded {
     let mut m: HashMap<String, Vec<Vec<u8>>> = HashMap::new();
     let low = o.low_mmq >= 0;
     let (mins, maxs) = if low { (vec![o.call_mmq, o.low_mmq], vec![256, o.call_mmq]) } else { (vec![o.call_mmq], vec![256]) };
-    m.insert("configure".into(), vec![i32s(&mins), i32s(&maxs), i32s(&[50])]);
+    m.insert("configure".into(), vec![i32s(&mins), i32s(&maxs), i32s(&[o.max_start])]);
     let q = qprob_table();
     let jac = crate::geno::jacobian();
     let mut d = q.clone();
@@ -173,7 +174,8 @@ pub fn check_mode(a: &[String]) -> ! {
     }
     let ids: Vec<String> = r.part("samples", 0).map(|p| p.split(|&c| c == 0).filter(|x| !x.is_empty())
         .map(|x| String::from_utf8_lossy(x).into_owned()).collect()).unwrap_or_default();
-    let o = Opts { min_bq: get("--min-bq", 10), call_mmq: get("--call-mmq", 60), low_mmq: get("--low-mmq", 1), pairs: a.iter().any(|x| x == "--pairs"), low_min: get("--low-scoring-min", 20) };
+    let o = Opts { min_bq: get("--min-bq", 10), call_mmq: get("--call-mmq", 60), low_mmq: get("--low-mmq", 1), pairs: a.iter().any(|x| x == "--pairs"), low_min: get("--low-scoring-min", 20),
+        max_start: get("--max-reads-per-alignment-start", 50) };
     let mine = build(&o, &ids);
     let mut bad = 0;
     let mut names: Vec<&String> = mine.0.keys().collect();
