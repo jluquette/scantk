@@ -12,6 +12,7 @@ use std::os::raw::{c_char, c_int, c_void};
 use crate::bam::{self, Rec};
 
 extern "C" {
+    fn sk_set_ftz();
     fn sk_reads_open(path: *const c_char, refp: *const c_char, threads: c_int) -> *mut c_void;
     fn sk_reads_header(r: *mut c_void, len: *mut usize) -> *const c_char;
     fn sk_reads_query(r: *mut c_void, region: *const c_char) -> c_int;
@@ -637,6 +638,7 @@ pub fn combine_mode(a: &[String]) -> ! {
     let die = |m: String| -> ! { eprintln!("scantk-hc-rs combine: {}", m); std::process::exit(1) };
     let o = parse(a).unwrap_or_else(|e| die(e));
     let mut c = Combine::new(o).unwrap_or_else(|e| die(e));
+    unsafe { sk_set_ftz() };   // PairHMM under flush-to-zero, as GKL's init sets it for GATK (and scantk hc does)
     c.stages123().unwrap_or_else(|e| die(e));
     c.dump("stage3").unwrap_or_else(|e| die(e));
     if let Ok(dir) = std::env::var("SCANTK_COMBINE_FROM") {
@@ -647,6 +649,12 @@ pub fn combine_mode(a: &[String]) -> ! {
             // step 4b: the indel stage's regions and screens against Java's
             let (n, d) = crate::combine5::check_regions(&c, &e, &format!("{}/stage5.indelregions.tsv", dir)).unwrap_or_else(|e| die(e));
             eprintln!("scantk-hc-rs combine: stage 5 regions: {} regions, {} differences from Java; {:.1} s", n, d, t0.elapsed().as_secs_f64());
+            std::process::exit(if d == 0 { 0 } else { 1 });
+        }
+        if std::env::var("SCANTK_COMBINE_STAGE5").ok().as_deref() == Some("calls") {
+            // step 4d: the indel stage's calls against Java's
+            let (n, same, d) = crate::combine5::check_indel_calls(&c, &e, &dir).unwrap_or_else(|e| die(e));
+            eprintln!("scantk-hc-rs combine: stage 5 calls: {} kept; {} identical, {} differ; {:.1} s", n, same, d, t0.elapsed().as_secs_f64());
             std::process::exit(if d == 0 { 0 } else { 1 });
         }
         if std::env::var("SCANTK_COMBINE_STAGE5").ok().as_deref() == Some("haps") {
@@ -672,9 +680,20 @@ pub fn combine_mode(a: &[String]) -> ! {
             Ok(m) => eprintln!("scantk-hc-rs combine: stage 4 vs Java: {}", m),
             Err(e) => eprintln!("scantk-hc-rs combine: stage 4 check: {}", e),
         }
-        // step 2: stage 6 on Java's stage 1-5 results, with Rust's stage 4 overrides (SCANTK_COMBINE_JAVA_OVERRIDES=1: Java's)
+        // step 4: the indel stage (GATK's generator as stage 4 starts: its initial seed; no draws before)
+        let t2 = std::time::Instant::now();
+        let mut rng = crate::ggvcf::JRandom::new(47382911);
+        let indel: Vec<String> = crate::combine5::indel_calls(&c, &e, &mut rng).unwrap_or_else(|e| die(e)).into_iter().flatten().collect();
+        let java_indel: Vec<String> = std::fs::read_to_string(format!("{}/stage5.indelcalls.vcf", dir)).unwrap_or_default()
+            .lines().filter(|l| !l.starts_with('#')).map(String::from).collect();
+        let same = indel.iter().zip(&java_indel).filter(|(a, b)| a == b).count();
+        eprintln!("scantk-hc-rs combine: stage 5: {} indel calls; vs Java: {} identical of {}; {:.1} s", indel.len(), same, java_indel.len(), t2.elapsed().as_secs_f64());
+        // stage 6 on Java's stage 1-3 bookkeeping, with Rust's stage 4 overrides and stage 5 calls
+        // (SCANTK_COMBINE_JAVA_OVERRIDES=1 / SCANTK_COMBINE_JAVA_INDELS=1: Java's)
         let java_over = std::env::var("SCANTK_COMBINE_JAVA_OVERRIDES").ok().as_deref() == Some("1");
-        let (text, n) = crate::combine6::stage6_from(&c, &dir, if java_over { None } else { Some(&over) }).unwrap_or_else(|e| die(e));
+        let java_ind = std::env::var("SCANTK_COMBINE_JAVA_INDELS").ok().as_deref() == Some("1");
+        let (text, n) = crate::combine6::stage6_from(&c, &dir, if java_over { None } else { Some(&over) },
+                                                     if java_ind { None } else { Some(&indel) }).unwrap_or_else(|e| die(e));
         std::fs::write(&c.o.output, text).unwrap_or_else(|e| die(format!("{}: {}", c.o.output, e)));
         eprintln!("scantk-hc-rs combine: stage 6 from {}: {} positions genotyped, {} skipped (alleles all dropped), low-pass allele mismatches {}",
                   dir, n.genotyped, n.dropped_skipped, n.low_mismatch);

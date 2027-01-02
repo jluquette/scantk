@@ -792,7 +792,26 @@ thread_local! {
     static UPSTREAM_DELS: RefCell<(i32, Vec<(i64, i64)>)> = const { RefCell::new((-1, Vec::new())) };
     /// 4g (ii): the last region's VCF text (region mode)
     static LAST_LINES: RefCell<Option<String>> = const { RefCell::new(None) };
+    /// combine's indel stage: the last region's calls (region mode, any number of samples)
+    static LAST_CALLS: RefCell<Vec<VCall>> = const { RefCell::new(Vec::new()) };
 }
+
+thread_local! {
+    /// profiling (combine's indel stage): finalize, flow before genotyping, genotyping reads, likelihoods
+    /// (high, low), sites and calls
+    pub static PROF: RefCell<[f64; 6]> = const { RefCell::new([0.0; 6]) };
+}
+pub fn prof_add(i: usize, t: std::time::Instant) { PROF.with(|p| p.borrow_mut()[i] += t.elapsed().as_secs_f64()); }
+
+/// One call of a region (combine's joint VCF-mode engine builds its records from these): start, alleles
+/// (reverse-trimmed), log10 error, genotypes (GT, GQ, PL), MLEAC/MLEAF, and annotate_call's string.
+pub struct VCall {
+    pub start: i64, pub alleles: Vec<Vec<u8>>, pub log10_err: f64,
+    pub gts: Vec<(i32, i32, i32, Vec<i32>)>, pub mleac: Vec<i32>, pub mleaf: Vec<f64>, pub an: String,
+}
+
+/// The last region's calls (emptied).
+pub fn take_last_calls() -> Vec<VCall> { LAST_CALLS.with(|l| std::mem::take(&mut *l.borrow_mut())) }
 
 /// GenotypingEngine.calculateGenotypes (HC: forceKeepAllele, USE_PLS_TO_ASSIGN, no posteriors, ploidy 2).
 /// alleles: the merged site's alleles (reference first, <NON_REF> last if present); pls: per sample.
@@ -877,20 +896,61 @@ pub fn calculate_genotypes_opt(alleles: &[Vec<u8>], pls: &[Option<&[i32]>], noda
     let mut an = 0i64;
     for (si, gl) in all_gls.iter().enumerate() {
         let Some(gl) = gl.as_ref().filter(|_| !nodata[si]) else { gts.push((-1, -1, -1, Vec::new())); continue };
-        let lk = subset_gls(gl, &keep);
-        let mut pl = gls_to_pls(&lk);
-        let b = max_index(&lk);
-        let (x, y) = np[b];
-        let gq = gq_log10(b, &lk)?;
-        let (g0, g1) = if alleles[keep[x]] == NON_REF || alleles[keep[y]] == NON_REF {
-            pl = vec![0; pl.len()];
-            (0, 0)
-        } else if b == 0 && gq > -0.1 { (-1, -1) } else { (x as i32, y as i32) };
-        if g0 >= 0 { an += 2; }
-        gts.push((g0, g1, pl_round(gq * -10.0), pl));
+        let g = assign_pls(alleles, gl, &keep, &np)?;
+        if g.0 >= 0 { an += 2; }
+        gts.push(g);
     }
     let mleaf = mle.iter().map(|&c| jmin(1.0, c as f64 / an as f64)).collect();
     Ok(Some(Call { alleles: keep, log10_err: log10_conf, low_qual: !passes_call, gts, mleac: mle, mleaf }))
+}
+
+/// AlleleSubsettingUtils.subsetAlleles + makeGenotypeCall (USE_PLS_TO_ASSIGN) for one sample: its likelihoods
+/// (PL / -10 over `alleles`) subset to `keep`; (GT, GT, GQ, PL).
+fn assign_pls(alleles: &[Vec<u8>], gl: &[f64], keep: &[usize], np: &[(usize, usize)]) -> Result<(i32, i32, i32, Vec<i32>), String> {
+    let lk = subset_gls(gl, keep);
+    let mut pl = gls_to_pls(&lk);
+    let b = max_index(&lk);
+    let (x, y) = np[b];
+    let gq = gq_log10(b, &lk)?;
+    let (g0, g1) = if alleles[keep[x]] == NON_REF || alleles[keep[y]] == NON_REF {
+        pl = vec![0; pl.len()];
+        (0, 0)
+    } else if b == 0 && gq > -0.1 { (-1, -1) } else { (x as i32, y as i32) };
+    Ok((g0, g1, pl_round(gq * -10.0), pl))
+}
+
+thread_local! {
+    /// scantk combine --panel-sample: per sample index of the joint engine, whether it is a panel sample
+    static PANEL: RefCell<Vec<bool>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Sets the joint engine's panel samples (empty: none).
+pub fn set_panel(v: Vec<bool>) { PANEL.with(|p| *p.borrow_mut() = v); }
+
+/// ScantkPanel.call: with both run and panel samples, the call (QUAL, surviving alleles, MLEAC/MLEAF) from the
+/// run samples alone; the panel samples then genotyped at its alleles from their PLs.
+pub fn calculate_genotypes_panel(alleles: &[Vec<u8>], pls: &[Vec<i32>], given: &[Event], start: i64, a: &CallArgs)
+        -> Result<Option<Call>, String> {
+    let panel = PANEL.with(|p| p.borrow().clone());
+    if panel.len() != pls.len() || !panel.iter().any(|&x| x) || panel.iter().all(|&x| x) {
+        return calculate_genotypes(alleles, pls, given, start, a);
+    }
+    let run: Vec<Vec<i32>> = pls.iter().zip(&panel).filter(|x| !*x.1).map(|x| x.0.clone()).collect();
+    let Some(mut c) = calculate_genotypes(alleles, &run, given, start, a)? else { return Ok(None) };
+    let np = diploid(c.alleles.len());
+    let mut gts = Vec::with_capacity(pls.len());
+    let mut ri = 0;
+    for (p, &pan) in pls.iter().zip(&panel) {
+        if pan {
+            let gl: Vec<f64> = p.iter().map(|&x| x as f64 / -10.0).collect();
+            gts.push(assign_pls(alleles, &gl, &c.alleles, &np)?);
+        } else {
+            gts.push(c.gts[ri].clone());
+            ri += 1;
+        }
+    }
+    c.gts = gts;
+    Ok(Some(c))
 }
 
 // ---- 4d (v): reverse allele trimming and physical phasing ----
@@ -1308,7 +1368,10 @@ pub fn gls_impl(ints: &[i32], bytes: &[u8], out: &mut Vec<i32>,
         }
         out.push(ns as i32);
         let mut pre = Vec::new();
-        match region_lik(&haps, is_ref, &per, Some(&pfilt), rp, ref_start, Some(&mut pre))? {
+        let tl = std::time::Instant::now();
+        let rl = region_lik(&haps, is_ref, &per, Some(&pfilt), rp, ref_start, Some(&mut pre));
+        prof_add(3, tl);
+        match rl? {
             Some(v) => { smps = v; out.extend_from_slice(&pre); }
             None => { out.clear(); out.push(-3); return Ok(()); }
         }
@@ -1318,7 +1381,10 @@ pub fn gls_impl(ints: &[i32], bytes: &[u8], out: &mut Vec<i32>,
             for (smp, w) in lw {
                 pl.get_mut(*smp as usize).ok_or("region: sample index")?.push(w);
             }
-            match region_lik(&haps, is_ref, &pl, None, rp, ref_start, None)? {
+            let tl = std::time::Instant::now();
+            let rl = region_lik(&haps, is_ref, &pl, None, rp, ref_start, None);
+            prof_add(4, tl);
+            match rl? {
                 Some(v) => low = Some(v),
                 None => { out.clear(); out.push(-3); return Ok(()); }
             }
@@ -1365,7 +1431,7 @@ pub fn gls_impl(ints: &[i32], bytes: &[u8], out: &mut Vec<i32>,
             let mut alleles = vec![st.refa.clone()];
             alleles.extend(st.alts.iter().cloned());
             if non_ref { alleles.push(NON_REF.to_vec()); }
-            match calculate_genotypes(&alleles, &all, given, st.loc, ca) {
+            match calculate_genotypes_panel(&alleles, &all, given, st.loc, ca) {
                 Err(_) => out.push(-2),
                 Ok(None) => out.push(0),
                 Ok(Some(c)) => {
@@ -1401,6 +1467,10 @@ pub fn gls_impl(ints: &[i32], bytes: &[u8], out: &mut Vec<i32>,
                 }
             }
         }
+    }
+    if call.is_some() && annotate {
+        LAST_CALLS.with(|l| *l.borrow_mut() = pcalls.iter().zip(&vrecs).map(|(p, v)| VCall { start: p.start, alleles: p.alleles.clone(),
+            log10_err: v.log10_err, gts: v.gts.clone(), mleac: v.mleac.clone(), mleaf: v.mleaf.clone(), an: v.an.clone() }).collect());
     }
     if call.is_some() {
         // 4d (v) block first: ncalls, per call: start, nalleles, per allele: length, bases; phased, 0|1, PS,

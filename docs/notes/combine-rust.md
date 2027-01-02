@@ -136,3 +136,29 @@ are not ported: they stay runnable through Java combine until Java is removed.
   than ~2 kb. CPU (one thread, wall = CPU): assembly 7.5 / 8.8 s (Java 12.0 / 13.4), scoring 14.2 / 24.6 s
   (Java 7.2 / 9.0): the Rust scoring decodes each cell's reads again and sets up an engine per cell; step 5
   decodes once. make test and make e2e pass.
+- 2027-01-02: step 4 done: rust/hc/src/combine5.rs, stage 5 (the joint indel stage) as decodeOnce runs it with
+  --indel-regions activity. 4a: Java dumps stage5.indelregions.tsv and stage5.indelhaps.tsv. 4b: the regions
+  from HaplotypeCallerEngine.isActive's multi-sample path (activity.rs at_ms: per-sample ref-vs-any
+  likelihoods as integer PLs, samples in splitContextBySampleName's HashMap order, calculateGenotypes on
+  (N, <FAKE_ALT>) at confidence 4 with its own deletion memory) over the pooled stream: every region's
+  spans, read count and screen equal Java's (4,520 and 6,034). 4c: the screened assemblies: every region's
+  haplotypes equal Java's (2,361 and 3,086 assembled). 4d: the assembly replayed through the hc flow in VCF
+  mode over a Source holding every cell's read groups (samples in name order), the MAPQ 1-59 reads of all
+  cells for AD_MMQ1/DP_MMQ1, records built from annotate_call (MQ from RAW_MQandDP, QD with GATK's jitter,
+  FS/SOR, AC/AF/AN, MLEAC/MLEAF, InbreedingCoeff), QUAL >= 30 inside an interval, SCANTK_NHAP/HAPCAP: every
+  kept call's text equals Java's (2,119 and 2,982). Then combine.vcf with stages 4 and 5 from Rust (stage 6
+  still reads Java's stage 1-3 bookkeeping): checker SAME on both regions (0 other differences).
+  Found on the way: (1) --panel-sample: ScantkPanel (the run samples alone decide the call; panel samples
+  genotyped at its alleles) is now geno::calculate_genotypes_panel. (2) dbSNP matching lacked Event's
+  minimal representation (common suffix) for biallelic pieces; hc's GVCF calls are never biallelic
+  (<NON_REF>) so only dbSNP records were affected there: a latent hc difference from Java for biallelic
+  dbSNP records such as CTT/CT, now fixed (dbsnp.rs minimal). (3) In VCF mode FisherStrand/SOR take every
+  sample's strand table, called or not (no SB genotype field): annot::set_sb_uncalled. (4) GQ written
+  capped at 99. (5) combine did not set flush-to-zero before PairHMM (hc does, as GKL does for GATK): the
+  float kernel ran on denormals, 6x slower in the indel stage (262 -> 44 s genotyping on region 1) and
+  also the cause of stage 4 scoring's slowness (14.2 -> 10.9 s); output unchanged. The GATK generator's
+  stage-4 state is its initial seed (47382911): nothing draws before stage 4.
+  CPU, whole Rust combine (one thread): 179 / 259 s, peak 2.9 / 3.4 GB (Java 359 / 489 s, 2.4 / 3.3 GB).
+  Stage 5: 58 / 111 s (Java: 40 s wall with 4 PairHMM threads on region 1). Memory is higher than it needs
+  to be: the indel stage keeps every pooled read of a work interval (no store compaction yet; step 5).
+  make test and make e2e pass.

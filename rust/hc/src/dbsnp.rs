@@ -43,10 +43,23 @@ pub fn events(start: i64, alleles: &[&[u8]]) -> Vec<(i64, Vec<u8>, Vec<u8>)> {
     if alts.is_empty() {
         return Vec::new(); // not a variant
     }
+    // Event's constructor: makeMinimalRepresentation (the common suffix) of each biallelic piece
     if alts.len() == 1 {
-        return vec![(start, refa.to_vec(), alts[0].to_vec())];
+        return vec![minimal(start, refa, alts[0])];
     }
-    alts.iter().map(|alt| trim(start, refa, alt, true)).collect()
+    alts.iter().map(|alt| { let (p, r, a) = trim(start, refa, alt, true); minimal(p, &r, &a) }).collect()
+}
+
+/// Event.makeMinimalRepresentation: unless either allele has length 1 or their last bases differ, the
+/// common suffix removed.
+fn minimal(start: i64, refa: &[u8], alt: &[u8]) -> (i64, Vec<u8>, Vec<u8>) {
+    if refa.len() == 1 || alt.len() == 1 || refa.last() != alt.last() {
+        return (start, refa.to_vec(), alt.to_vec());
+    }
+    let min = refa.len().min(alt.len());
+    let mut k = 0;
+    while k < min && refa[refa.len() - 1 - k] == alt[alt.len() - 1 - k] { k += 1; }
+    (start, refa[..refa.len() - k].to_vec(), alt[..alt.len() - k].to_vec())
 }
 
 /// trimAlleles(vc, fwd, true) on a biallelic (REF, ALT).
@@ -168,6 +181,9 @@ mod tests {
     fn trims() {
         // biallelic: as is
         assert_eq!(events(10, &[b"AT", b"A"]), vec![(10, b"AT".to_vec(), b"A".to_vec())]);
+        // biallelic: the minimal representation (Event's constructor)
+        assert_eq!(events(10, &[b"AAAATTAAATT", b"AAAATT"]), vec![(10, b"AAAATT".to_vec(), b"A".to_vec())]);
+        assert_eq!(events(10, &[b"CTT", b"CT"]), vec![(10, b"CT".to_vec(), b"C".to_vec())]);
         // multiallelic, a length-1 allele: as is
         assert_eq!(events(10, &[b"A", b"C", b"G"])[1], (10, b"A".to_vec(), b"G".to_vec()));
         // ATT -> AT, ATT -> A: (ATT, AT) trims to (AT, A)

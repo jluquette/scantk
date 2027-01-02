@@ -42,7 +42,7 @@ pub struct Recorded {
 }
 
 /// htsjdk's SAMRecordCoordinateComparator (MergingSamRecordIterator's order over one dictionary).
-fn coord_cmp(a: &Rec, b: &Rec) -> std::cmp::Ordering {
+pub(crate) fn coord_cmp(a: &Rec, b: &Rec) -> std::cmp::Ordering {
     use std::cmp::Ordering::*;
     let (ta, tb) = (a.tid(), b.tid());
     let c = if ta == -1 { if tb == -1 { Equal } else { Greater } } else if tb == -1 { Less } else { ta.cmp(&tb) };

@@ -382,6 +382,14 @@ pub fn inbreeding_coeff(gts: &[(i32, i32, i32, Vec<i32>)], nalt: usize) -> Optio
     Some(jfmt(f, 4))
 }
 
+thread_local! {
+    /// combine's VCF-mode engine: uncalled genotypes' strand table too (" SBU=..."; FisherStrand and
+    /// StrandOddsRatio count every sample's reads when no genotype carries SB)
+    static SB_UNCALLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub fn set_sb_uncalled(on: bool) { SB_UNCALLED.with(|x| x.set(on)); }
+
 /// One sample's evidence at a site: reads (kept, then filterNonPassingReads' overlapping reads) and the
 /// likelihoods [allele][read] over the likelihood alleles (0 for the added reads).
 pub struct Evidence<'a> { pub reads: Vec<&'a ARead>, pub lk: Vec<Vec<f64>> }
@@ -442,7 +450,9 @@ pub fn annotate(la: &[Vec<u8>], call: &[usize], start: i64, end: i64, ev: &[Evid
             ad = b;
             dp = 0.max(dp - (nr as i32 - names));
         }
-        let mut line = if called { format!("AD={} DP={} SB={}", join(&ad), dp, join(&sb)) } else { "AD=- DP=- SB=-".to_string() };
+        let mut line = if called { format!("AD={} DP={} SB={}", join(&ad), dp, join(&sb)) }
+            else if SB_UNCALLED.with(|x| x.get()) { format!("AD=- DP=- SB=- SBU={}", join(&sb)) }
+            else { "AD=- DP=- SB=-".to_string() };
         if let Some(low) = low {
             // ScantkLowMq.annotateCall: every genotype; an uncalled one has no AD/DP (zeros, sum)
             let (ad0, dp0) = if called { (ad.clone(), dp) } else { (vec![0; call.len()], 0) };

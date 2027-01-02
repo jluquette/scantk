@@ -92,6 +92,8 @@ pub struct Source {
     flow_ref: Option<crate::regions::RefCache>,           // the current contig's reference for the flow
     /// combine stage 4: haplotypes to genotype against instead of assembling (ScantkHaplotypeReuse.replay)
     replay: Option<Vec<crate::asm::Hap>>,
+    /// combine's indel stage: VCF mode (no reference records; the calls through geno::take_last_calls)
+    pub(crate) vcf: bool,
     pub error: Option<String>,
 }
 
@@ -286,7 +288,7 @@ pub extern "C" fn rs_open(path: *const c_char, refp: *const c_char) -> *mut Sour
     Box::into_raw(Box::new(Source { c, contig_len, branches: Vec::new(), pileups: Vec::new(), consts: None, rc: None,
         fai, rargs: None, makers: Vec::new(), ended: false, region_out: Vec::new(),
         iread_hi: None, defer_inactive: false, pending_inactive: None, lean_hi: Vec::new(), lean_lo: Vec::new(), lean_bytes: Vec::new(), inactive_text: None, lean_span: (0, 0), lean_region: (0, 0), lean_ref: Vec::new(), geno_min_mq: 0, fin_token: 0, fin_reads: Vec::new(), fin_orig: Vec::new(), fin_off: Vec::new(), rg_sample: std::collections::HashMap::new(), geno: Vec::new(), geno_filt: Vec::new(), geno_out: Vec::new(), reach_at: [0, 0], reach: [0, 0], times: [0.0; 6],
-        store: Store::new(), store_off: Seq::new(), rank: Seq::new(), rank_at: (-2, -2, 0), query_from: 0, n: 0, lean: false, low_branch: None, compacted: 0, peak_held: 0, contig_name: String::new(), dbsnp: None, contig_tid: -1, flow: None, forced: None, flow_ref: None, replay: None, error: None }))
+        store: Store::new(), store_off: Seq::new(), rank: Seq::new(), rank_at: (-2, -2, 0), query_from: 0, n: 0, lean: false, low_branch: None, compacted: 0, peak_held: 0, contig_name: String::new(), dbsnp: None, contig_tid: -1, flow: None, forced: None, flow_ref: None, replay: None, vcf: false, error: None }))
 }
 
 /// Branches k = 0..n: MAPQ in [min[k], max[k]); target 0: no downsampling.
@@ -1038,6 +1040,7 @@ fn flow(s: &mut Source, token: i64) -> Result<Option<String>, String> {
     let padding = s.rargs.as_ref().map(|a| a.padding).unwrap_or(0);
     // referenceModelForNoVariation (with ScantkLowMq's and ScantkPairs' additions)
     let no_var = |s: &Source| -> Result<Option<String>, String> {
+        if s.vcf { return Ok(Some(String::new())); }
         let (c, kc) = (s.consts.as_ref().unwrap(), s.rc.as_ref().unwrap());
         let x = crate::geno::RecCtx { contig: &s.contig_name, c, kc, span: s.lean_region, pad: s.lean_span, refb: &s.lean_ref,
             fin: &s.fin_reads, min_mq: s.flow.as_ref().unwrap().min_mq, padding, contig_len: clen, gpad: (0, 0),
@@ -1100,7 +1103,9 @@ fn flow(s: &mut Source, token: i64) -> Result<Option<String>, String> {
     let variation = if given.is_empty() { haps.iter().any(|h| !h.is_ref) } else { t.iter().any(|h| !h.is_ref) };
     // reads for genotyping (the trimmed region's padded span)
     let min_mq = s.flow.as_ref().unwrap().min_mq;
+    let tg = std::time::Instant::now();
     if lean_geno_run(s, pv.0, pv.1, min_mq)? < 0 { return skip(7); }
+    crate::geno::prof_add(2, tg);
     if dbg { eprintln!("FLOWDBG  trimmed={} variation={} geno={}", t.len(), variation, s.geno.len()); }
     if !(variation && t.len() > 1) { return no_var(s); }
     if s.geno.is_empty() { return no_var(s); }
@@ -1132,8 +1137,11 @@ fn flow(s: &mut Source, token: i64) -> Result<Option<String>, String> {
     for h in &t { ints.push(h.is_ref as i32); }
     ints.push(f.pairs as i32);
     let _ = crate::geno::take_last_lines();
+    let tr = std::time::Instant::now();
     lean_region_run(s, token, &ints, &bytes)?;
+    crate::geno::prof_add(5, tr);
     if s.geno_out.first().map_or(true, |&x| x < 0) { return skip(8); }
+    if s.vcf { return Ok(Some(String::new())); }
     Ok(crate::geno::take_last_lines())
 }
 
@@ -1165,9 +1173,12 @@ pub(crate) fn score_region(s: &mut Source, contig: &str, span: (i64, i64), pad: 
     s.lean_span = pad;
     s.lean_region = span;
     s.lean_ref = s.flow_ref.as_mut().unwrap().get(s.fai, pad.0, pad.1)?.to_vec();
+    let t0 = std::time::Instant::now();
     lean_finalize(s)?;
+    crate::geno::prof_add(0, t0);
     s.replay = replay.map(|h| h.to_vec());
     let _ = crate::geno::take_last_lines();
+    let _ = crate::geno::take_last_calls();
     let r = flow(s, s.fin_token);
     s.replay = None;
     r?.ok_or_else(|| format!("{}:{}-{}: a region the Rust flow does not cover", contig, span.0, span.1))

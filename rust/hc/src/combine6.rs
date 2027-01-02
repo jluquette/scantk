@@ -574,7 +574,8 @@ fn text_lines(path: &str, header_only: bool) -> R<Vec<String>> {
 }
 
 /// `over`: the Rust stage 4's overrides per cell (None: Java's, from the dump).
-pub fn stage6_from(c: &crate::combine::Combine, dir: &str, over: Option<&[BTreeMap<i64, String>]>) -> R<(String, Counts)> {
+pub fn stage6_from(c: &crate::combine::Combine, dir: &str, over: Option<&[BTreeMap<i64, String>]>,
+                   indel: Option<&[String]>) -> R<(String, Counts)> {
     use std::collections::BTreeSet;
     let rd = |n: &str| std::fs::read_to_string(format!("{}/stage5.{}", dir, n)).map_err(|e| format!("{}/stage5.{}: {}", dir, n, e));
     // union / dropped positions and indel intervals, as Java left them after stage 5
@@ -599,7 +600,10 @@ pub fn stage6_from(c: &crate::combine::Combine, dir: &str, over: Option<&[BTreeM
                           emit_all_confident: false, keep_all: false, max_alt: 6, contig: 0 };
     let mut counts = Counts { genotyped: 0, dropped_skipped: 0, low_mismatch: 0 };
     let mut body: Vec<(i64, String)> = Vec::new();
-    let indel_lines: Vec<String> = rd("indelcalls.vcf")?.lines().filter(|l| !l.starts_with('#')).map(String::from).collect();
+    let indel_lines: Vec<String> = match indel {
+        Some(v) => v.to_vec(),
+        None => rd("indelcalls.vcf")?.lines().filter(|l| !l.starts_with('#')).map(String::from).collect(),
+    };
     let mut contigs: Vec<String> = Vec::new();
     for w in &c.works {
         if !contigs.contains(&w.contig) { contigs.push(w.contig.clone()); }
