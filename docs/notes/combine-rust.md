@@ -180,3 +180,6 @@ are not ported: they stay runnable through Java combine until Java is removed.
   the isActive pileup nor the region window can need are dropped; the kept list's last entry stays).
   Output SAME (all three files, both regions); combine peak RSS 3.06 / 3.52 GB -> 2.44 / 2.57 GB
   (Java 2.4 / 3.3 GB). CPU unchanged (189 / 274 s).
+- 2027-01-02: step 5d: stage 6 parses GVCF records lazily (combine6::Lite: start, END, real ALT; the full
+  parse only for records active at a genotyped position). Stage 6 53 -> 14.5 s; output SAME; combine CPU
+  152 / 236 s (Java 359 / 489), peak 2.5 / 2.8 GB.

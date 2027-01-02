@@ -466,11 +466,46 @@ pub fn out_line(contig: &str, p: i64, o: &Out, nsamples: usize) -> R<String> {
 }
 
 /// One sample's GVCF records over the work interval, its stage-4 patches, and the records active at p.
-pub struct CellRecs { pub recs: GvcfStream, pub active: Vec<Rc<GRec>>, pub patch: BTreeMap<i64, Rc<GRec>> }
+pub struct CellRecs { pub recs: GvcfStream, pub active: Vec<Rc<Lite>>, pub patch: BTreeMap<i64, Rc<GRec>> }
+
+/// A GVCF record as stage 6's position sweep sees it: start, end and whether it has a real ALT, with the
+/// full parse deferred until a position it covers is genotyped (most records are reference blocks never used).
+pub struct Lite { pub start: i64, pub end: i64, real: bool, line: String, full: std::cell::OnceCell<Rc<GRec>> }
+
+impl Lite {
+    fn from_line(line: String) -> R<Lite> {
+        let mut f = line.splitn(9, '\t');
+        let (_, pos, _, rref, alt, _, _, info) = (f.next(), f.next(), f.next(), f.next(), f.next(), f.next(), f.next(), f.next());
+        let (Some(pos), Some(rref), Some(alt), Some(info)) = (pos, rref, alt, info) else {
+            return Err(format!("a GVCF record with too few columns: {}", line));
+        };
+        let start: i64 = pos.parse().map_err(|_| format!("bad POS {}", pos))?;
+        let mut end = start + rref.len() as i64 - 1;
+        if info != "." {
+            if let Some(v) = info.split(';').find_map(|kv| kv.strip_prefix("END=")) {
+                end = v.parse().map_err(|_| format!("{}: bad END {}", start, v))?;
+            }
+        }
+        let real = alt != "." && alt.split(',').any(crate::combine::real_alt);
+        Ok(Lite { start, end, real, line, full: std::cell::OnceCell::new() })
+    }
+    fn from_full(g: Rc<GRec>) -> Lite {
+        let (start, end, real) = (g.start, g.end, g.has_real_alt());
+        let full = std::cell::OnceCell::new();
+        let _ = full.set(g);
+        Lite { start, end, real, line: String::new(), full }
+    }
+    fn full(&self) -> R<Rc<GRec>> {
+        if let Some(g) = self.full.get() { return Ok(g.clone()); }
+        let g = Rc::new(GRec::parse(&self.line)?);
+        let _ = self.full.set(g.clone());
+        Ok(g)
+    }
+}
 
 /// A GVCF's records over [beg, end] in file order, read through tabix a window at a time (the file's
 /// records overlapping beg, then those starting in each window), so a per-base GVCF is never held whole.
-pub struct GvcfStream { h: *mut std::os::raw::c_void, path: String, contig: std::ffi::CString, at: i64, end: i64, started: bool, buf: std::collections::VecDeque<Rc<GRec>> }
+pub struct GvcfStream { h: *mut std::os::raw::c_void, path: String, contig: std::ffi::CString, at: i64, end: i64, started: bool, buf: std::collections::VecDeque<Rc<Lite>> }
 
 const STREAM_WINDOW: i64 = 100_000;
 
@@ -495,7 +530,7 @@ impl GvcfStream {
             if r < 0 { return Err(format!("{}: cannot read {}-{}", self.path, beg, e)); }
             let text = if r > 0 && n > 0 { String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(o, n) }).into_owned() } else { String::new() };
             for l in text.lines() {
-                let g = GRec::parse(l)?;
+                let g = Lite::from_line(l.to_string())?;
                 // later windows: only the records starting in them (the others came with an earlier window);
                 // the first window also gives the records overlapping the interval's start
                 if g.start >= beg || !self.started { self.buf.push_back(Rc::new(g)); }
@@ -505,8 +540,8 @@ impl GvcfStream {
         }
         Ok(())
     }
-    pub fn peek(&mut self) -> R<Option<&Rc<GRec>>> { self.fill()?; Ok(self.buf.front()) }
-    pub fn pop(&mut self) -> Option<Rc<GRec>> { self.buf.pop_front() }
+    pub fn peek(&mut self) -> R<Option<&Rc<Lite>>> { self.fill()?; Ok(self.buf.front()) }
+    pub fn pop(&mut self) -> Option<Rc<Lite>> { self.buf.pop_front() }
 }
 impl Drop for GvcfStream { fn drop(&mut self) { unsafe { sk_tbx_close(self.h) } } }
 
@@ -523,20 +558,22 @@ pub fn genotype(contig: &str, iv: (i64, i64), cells: &mut [CellRecs], inside_ind
         for c in cells.iter_mut() { if let Some(r) = c.recs.peek()? { p = Some(p.map_or(r.start, |q: i64| q.min(r.start))); } }
         let Some(p) = p else { break };
         let mut variant = false;
-        let mut here: Vec<(usize, Rc<GRec>)> = Vec::new();
-        for (ci, c) in cells.iter_mut().enumerate() {
+        for c in cells.iter_mut() {
             c.active.retain(|r| r.end >= p);
             if c.recs.peek()?.map_or(false, |r| r.start == p) { c.active.clear(); }
             let patch = c.patch.get(&p).cloned();
             while c.recs.peek()?.map_or(false, |r| r.start == p) {
                 let r = c.recs.pop().unwrap();
-                if patch.is_none() { variant |= r.has_real_alt(); c.active.push(r); }
+                if patch.is_none() { variant |= r.real; c.active.push(r); }
             }
-            if let Some(pt) = patch { variant |= pt.has_real_alt(); c.active.push(pt); }
-            here.extend(c.active.iter().map(|r| (ci, r.clone())));
+            if let Some(pt) = patch { variant |= pt.has_real_alt(); c.active.push(Rc::new(Lite::from_full(pt))); }
         }
         if !variant || p < iv.0 || inside_indel(p) { continue; }
         if dropped_only(p) { counts.dropped_skipped += 1; continue; }
+        let mut here: Vec<(usize, Rc<GRec>)> = Vec::new();
+        for (ci, c) in cells.iter().enumerate() {
+            for r in &c.active { here.push((ci, r.full()?)); }
+        }
         counts.genotyped += 1;
         let site = Site { contig, p, defs, args };
         let vc = call_region(&site, &here, false, rng, db.as_deref_mut())?;
