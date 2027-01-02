@@ -78,7 +78,10 @@ CI runs both on Linux x86-64 and macOS Apple silicon; see `tests/README.md`.
 ## Usage
 
 ```bash
-bin/scantk hc [--java-options "-Xmx8g"] -R ref.fa -I cell.bam -I bulk.bam -L 22 -O out.vcf.gz [HaplotypeCaller arguments]
+bin/scantk hc [-@ THREADS] [--java-options "-Xmx8g"] -R ref.fa -I cell.bam -I bulk.bam -L 22 -O out.vcf.gz [HaplotypeCaller arguments]
+
+# -@ N (or --threads N): N threads in one process; the output is the same for any N. Without -Xmx
+# in --java-options the heap is max(3 GB, 1 GB + 0.5 GB per thread); very deep CRAMs may need more.
 
 # SCAN2's two calls (MAPQ 1 and 60) from one pass over the reads; each output
 # is identical to a separate run at that threshold

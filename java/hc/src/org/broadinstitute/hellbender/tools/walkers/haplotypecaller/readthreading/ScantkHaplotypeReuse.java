@@ -3,7 +3,9 @@ package org.broadinstitute.hellbender.tools.walkers.haplotypecaller.readthreadin
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.broadinstitute.hellbender.engine.AssemblyRegion;
+import org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkEngineContext;
 import org.broadinstitute.hellbender.utils.SimpleInterval;
 import org.broadinstitute.hellbender.utils.haplotype.Event;
 import org.broadinstitute.hellbender.utils.haplotype.EventMap;
@@ -13,7 +15,8 @@ import org.broadinstitute.hellbender.utils.haplotype.Haplotype;
  * scantk combine: assemble once from pooled reads, then genotype single cells against the pooled
  * haplotypes. In record mode local assembly stores each region's haplotypes and hands the engine the
  * reference haplotype alone, so the pooled pass does no PairHMM. In replay mode local assembly is
- * skipped and the recorded haplotypes for the same padded reference span are used.
+ * skipped and the recorded haplotypes for the same padded reference span are used. The settings live
+ * on the engine's ScantkEngineContext (null context: none).
  */
 public final class ScantkHaplotypeReuse {
     /** One assembled region: its spans and its non-reference haplotypes. */
@@ -34,56 +37,53 @@ public final class ScantkHaplotypeReuse {
         }
     }
 
-    private static final ThreadLocal<List<Region>> RECORD = new ThreadLocal<>();
-    private static final ThreadLocal<Region> REPLAY = new ThreadLocal<>();
-    private static final ThreadLocal<List<Region>> OBSERVE = new ThreadLocal<>();
-    private static final ThreadLocal<Boolean> OBSERVE_EVENTS = new ThreadLocal<>();
-    private static final ThreadLocal<int[]> MISSES = ThreadLocal.withInitial(() -> new int[1]);
+    /** Replay misses over the whole run, every engine (log statistics only). */
+    private static final AtomicInteger MISSES = new AtomicInteger();
 
     private ScantkHaplotypeReuse() {
     }
 
-    public static void record(final List<Region> sink) {
-        RECORD.set(sink);
+    public static void record(final ScantkEngineContext c, final List<Region> sink) {
+        c.reuseRecord = sink;
     }
 
-    public static void replay(final Region r) {
-        REPLAY.set(r);
+    public static void replay(final ScantkEngineContext c, final Region r) {
+        c.reuseReplay = r;
     }
 
     /** Diagnostics: store each region's haplotypes and event spans, assembly otherwise unchanged. */
-    public static void observe(final List<Region> sink, final boolean events) {
-        OBSERVE.set(sink);
-        OBSERVE_EVENTS.set(events);
+    public static void observe(final ScantkEngineContext c, final List<Region> sink, final boolean events) {
+        c.reuseObserve = sink;
+        c.reuseObserveEvents = events;
     }
 
-    public static void clear() {
-        OBSERVE.remove();
-        OBSERVE_EVENTS.remove();
-        RECORD.remove();
-        REPLAY.remove();
+    public static void clear(final ScantkEngineContext c) {
+        c.reuseObserve = null;
+        c.reuseObserveEvents = false;
+        c.reuseRecord = null;
+        c.reuseReplay = null;
     }
 
     /** Replay attempts whose padded reference span did not match (assembly ran as usual). */
     public static int misses() {
-        return MISSES.get()[0];
+        return MISSES.get();
     }
 
-    static Region replayFor(final SimpleInterval refLoc) {
-        final Region r = REPLAY.get();
+    static Region replayFor(final ScantkEngineContext c, final SimpleInterval refLoc) {
+        final Region r = c == null ? null : c.reuseReplay;
         if (r == null) {
             return null;
         }
         if (!r.refLoc.equals(refLoc)) {
-            MISSES.get()[0]++;
+            MISSES.incrementAndGet();
             return null;
         }
         return r;
     }
 
-    static void observed(final AssemblyRegion region, final SimpleInterval refLoc, final byte[] ref,
+    static void observed(final ScantkEngineContext c, final AssemblyRegion region, final SimpleInterval refLoc, final byte[] ref,
                          final List<Haplotype> haplotypes) {
-        final List<Region> sink = OBSERVE.get();
+        final List<Region> sink = c == null ? null : c.reuseObserve;
         if (sink == null) {
             return;
         }
@@ -94,7 +94,7 @@ public final class ScantkHaplotypeReuse {
             }
         }
         final List<int[]> spans = new ArrayList<>();
-        if (!keep.isEmpty() && Boolean.TRUE.equals(OBSERVE_EVENTS.get())) {
+        if (!keep.isEmpty() && c.reuseObserveEvents) {
             EventMap.buildEventMapsForHaplotypes(keep, ref, refLoc, false, 0);
             for (final Haplotype h : keep) {
                 for (final Event e : h.getEventMap().getEvents()) {
@@ -107,18 +107,18 @@ public final class ScantkHaplotypeReuse {
         sink.add(r);
     }
 
-    static boolean recording() {
-        return RECORD.get() != null;
+    static boolean recording(final ScantkEngineContext c) {
+        return c != null && c.reuseRecord != null;
     }
 
-    static void store(final AssemblyRegion region, final SimpleInterval refLoc, final List<Haplotype> haplotypes) {
+    static void store(final ScantkEngineContext c, final AssemblyRegion region, final SimpleInterval refLoc, final List<Haplotype> haplotypes) {
         final List<Haplotype> keep = new ArrayList<>();
         for (final Haplotype h : haplotypes) {
             if (!h.isReference()) {
                 keep.add(copy(h));
             }
         }
-        RECORD.get().add(new Region(region.getSpan(), region.getPaddedSpan(), refLoc,
+        c.reuseRecord.add(new Region(region.getSpan(), region.getPaddedSpan(), refLoc,
                 Collections.unmodifiableList(keep)));
     }
 

@@ -124,9 +124,6 @@ public final class ScantkHC extends AssemblyRegionWalker {
 
     /** --call-mmq: the lower threshold (n), the reads between, and the engine hook. */
     private int lowMmq = -1;
-    private LowReads low = null;
-    private RandomState lowRandom = null;
-    private RandomState lowStartRandom = null;
 
     @Argument(fullName = "per-contig-random-state",
               doc = "Start every contig from the random state a run of that contig alone would have, so a "
@@ -135,7 +132,6 @@ public final class ScantkHC extends AssemblyRegionWalker {
                     + "false: carry it, as GATK does (for exact comparisons with multi-contig GATK runs).",
               optional = true)
     public boolean perContigRandomState = true;
-    private org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkLowMq.Config lowConfig = null;
 
     /** The --call-mmq lower-MAPQ reads of one contig, handed out per region (padded span). */
     private static final class LowReads {
@@ -252,6 +248,7 @@ public final class ScantkHC extends AssemblyRegionWalker {
         final int mmq;
         final GATKPath path;
         HaplotypeCallerEngine engine;
+        org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkEngineContext ctx;
         VariantContextWriter writer;
         CountingReadFilter readFilter;
         RandomState random;
@@ -263,6 +260,16 @@ public final class ScantkHC extends AssemblyRegionWalker {
         long[] pulled = new long[1];
         int position;
         boolean done;
+        // --unit-size: this branch's state in the current unit
+        int prevEnd;
+        boolean prevActive;
+        boolean emitting;
+        boolean verifying;
+        int cutFrom;
+        int cutTo;
+        final List<int[]> head = new ArrayList<>();   // boundaries from the start cut (start, end, active)
+        final List<int[]> tail = new ArrayList<>();   // boundaries from the end cut
+        htsjdk.variant.vcf.VCFEncoder encoder;        // --threads: this worker's encoder for this branch
 
         Branch(final int mmq, final GATKPath path) {
             this.mmq = mmq;
@@ -298,6 +305,84 @@ public final class ScantkHC extends AssemblyRegionWalker {
     private SAMFileHeader iHeader = null;
     private final java.util.LinkedHashMap<String, IRead> iBuffer = new java.util.LinkedHashMap<>();
     private final long[] iCounts = new long[16];   // reads written by flag combination
+
+    @Argument(fullName = "unit-size",
+              doc = "Threading step 3 (test): process each contig as work units of about this many bases, each "
+                    + "traversed on its own and cut where it and its neighbour provably agree (docs/notes/"
+                    + "hc-threading.md 6.2); output identical to a run without units. 0: one unit per contig",
+              optional = true)
+    public int unitSize = 0;
+
+    @Argument(fullName = "unit-random-cuts",
+              doc = "Test: with --unit-size, unit lengths are drawn uniformly from 1 to twice --unit-size with this seed",
+              optional = true)
+    public Long unitRandomSeed = null;
+
+    @Argument(fullName = "threads",
+              doc = "Traversal threads: each contig is cut into work units (--unit-size; default from the contig and "
+                    + "the thread count) run in parallel, one set of engines per thread; output identical to one thread",
+              optional = true)
+    public int threads = 1;
+
+    /** A unit's traversal starts this far before its core, so it has settled by the core's first cut. */
+    static final int UNIT_LEAD = 1000;
+    /** Region boundaries compared between neighbouring units after the cut (bases). */
+    static final int UNIT_VERIFY = 2000;
+    /** Activity at a position is exact this far from where a traversal starts (band-pass 50 bp, padding 100). */
+    static final int UNIT_SETTLE = 151;
+
+    /**
+     * One work unit of a contig: traversal from `a` over the contig's intervals; emits regions from its
+     * start cut (the first qualifying active start at or after `s`; unit 0 from the beginning) up to its
+     * end cut (the next unit's start cut, found by the same rule from the next unit's parameters).
+     * A cut is an active region that follows an inactive one at the position before it: such starts
+     * depend only on activity values, which are exact UNIT_SETTLE bases past a traversal's start and
+     * past reads whose downsampling could differ (reach).
+     */
+    static final class Unit {
+        final int index;
+        final int a;            // traversal start
+        final int s;            // core start (cuts at or after it)
+        final List<SimpleInterval> intervals;   // the contig's intervals clipped to [a, end]
+        final int padStart;     // first padded position read
+        Unit next;
+        int reach;              // max end of reads starting before padStart (its own; from the next unit for next)
+        int nextReach;
+
+        Unit(final int index, final int a, final int s, final List<SimpleInterval> contigIntervals, final int padding) {
+            this.index = index;
+            this.a = a;
+            this.s = s;
+            this.intervals = new ArrayList<>();
+            for (final SimpleInterval i : contigIntervals) {
+                if (i.getEnd() >= a) {
+                    intervals.add(new SimpleInterval(i.getContig(), Math.max(i.getStart(), a), i.getEnd()));
+                }
+            }
+            this.padStart = intervals.isEmpty() ? a : Math.max(1, intervals.get(0).getStart() - padding);
+            this.reach = 0;
+        }
+
+        /** The interval (clipped to this unit) holding pos, or null. */
+        SimpleInterval intervalOf(final int pos) {
+            for (final SimpleInterval i : intervals) {
+                if (i.getStart() <= pos && pos <= i.getEnd()) {
+                    return i;
+                }
+            }
+            return null;
+        }
+
+        /** Whether an active start at q may be this unit's start cut, given the reach of early reads. */
+        boolean cutOk(final int q, final int reachOfEarlyReads) {
+            final SimpleInterval i = intervalOf(q);
+            return i != null && q >= s && q >= i.getStart() + UNIT_SETTLE && q >= reachOfEarlyReads + UNIT_SETTLE;
+        }
+    }
+
+    private java.util.Random unitRandom = null;
+    private Worker main = null;                         // the first worker: the tool's own engines and sources
+    private final List<Worker> workers = new ArrayList<>();
 
     @Override
     public List<ReadFilter> getDefaultReadFilters() {
@@ -426,9 +511,55 @@ public final class ScantkHC extends AssemblyRegionWalker {
         }
     }
 
+    /**
+     * GATK's non-random positional downsampling (read-name hash), unless -Dscantk.downsampling=random
+     * (tests against stock GATK only): see {@link Downsampling}. GATK reads this from a field
+     * initializer, before this class's fields exist, so it must not depend on arguments.
+     */
+    @Override
+    public boolean nonRandomDownsamplingMode() {
+        return Downsampling.NON_RANDOM;
+    }
+
     @Override
     public void onTraversalStart() {
         makeBranches();
+        if (unitSize < 0) {
+            throw new UserException.BadInput("--unit-size must be 0 or more");
+        }
+        if (threads < 1) {
+            throw new UserException.BadInput("--threads must be at least 1");
+        }
+        // Always one OpenMP thread in GKL's PairHMM: GATK's default of 4 uses more than one core when the user
+        // asked for one, and GKL's OpenMP threads run without flush-to-zero (far more CPU for the same
+        // output). --threads is the way to use more cores.
+        try {
+            final java.lang.reflect.Field f = hcArgs.likelihoodArgs.pairHMMNativeArgs.getClass()
+                    .getDeclaredField("pairHmmNativeThreads");
+            f.setAccessible(true);
+            final int asked = f.getInt(hcArgs.likelihoodArgs.pairHMMNativeArgs);
+            if (asked != 1 && asked != 4) {
+                logger.warn("scantk hc: --native-pair-hmm-threads " + asked + " ignored: the PairHMM always runs on"
+                        + " one thread per engine; use --threads for more cores");
+            }
+            f.setInt(hcArgs.likelihoodArgs.pairHMMNativeArgs, 1);
+        } catch (final ReflectiveOperationException ex) {
+            throw new IllegalStateException("scantk hc: cannot set --native-pair-hmm-threads", ex);
+        }
+        if (unitSize > 0 || threads > 1) {
+            if (!Downsampling.NON_RANDOM) {
+                throw new UserException("--unit-size and --threads need non-random downsampling (the default)");
+            }
+            if (activityDump != null || !activityReplay.isEmpty() || activityVerify || activityRegions || activityOnly
+                    || regionLog != null || debugRegion != null || assemblyScreen != null) {
+                throw new UserException("--unit-size and --threads do not support the E1/E2/E4b or debug options");
+            }
+            if (unitRandomSeed != null) {
+                unitRandom = new java.util.Random(unitRandomSeed);
+            }
+        } else if (unitRandomSeed != null) {
+            throw new UserException.BadInput("--unit-random-cuts needs --unit-size");
+        }
         if (referenceConfidenceMode() && hcArgs.maxMnpDistance > 0) {
             logger.warn("MNP support enabled in GVCF mode: generated GVCFs that contain MNPs can only be genotyped individually");
         }
@@ -445,13 +576,7 @@ public final class ScantkHC extends AssemblyRegionWalker {
         final RandomState start = RandomState.capture();
         for (final Branch b : branches) {
             start.restore();
-            final VariantAnnotatorEngine annotatorEngine = new VariantAnnotatorEngine(
-                    makeVariantAnnotations(), hcArgs.dbsnp.dbsnp, hcArgs.comps, referenceConfidenceMode(), false);
-            b.engine = new HaplotypeCallerEngine(hcArgs, assemblyRegionArgs, createOutputBamIndex, createOutputBamMD5,
-                    header,
-                    new CachingIndexedFastaSequenceFile(referenceArguments.getReferenceSpecifier()),
-                    annotatorEngine);
-            NativePairHMM.install(b.engine);
+            buildEngine(b, header);
             b.writer = b.engine.makeVCFWriter(b.path, dict, createOutputVariantIndex, createOutputVariantMD5,
                     outputSitesOnlyVCFs);
             final Set<htsjdk.variant.vcf.VCFHeaderLine> toolLines = new java.util.LinkedHashSet<>(getDefaultToolVCFHeaderLines());
@@ -459,11 +584,8 @@ public final class ScantkHC extends AssemblyRegionWalker {
                     "Non-reference haplotypes this sample's own assembly gave the region, as scored by the pair-HMM (variant records only)"));
             if (lowMmq >= 0) {
                 toolLines.addAll(org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkLowMq.headerLines(lowMmq));
-                lowConfig = new org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkLowMq.Config(
-                        b.engine, lowMmq, lowScoringMin);
             }
             b.engine.writeHeader(b.writer, dict, toolLines);
-            b.readFilter = makeReadFilter();
             if (activityRegions) {
                 if (activityReplay.isEmpty() || activityDump != null || activityVerify) {
                     throw new UserException("--activity-regions needs --activity-replay, without dump or verify");
@@ -488,12 +610,41 @@ public final class ScantkHC extends AssemblyRegionWalker {
             b.startRandom = b.random;
             logger.info("scantk hc: calling at minimum mapping quality " + b.mmq + " -> " + b.path);
         }
+        main = new Worker(branches, ScantkEngineAccess.reads(this), ScantkEngineAccess.reference(this), features);
+        workers.add(main);
         if (lowMmq >= 0) {
-            lowRandom = RandomState.capture();
-            lowStartRandom = lowRandom;
+            main.lowRandom = RandomState.capture();
+            main.lowStartRandom = main.lowRandom;
             logger.info("scantk hc: scoring reads with mapping quality " + lowMmq + "-" + (callMmq - 1)
-                    + " for AD_MMQ" + lowMmq + "/DP_MMQ" + lowMmq + " (genotyping threshold " + lowConfig.scoringMinimum() + ")");
+                    + " for AD_MMQ" + lowMmq + "/DP_MMQ" + lowMmq + " (genotyping threshold " + main.lowConfig.scoringMinimum() + ")");
         }
+    }
+
+    /** A branch's engine, its context and read filter (the first worker's, or a further thread's). */
+    private void buildEngine(final Branch b, final SAMFileHeader header) {
+        final VariantAnnotatorEngine annotatorEngine = new VariantAnnotatorEngine(
+                makeVariantAnnotations(), hcArgs.dbsnp.dbsnp, hcArgs.comps, referenceConfidenceMode(), false);
+        b.engine = new HaplotypeCallerEngine(hcArgs, assemblyRegionArgs, createOutputBamIndex, createOutputBamMD5,
+                header,
+                new CachingIndexedFastaSequenceFile(referenceArguments.getReferenceSpecifier()),
+                annotatorEngine);
+        NativePairHMM.install(b.engine);
+        b.ctx = org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkEngineContext.attach(b.engine);
+        b.readFilter = makeReadFilter();
+    }
+
+    /** A further traversal thread's worker: its own engines and sources. */
+    private Worker newWorker(final SAMFileHeader header) {
+        final List<Branch> bs = new ArrayList<>();
+        for (final Branch t : branches) {
+            final Branch b = new Branch(t.mmq, t.path);
+            buildEngine(b, header);
+            bs.add(b);
+        }
+        final Worker w = new Worker(bs, ScantkEngineAccess.newReads(this), ScantkEngineAccess.newReference(this),
+                ScantkEngineAccess.newFeatures(this));
+        w.swapRandom = false;
+        return w;
     }
 
     /** One pass over each contig's reads, feeding every engine (see the class comment). */
@@ -505,20 +656,505 @@ public final class ScantkHC extends AssemblyRegionWalker {
                 ? ScantkEngineAccess.userIntervals(this)
                 : IntervalUtils.getAllIntervalsForReference(header.getSequenceDictionary());
 
+        if (threads > 1) {
+            runThreaded(IntervalUtils.groupIntervalsByContig(intervals), header);
+            logSummaries();
+            return;
+        }
         for (final List<SimpleInterval> contigIntervals : IntervalUtils.groupIntervalsByContig(intervals)) {
             if (perContigRandomState) {
                 // each contig as if run alone: whole chromosomes give the same output however they are grouped
                 for (final Branch b : branches) {
                     b.random = b.startRandom;
                 }
-                if (lowStartRandom != null) {
-                    lowRandom = lowStartRandom;
+                if (main.lowStartRandom != null) {
+                    main.lowRandom = main.lowStartRandom;
                 }
             }
+            if (unitSize <= 0) {
+                main.runPipelines(contigIntervals, null, header, reference);
+            } else {
+                runUnits(contigIntervals, header, reference);
+            }
+            flushIReads();
+        }
+        logSummaries();
+    }
+
+    private void logSummaries() {
+        for (int k = 0; k < branches.size(); k++) {
+            if (workers.size() == 1) {
+                logger.info("MAPQ " + branches.get(k).mmq + ": " + branches.get(k).readFilter.getSummaryLine());
+            } else {
+                long n = 0;
+                for (final Worker w : workers) {
+                    n += w.branches.get(k).readFilter.getFilteredCount();
+                }
+                logger.info("MAPQ " + branches.get(k).mmq + ": " + n + " reads filtered (" + workers.size()
+                        + " threads; units overlap, so reads near cuts count twice)");
+            }
+        }
+        if (lowMmq >= 0) {
+            logger.info("AD_MMQ" + lowMmq + ": " + org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkLowMq.summary());
+        }
+        if (countPairsOnce) {
+            logger.info("--count-pairs-once: " + org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkPairs.summary());
+        }
+    }
+
+    /** --unit-size: the contig as work units, each traversed alone; checks every handover (see Unit). */
+    private void runUnits(final List<SimpleInterval> contigIntervals, final SAMFileHeader header,
+                          final ReferenceDataSource reference) {
+        final List<Unit> units = makeUnits(contigIntervals);
+        final int nb = branches.size();
+        final int[] prevCutTo = new int[nb];
+        final List<List<int[]>> prevTail = new ArrayList<>();
+        final StringBuilder cuts = new StringBuilder();
+        for (final Unit u : units) {
+            main.runPipelines(u.intervals, u, header, reference);
+            for (int k = 0; k < nb; k++) {
+                final Branch b = branches.get(k);
+                if (u.index > 0) {
+                    checkHandover(b.mmq, u, prevCutTo[k], prevTail.get(k), b.cutFrom, b.head);
+                }
+                prevCutTo[k] = b.cutTo;
+                if (prevTail.size() <= k) {
+                    prevTail.add(new ArrayList<>());
+                }
+                prevTail.set(k, new ArrayList<>(b.tail));
+            }
+            if (u.next != null) {
+                cuts.append(cuts.length() == 0 ? "" : ",").append(branches.get(0).cutTo);
+            }
+        }
+        logger.info("scantk hc: " + contigIntervals.get(0).getContig() + " in " + units.size() + " units, cuts (MAPQ "
+                + branches.get(0).mmq + ") at " + cuts);
+    }
+
+    /** A contig's units: --unit-size (or random lengths), or with --threads and no size, from the span and threads. */
+    private List<Unit> makeUnits(final List<SimpleInterval> contigIntervals) {
+        final int pad = assemblyRegionArgs.assemblyRegionPadding;
+        final int lo = contigIntervals.get(0).getStart();
+        final int hi = contigIntervals.get(contigIntervals.size() - 1).getEnd();
+        final int size = unitSize > 0 ? unitSize
+                : (int) Math.max(50_000L, Math.min(1_000_000L, (hi - lo + 1L) / (16L * threads)));
+        final List<Unit> units = new ArrayList<>();
+        units.add(new Unit(0, lo, lo, contigIntervals, pad));
+        for (int x = lo; ; ) {
+            x += unitRandom == null ? size : 1 + unitRandom.nextInt(2 * size);
+            if (x > hi) {
+                break;
+            }
+            final Unit v = new Unit(units.size(), Math.max(lo, x - UNIT_LEAD), x, contigIntervals, pad);
+            if (v.intervals.isEmpty()) {
+                break;
+            }
+            units.get(units.size() - 1).next = v;
+            units.add(v);
+        }
+        return units;
+    }
+
+    /** Encoded VCF lines of one branch, up to CHUNK_BYTES, with their coordinates for the index. */
+    private static final class Chunk {
+        byte[] bytes = new byte[1 << 16];
+        int used;
+        int[] end = new int[1024], start = new int[1024], stop = new int[1024];   // per record: end offset, VCF start, VCF end
+        int n;
+
+        void add(final byte[] line, final int vcfStart, final int vcfEnd) {
+            if (used + line.length > bytes.length) {
+                bytes = java.util.Arrays.copyOf(bytes, Math.max(2 * bytes.length, used + line.length));
+            }
+            System.arraycopy(line, 0, bytes, used, line.length);
+            used += line.length;
+            if (n == end.length) {
+                end = java.util.Arrays.copyOf(end, 2 * n);
+                start = java.util.Arrays.copyOf(start, 2 * n);
+                stop = java.util.Arrays.copyOf(stop, 2 * n);
+            }
+            end[n] = used;
+            start[n] = vcfStart;
+            stop[n] = vcfEnd;
+            n++;
+        }
+    }
+
+    /** Chunk size: a full chunk is handed to the writer's queue for its unit (property for tests only). */
+    private static final int CHUNK_BYTES = Integer.getInteger("scantk.hc.chunkBytes", 1 << 20);
+
+    /** A unit that is not yet the writer's waits once it holds this much encoded output (property for tests only). */
+    private static final long UNIT_BUFFER_CAP = Long.getLong("scantk.hc.unitBufferCap", 256L << 20);
+
+    /**
+     * A unit's called regions: each branch's records as encoded VCF lines (encoded on the worker; about
+     * 130 bytes a record instead of a VariantContext) in chunks of CHUNK_BYTES; I-read inputs; and each
+     * branch's cuts for the handover check. Full chunks go to a queue that the writer drains once the
+     * unit is the next to write (`head`), so a long unit (one that spans an N gap or a centromere, where
+     * no cut can be placed) streams to the output instead of being held whole. A unit that is not yet the
+     * head waits once it holds UNIT_BUFFER_CAP; the head never waits, so the run always progresses.
+     */
+    private static final class UnitOutput implements Sink {
+        final Unit unit;
+        final int nb;
+        List<Branch> branches;   // the worker's (for their encoders)
+        final Chunk[] cur;
+        final List<java.util.ArrayDeque<Chunk>> full = new ArrayList<>();   // guarded by this
+        long held;               // bytes in `full`, guarded by this
+        boolean head;            // guarded by this
+        boolean done;            // guarded by this
+        final List<List<SimpleInterval>> spans = new ArrayList<>();
+        final List<IPart> iparts = new ArrayList<>();
+        final int[] cutFrom, cutTo;
+        final List<List<int[]>> head0 = new ArrayList<>(), tail = new ArrayList<>();
+
+        UnitOutput(final Unit unit, final int nb) {
+            this.unit = unit;
+            this.nb = nb;
+            cur = new Chunk[nb];
+            cutFrom = new int[nb];
+            cutTo = new int[nb];
+            for (int k = 0; k < nb; k++) {
+                cur[k] = new Chunk();
+                full.add(new java.util.ArrayDeque<>());
+                spans.add(new ArrayList<>());
+            }
+        }
+
+        @Override
+        public void region(final int k, final AssemblyRegion region, final List<VariantContext> recs, final IPart ip) {
+            final htsjdk.variant.vcf.VCFEncoder enc = branches.get(k).encoder;
+            for (final VariantContext vc : recs) {
+                cur[k].add((enc.encode(vc) + "\n").getBytes(htsjdk.variant.vcf.VCFEncoder.VCF_CHARSET), vc.getStart(), vc.getEnd());
+                if (cur[k].used >= CHUNK_BYTES) {
+                    pass(k);
+                }
+            }
+            spans.get(k).add(region.getSpan());
+            if (ip != null) {
+                iparts.add(ip);
+            }
+        }
+
+        /** Hands branch k's current chunk to the writer's queue; waits while over the cap and not the head. */
+        private synchronized void pass(final int k) {
+            full.get(k).add(cur[k]);
+            held += cur[k].used;
+            cur[k] = new Chunk();
+            notifyAll();
+            try {
+                while (!head && held >= UNIT_BUFFER_CAP) {
+                    wait();
+                }
+            } catch (final InterruptedException ex) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException("scantk hc: interrupted", ex);
+            }
+        }
+
+        void finish(final List<Branch> bs) {
+            for (int k = 0; k < bs.size(); k++) {
+                final Branch b = bs.get(k);
+                cutFrom[k] = b.cutFrom;
+                cutTo[k] = b.cutTo;
+                head0.add(new ArrayList<>(b.head));
+                tail.add(new ArrayList<>(b.tail));
+            }
+            synchronized (this) {
+                for (int k = 0; k < nb; k++) {
+                    if (cur[k].n > 0) {
+                        full.get(k).add(cur[k]);
+                        held += cur[k].used;
+                        cur[k] = new Chunk();
+                    }
+                }
+                done = true;
+                notifyAll();
+            }
+        }
+
+        /** Writer side: marks this unit the head; then each call returns the chunks queued so far (null when done). */
+        synchronized List<java.util.ArrayDeque<Chunk>> take(final java.util.concurrent.Future<?> f) throws InterruptedException {
+            if (!head) {
+                head = true;
+                notifyAll();
+            }
+            while (held == 0 && !done) {
+                if (f.isDone()) {
+                    return null;   // failed: the caller's get() throws
+                }
+                wait(200);
+            }
+            if (held == 0) {
+                return null;
+            }
+            final List<java.util.ArrayDeque<Chunk>> got = new ArrayList<>();
+            for (int k = 0; k < nb; k++) {
+                got.add(new java.util.ArrayDeque<>(full.get(k)));
+                full.get(k).clear();
+            }
+            held = 0;
+            notifyAll();
+            return got;
+        }
+    }
+
+    /**
+     * --threads: every contig's units on a pool of workers (each with its own engines and sources);
+     * this thread writes the units in order as they complete, checking every handover. At most
+     * 4 x threads units are in flight (a slow unit holds back the writer, not the workers), so the held
+     * output stays bounded.
+     */
+    private void runThreaded(final List<List<SimpleInterval>> contigs, final SAMFileHeader header) {
+        final java.util.concurrent.BlockingQueue<Worker> idle = new java.util.concurrent.LinkedBlockingQueue<>();
+        idle.add(main);
+        while (workers.size() < threads) {
+            final Worker w = newWorker(header);
+            workers.add(w);
+            idle.add(w);
+        }
+        main.swapRandom = false;
+        final List<htsjdk.variant.variantcontext.writer.ScantkRawVcf> raw = new ArrayList<>();
+        for (final Branch b : branches) {
+            raw.add(new htsjdk.variant.variantcontext.writer.ScantkRawVcf(b.writer));
+        }
+        for (final Worker w : workers) {
+            for (int k = 0; k < branches.size(); k++) {
+                w.branches.get(k).encoder = raw.get(k).newEncoder();
+            }
+        }
+        final List<Unit> all = new ArrayList<>();
+        final List<Integer> contigEnd = new ArrayList<>();   // index in `all` of each contig's last unit
+        for (final List<SimpleInterval> c : contigs) {
+            all.addAll(makeUnits(c));
+            contigEnd.add(all.size() - 1);
+        }
+        logger.info("scantk hc: " + threads + " threads, " + all.size() + " units over " + contigs.size() + " contig(s)");
+        // GKL's initNative set flush-to-zero on this thread only (MXCSR is per thread): give the
+        // workers the same state, else GKL's AVX PairHMM is several times slower on them.
+        final int ftz = Fpu.threadFtz();
+        logger.info("scantk hc: flush-to-zero on the calling thread: " + (ftz < 0 ? "unknown" : ftz == 1 ? "on" : "off")
+                + (ftz >= 0 ? " (copied to workers)" : ""));
+        final java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(threads, r -> {
+            final Thread t = new Thread(() -> {
+                if (ftz >= 0) {
+                    Fpu.setFtz(ftz == 1);
+                }
+                r.run();
+            }, "scantk-hc-worker");
+            t.setDaemon(true);
+            return t;
+        });
+        final int nb = branches.size();
+        final java.util.ArrayDeque<java.util.concurrent.Future<UnitOutput>> inFlight = new java.util.ArrayDeque<>();
+        final java.util.ArrayDeque<UnitOutput> outs = new java.util.ArrayDeque<>();
+        int submitted = 0;
+        UnitOutput prev = null;
+        final StringBuilder cuts = new StringBuilder();
+        try {
+            for (int i = 0; i < all.size(); i++) {
+                while (submitted < all.size() && inFlight.size() < 4 * threads) {
+                    final Unit u = all.get(submitted++);
+                    final UnitOutput uo = new UnitOutput(u, nb);
+                    outs.add(uo);
+                    inFlight.add(pool.submit(() -> {
+                        final Worker w = idle.take();
+                        try {
+                            uo.branches = w.branches;
+                            w.sink = uo;
+                            w.runPipelines(u.intervals, u, header, w.reference);
+                            uo.finish(w.branches);
+                            return uo;
+                        } finally {
+                            w.sink = direct;
+                            idle.put(w);
+                        }
+                    }));
+                }
+                final java.util.concurrent.Future<UnitOutput> fut = inFlight.poll();
+                final UnitOutput out = outs.poll();
+                final String contig = out.unit.intervals.get(0).getContig();
+                try {
+                    // write this unit's chunks as they come (records are written before its handover check;
+                    // a failed check stops the run)
+                    for (List<java.util.ArrayDeque<Chunk>> got; (got = out.take(fut)) != null; ) {
+                        for (int k = 0; k < nb; k++) {
+                            for (final Chunk c : got.get(k)) {
+                                int off = 0;
+                                for (int j = 0; j < c.n; j++) {
+                                    raw.get(k).add(contig, c.start[j], c.stop[j], c.bytes, off, c.end[j] - off);
+                                    off = c.end[j];
+                                }
+                            }
+                        }
+                    }
+                    fut.get();
+                } catch (final java.util.concurrent.ExecutionException ex) {
+                    final Throwable c = ex.getCause();
+                    if (c instanceof RuntimeException) {
+                        throw (RuntimeException) c;
+                    }
+                    throw new IllegalStateException("scantk hc: worker failed", c);
+                } catch (final InterruptedException ex) {
+                    Thread.currentThread().interrupt();
+                    throw new IllegalStateException("scantk hc: interrupted", ex);
+                }
+                final Unit u = out.unit;
+                for (int k = 0; k < nb; k++) {
+                    if (u.index > 0) {
+                        checkHandover(branches.get(k).mmq, u, prev.cutTo[k], prev.tail.get(k), out.cutFrom[k], out.head0.get(k));
+                    }
+                    if (k == 0) {
+                        for (final SimpleInterval sp : out.spans.get(k)) {
+                            progressMeter.update(sp);
+                        }
+                    }
+                }
+                for (final IPart ip : out.iparts) {
+                    collectIReads(ip.reads, ip.quals, ip.flags, ip.events);
+                }
+                if (u.next != null) {
+                    cuts.append(cuts.length() == 0 ? "" : ",").append(out.cutTo[0]);
+                }
+                prev = out;
+                if (contigEnd.contains(i)) {
+                    flushIReads();
+                    logger.info("scantk hc: " + u.intervals.get(0).getContig() + " in " + (u.index + 1)
+                            + " units, cuts (MAPQ " + branches.get(0).mmq + ") at " + cuts);
+                    cuts.setLength(0);
+                    prev = null;
+                }
+            }
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    /** The neighbouring units agree: the same cut, and the same region boundaries after it. */
+    private static void checkHandover(final int mmq, final Unit u, final int prevCutTo, final List<int[]> prevTail,
+                                      final int cutFrom, final List<int[]> head) {
+        String why = null;
+        if (prevCutTo != cutFrom) {
+            why = "previous unit cut at " + prevCutTo + ", this unit starts at " + cutFrom;
+        } else if (prevCutTo >= 0) {
+            final List<int[]> h = new ArrayList<>();
+            for (final int[] x : head) {
+                if (x[0] < prevCutTo + UNIT_VERIFY) {
+                    h.add(x);
+                }
+            }
+            if (h.size() != prevTail.size()) {
+                why = "region counts after the cut differ: " + prevTail.size() + " vs " + h.size();
+            } else {
+                for (int i = 0; i < h.size(); i++) {
+                    if (!java.util.Arrays.equals(h.get(i), prevTail.get(i))) {
+                        why = "region " + java.util.Arrays.toString(prevTail.get(i)) + " vs " + java.util.Arrays.toString(h.get(i));
+                        break;
+                    }
+                }
+            }
+        }
+        if (why != null) {
+            throw new IllegalStateException("scantk hc: unit " + u.index + " (MAPQ " + mmq + ", "
+                    + u.intervals.get(0).getContig() + ", core from " + u.s + "): handover check failed: " + why);
+        }
+    }
+
+    /** I-read inputs of one called region (first engine only). */
+    private static final class IPart {
+        final List<GATKRead> reads;
+        final List<byte[]> quals;
+        final java.util.Map<String, Integer> flags;
+        final java.util.Map<String, java.util.TreeSet<String>> events;
+
+        IPart(final List<GATKRead> reads, final List<byte[]> quals, final java.util.Map<String, Integer> flags,
+              final java.util.Map<String, java.util.TreeSet<String>> events) {
+            this.reads = reads;
+            this.quals = quals;
+            this.flags = flags;
+            this.events = events;
+        }
+    }
+
+    /** Where a worker's called regions go: straight to the outputs, or into a unit's buffer. */
+    private interface Sink {
+        void region(int k, AssemblyRegion region, List<VariantContext> records, IPart ip);
+    }
+
+    /** The outputs, in traversal order (one thread, or the writer replaying units in order). */
+    private void write(final int k, final SimpleInterval span, final List<VariantContext> records, final IPart ip) {
+        final VariantContextWriter w = branches.get(k).writer;
+        for (final VariantContext vc : records) {
+            w.add(vc);
+        }
+        if (ip != null) {
+            collectIReads(ip.reads, ip.quals, ip.flags, ip.events);
+        }
+        if (k == 0) {
+            progressMeter.update(span);
+        }
+    }
+
+    private final Sink direct = (k, region, records, ip) -> write(k, region.getSpan(), records, ip);
+
+    /**
+     * Everything one traversal owns: its engines (one Branch per MAPQ threshold), its reads,
+     * reference and feature sources, the lower-MAPQ stream and the current unit. The first worker
+     * uses the tool's own engines and sources; with --threads each further worker has its own.
+     */
+    private final class Worker {
+        final List<Branch> branches;
+        final org.broadinstitute.hellbender.engine.ReadsDataSource reads;
+        final ReferenceDataSource reference;
+        final org.broadinstitute.hellbender.engine.FeatureManager features;
+        LowReads low = null;
+        RandomState lowRandom = null;
+        RandomState lowStartRandom = null;
+        org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkLowMq.Config lowConfig = null;
+        Unit unit = null;
+        ReadTee unitTee = null;
+        Sink sink = direct;
+        boolean swapRandom = true;   // GATK's global random state per engine (one thread only)
+
+        Worker(final List<Branch> branches, final org.broadinstitute.hellbender.engine.ReadsDataSource reads,
+               final ReferenceDataSource reference, final org.broadinstitute.hellbender.engine.FeatureManager features) {
+            this.branches = branches;
+            this.reads = reads;
+            this.reference = reference;
+            this.features = features;
+            if (lowMmq >= 0) {
+                lowConfig = new org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkLowMq.Config(
+                        branches.get(0).engine, lowMmq, lowScoringMin);
+            }
+        }
+
+        /** One traversal of intervals (one contig's, or a unit's) feeding every engine. */
+        private void runPipelines(final List<SimpleInterval> ivs, final Unit u, final SAMFileHeader header,
+                                  final ReferenceDataSource reference) {
             // No transformers, filter or downsampler: raw reads in the shard's padded intervals.
             final MultiIntervalLocalReadShard shard = new MultiIntervalLocalReadShard(
-                    contigIntervals, assemblyRegionArgs.assemblyRegionPadding, ScantkEngineAccess.reads(this));
-            final ReadTee tee = new ReadTee(shard.iterator(), branches.size() + (lowMmq >= 0 ? 1 : 0));
+                    ivs, assemblyRegionArgs.assemblyRegionPadding, reads);
+            Iterator<GATKRead> raw = shard.iterator();
+            if (u != null) {
+                // the reach of reads that start before a unit's first padded position (see Unit)
+                final Iterator<GATKRead> inner = raw;
+                raw = new Iterator<GATKRead>() {
+                    @Override public boolean hasNext() { return inner.hasNext(); }
+                    @Override public GATKRead next() {
+                        final GATKRead r = inner.next();
+                        if (r.getStart() < u.padStart) {
+                            u.reach = Math.max(u.reach, r.getEnd());
+                        }
+                        if (u.next != null && r.getStart() < u.next.padStart && r.getEnd() >= u.next.padStart) {
+                            u.nextReach = Math.max(u.nextReach, r.getEnd());
+                        }
+                        return r;
+                    }
+                };
+            }
+            final ReadTee tee = new ReadTee(raw, branches.size() + (lowMmq >= 0 ? 1 : 0));
+            unit = u;
+            unitTee = tee;
             if (lowMmq >= 0) {
                 // GATK's order as for the engines, on the reads between the two thresholds only
                 final int lo = lowMmq;
@@ -576,7 +1212,9 @@ public final class ScantkHC extends AssemblyRegionWalker {
                         @Override public GATKRead next() { count[0]++; return inner.next(); }
                     };
                 }
-                b.random.restore();
+                if (swapRandom) {
+                    b.random.restore();
+                }
                 if (activityRegions) {
                     final java.util.Map<String, ActivityFile.CompactReader> files = new java.util.HashMap<>();
                     for (final String prefix : activityReplay) {
@@ -596,25 +1234,223 @@ public final class ScantkHC extends AssemblyRegionWalker {
                         new BranchShard(shard.getIntervals(), shard.getPaddedIntervals(), reads),
                         header, reference, features, b.activity != null ? b.activity : new SampleSplitEvaluator(b.engine), assemblyRegionArgs,
                         shouldTrackPileupsForAssemblyRegions());
-                b.random = RandomState.capture();
+                if (swapRandom) {
+                    b.random = RandomState.capture();
+                }
                 b.position = -1;
                 b.done = false;
+                b.prevEnd = -1;
+                b.prevActive = false;
+                b.emitting = u == null || u.index == 0;
+                b.verifying = false;
+                b.cutFrom = -1;
+                b.cutTo = -1;
+                b.head.clear();
+                b.tail.clear();
             }
 
             Branch next;
             while ((next = furthestBehind()) != null) {
                 step(next, reference);
             }
-            flushIReads();
+            unit = null;
+            unitTee = null;
         }
-        for (final Branch b : branches) {
-            logger.info("MAPQ " + b.mmq + ": " + b.readFilter.getSummaryLine());
+
+        /**
+         * --unit-size: whether this branch calls and writes the region; tracks the cuts and, past the end
+         * cut, the boundaries to compare with the next unit (uncalled), then stops the branch.
+         */
+        private boolean unitGate(final Branch b, final AssemblyRegion region) {
+            final int q = region.getStart();
+            final boolean flipStart = region.isActive() && !b.prevActive && b.prevEnd == q - 1;
+            b.prevEnd = region.getEnd();
+            b.prevActive = region.isActive();
+            final int[] bounds = {q, region.getEnd(), region.isActive() ? 1 : 0};
+            if (b.verifying) {
+                if (q >= b.cutTo + UNIT_VERIFY) {
+                    b.done = true;
+                    unitTee.drop(branches.indexOf(b));
+                    return false;
+                }
+                b.tail.add(bounds);
+                addHead(b, bounds);
+                return false;
+            }
+            if (!b.emitting) {
+                if (!flipStart || !unit.cutOk(q, unit.reach)) {
+                    return false;
+                }
+                b.emitting = true;
+                b.cutFrom = q;
+            }
+            if (unit.next != null && flipStart && unit.next.cutOk(q, unit.nextReach)) {
+                b.emitting = false;
+                b.verifying = true;
+                b.cutTo = q;
+                b.tail.add(bounds);
+                addHead(b, bounds);
+                return false;
+            }
+            addHead(b, bounds);
+            return true;
         }
-        if (lowMmq >= 0) {
-            logger.info("AD_MMQ" + lowMmq + ": " + org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkLowMq.summary());
+
+        private static void addHead(final Branch b, final int[] bounds) {
+            if (b.cutFrom >= 0 && bounds[0] < b.cutFrom + UNIT_VERIFY) {
+                b.head.add(bounds);
+            }
         }
-        if (countPairsOnce) {
-            logger.info("--count-pairs-once: " + org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkPairs.summary());
+
+        private Branch furthestBehind() {
+            Branch best = null;
+            for (final Branch b : branches) {
+                if (!b.done && (best == null || b.position < best.position)) {
+                    best = b;
+                }
+            }
+            return best;
+        }
+
+        /** --debug-region: dump the region's reads, then call it again under shifted identity hashes. */
+        private void debugRegion(final Branch b, final AssemblyRegion region, final FeatureContext features,
+                                 final ReferenceContext reference, final List<VariantContext> calls) {
+            final String[] f = debugRegion.split(":");
+            final int pos = Integer.parseInt(f[1]);
+            if (!region.getContig().equals(f[0]) || pos < region.getStart() || pos > region.getEnd()) {
+                return;
+            }
+            final int n = Integer.parseInt(f[2]);
+            final String prefix = f[3] + ".mmq" + b.mmq;
+            final SAMFileHeader header = getHeaderForReads().clone();
+            header.setSortOrder(SAMFileHeader.SortOrder.coordinate);
+            try (htsjdk.samtools.SAMFileWriter w = new htsjdk.samtools.SAMFileWriterFactory()
+                    .makeBAMWriter(header, false, new java.io.File(prefix + ".bam"))) {
+                region.getReads().forEach(r -> w.addAlignment(r.convertToSAMRecord(header)));
+            }
+            final String want = describe(calls);
+            try (java.io.PrintWriter log = new java.io.PrintWriter(new java.io.FileWriter(prefix + ".txt"))) {
+                log.println("region\t" + region.getContig() + ":" + region.getStart() + "-" + region.getEnd()
+                        + "\treads\t" + region.getReads().size());
+                log.println("call0\t" + want);
+                final RandomState saved = RandomState.capture();
+                for (int i = 1; i <= n; i++) {
+                    for (int k = 0; k < 7 * i; k++) {
+                        System.identityHashCode(new Object());
+                    }
+                    saved.restore();
+                    final String got = describe(b.engine.callRegion(region, features, reference));
+                    log.println("repeat" + i + "\t" + (got.equals(want) ? "same" : "DIFFERENT\t" + got));
+                }
+                saved.restore();
+            } catch (final java.io.IOException ex) {
+                throw new UserException.CouldNotCreateOutputFile(prefix + ".txt", ex);
+            }
+        }
+
+        /** Calls one assembly region for one engine, with that engine's random state in place. */
+        private void step(final Branch b, final ReferenceDataSource reference) {
+            if (swapRandom) {
+                b.random.restore();
+            }
+            if (!b.regions.hasNext()) {
+                b.done = true;
+            } else {
+                final AssemblyRegion region = b.regions.next();
+                if (assemblyRegionArgs.forceActive) {
+                    ScantkEngineAccess.setIsActive(region, true);
+                }
+                if (unit != null && !unitGate(b, region)) {
+                    b.position = region.getStart();
+                    return;
+                }
+                final ReferenceContext referenceContext = new ReferenceContext(reference, region.getPaddedSpan());
+                final FeatureContext featureContext = new FeatureContext(features, region.getPaddedSpan());
+                final long seedBefore = b.regionLog != null ? RandomState.seedFingerprint() : 0;
+                NativePairHMM.resetHaplotypes();
+                b.ctx.beginRegion();
+                if (assemblyScreen != null) {
+                    if (screen == null) {
+                        loadScreen();
+                    }
+                    final java.util.Set<String> keep = screenedSamples(region);
+                    final SAMFileHeader h = getHeaderForReads();
+                    final List<org.broadinstitute.hellbender.utils.read.GATKRead> drop = new java.util.ArrayList<>();
+                    for (final org.broadinstitute.hellbender.utils.read.GATKRead r : region.getReads()) {
+                        if (!keep.contains(org.broadinstitute.hellbender.utils.read.ReadUtils.getSampleName(r, h))) {
+                            drop.add(r);
+                        }
+                    }
+                    if (screenAssemblyOnly) {
+                        org.broadinstitute.hellbender.tools.walkers.haplotypecaller.readthreading.ScantkAssemblyScreen.set(b.ctx,
+                                r -> keep.contains(org.broadinstitute.hellbender.utils.read.ReadUtils.getSampleName(r, h)));
+                    } else {
+                        region.removeAll(drop);
+                    }
+                }
+                final boolean iReads = iWriter != null && b == branches.get(0);
+                List<GATKRead> iOrig = null;
+                List<byte[]> iQuals = null;
+                if (iReads) {
+                    iOrig = new ArrayList<>(region.getReads());
+                    iQuals = new ArrayList<>(iOrig.size());
+                    for (final GATKRead r : iOrig) {
+                        iQuals.add(r.getBaseQualities());
+                    }
+                    org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkIReads.begin(b.ctx);
+                }
+                java.util.Map<String, Integer> iFlags = java.util.Collections.emptyMap();
+                java.util.Map<String, java.util.TreeSet<String>> iEvents = java.util.Collections.emptyMap();
+                List<VariantContext> calls;
+                if (low != null && !activityOnly) {
+                    // the lower-MAPQ stream has its own random state (its downsampler), like an engine
+                    final RandomState mine = swapRandom ? RandomState.capture() : null;
+                    if (swapRandom) {
+                        lowRandom.restore();
+                    }
+                    final List<GATKRead> lowReads = low.overlapping(region.getPaddedSpan());
+                    if (swapRandom) {
+                        lowRandom = RandomState.capture();
+                        mine.restore();
+                    }
+                    org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkLowMq.begin(b.ctx, lowConfig, lowReads, region);
+                }
+                try {
+                    calls = activityOnly ? java.util.Collections.emptyList()
+                            : b.engine.callRegion(region, featureContext, referenceContext);
+                    if (low != null) {
+                        calls = org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkLowMq.finish(b.ctx, calls);
+                    }
+                } finally {
+                    if (iReads) {
+                        iEvents = org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkIReads.events(b.ctx);
+                        iFlags = org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkIReads.finish(b.ctx);
+                    }
+                    org.broadinstitute.hellbender.tools.walkers.haplotypecaller.readthreading.ScantkAssemblyScreen.clear(b.ctx);
+                    org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkLowMq.clear(b.ctx);
+                }
+                if (debugRegion != null && region.isActive() && !activityOnly) {
+                    debugRegion(b, region, featureContext, referenceContext, calls);
+                }
+                final int nhap = Math.max(0, b.ctx.haplotypeCount() - 1);
+                final List<VariantContext> out = new ArrayList<>(calls.size());
+                for (final VariantContext vc : calls) {
+                    // variant records only: reference blocks stay as GATK writes them
+                    final boolean variant = vc.getAlternateAlleles().stream().anyMatch(x -> !x.isNonRefAllele());
+                    out.add(variant ? new htsjdk.variant.variantcontext.VariantContextBuilder(vc).attribute(HC_NHAP, nhap).make() : vc);
+                }
+                sink.region(branches.indexOf(b), region, out, iReads ? new IPart(iOrig, iQuals, iFlags, iEvents) : null);
+                if (b.regionLog != null) {
+                    b.regionLog.println(region.getContig() + "\t" + region.getStart() + "\t" + region.getEnd()
+                            + "\t" + region.isActive() + "\t" + b.pulled[0] + "\t" + region.getReads().size()
+                            + "\t" + seedBefore + "\t" + RandomState.seedFingerprint()
+                            + "\t" + b.ctx.haplotypeCount() + "\t" + Long.toHexString(b.ctx.haplotypeFingerprint()));
+                }
+                b.position = region.getStart();
+            }
+            if (swapRandom) {
+                b.random = RandomState.capture();
+            }
         }
     }
 
@@ -661,154 +1497,12 @@ public final class ScantkHC extends AssemblyRegionWalker {
         iBuffer.clear();
     }
 
-    private Branch furthestBehind() {
-        Branch best = null;
-        for (final Branch b : branches) {
-            if (!b.done && (best == null || b.position < best.position)) {
-                best = b;
-            }
-        }
-        return best;
-    }
-
-    /** --debug-region: dump the region's reads, then call it again under shifted identity hashes. */
-    private void debugRegion(final Branch b, final AssemblyRegion region, final FeatureContext features,
-                             final ReferenceContext reference, final List<VariantContext> calls) {
-        final String[] f = debugRegion.split(":");
-        final int pos = Integer.parseInt(f[1]);
-        if (!region.getContig().equals(f[0]) || pos < region.getStart() || pos > region.getEnd()) {
-            return;
-        }
-        final int n = Integer.parseInt(f[2]);
-        final String prefix = f[3] + ".mmq" + b.mmq;
-        final SAMFileHeader header = getHeaderForReads().clone();
-        header.setSortOrder(SAMFileHeader.SortOrder.coordinate);
-        try (htsjdk.samtools.SAMFileWriter w = new htsjdk.samtools.SAMFileWriterFactory()
-                .makeBAMWriter(header, false, new java.io.File(prefix + ".bam"))) {
-            region.getReads().forEach(r -> w.addAlignment(r.convertToSAMRecord(header)));
-        }
-        final String want = describe(calls);
-        try (java.io.PrintWriter log = new java.io.PrintWriter(new java.io.FileWriter(prefix + ".txt"))) {
-            log.println("region\t" + region.getContig() + ":" + region.getStart() + "-" + region.getEnd()
-                    + "\treads\t" + region.getReads().size());
-            log.println("call0\t" + want);
-            final RandomState saved = RandomState.capture();
-            for (int i = 1; i <= n; i++) {
-                for (int k = 0; k < 7 * i; k++) {
-                    System.identityHashCode(new Object());
-                }
-                saved.restore();
-                final String got = describe(b.engine.callRegion(region, features, reference));
-                log.println("repeat" + i + "\t" + (got.equals(want) ? "same" : "DIFFERENT\t" + got));
-            }
-            saved.restore();
-        } catch (final java.io.IOException ex) {
-            throw new UserException.CouldNotCreateOutputFile(prefix + ".txt", ex);
-        }
-    }
-
     private static String describe(final List<VariantContext> calls) {
         final StringBuilder sb = new StringBuilder();
         for (final VariantContext vc : calls) {
             sb.append(vc.toStringDecodeGenotypes()).append(" | ");
         }
         return sb.toString();
-    }
-
-    /** Calls one assembly region for one engine, with that engine's random state in place. */
-    private void step(final Branch b, final ReferenceDataSource reference) {
-        b.random.restore();
-        if (!b.regions.hasNext()) {
-            b.done = true;
-        } else {
-            final AssemblyRegion region = b.regions.next();
-            if (assemblyRegionArgs.forceActive) {
-                ScantkEngineAccess.setIsActive(region, true);
-            }
-            final ReferenceContext referenceContext = new ReferenceContext(reference, region.getPaddedSpan());
-            final FeatureContext featureContext = new FeatureContext(features, region.getPaddedSpan());
-            final long seedBefore = b.regionLog != null ? RandomState.seedFingerprint() : 0;
-            NativePairHMM.resetHaplotypes();
-            if (assemblyScreen != null) {
-                if (screen == null) {
-                    loadScreen();
-                }
-                final java.util.Set<String> keep = screenedSamples(region);
-                final SAMFileHeader h = getHeaderForReads();
-                final List<org.broadinstitute.hellbender.utils.read.GATKRead> drop = new java.util.ArrayList<>();
-                for (final org.broadinstitute.hellbender.utils.read.GATKRead r : region.getReads()) {
-                    if (!keep.contains(org.broadinstitute.hellbender.utils.read.ReadUtils.getSampleName(r, h))) {
-                        drop.add(r);
-                    }
-                }
-                if (screenAssemblyOnly) {
-                    org.broadinstitute.hellbender.tools.walkers.haplotypecaller.readthreading.ScantkAssemblyScreen.set(
-                            r -> keep.contains(org.broadinstitute.hellbender.utils.read.ReadUtils.getSampleName(r, h)));
-                } else {
-                    region.removeAll(drop);
-                }
-            }
-            final boolean iReads = iWriter != null && b == branches.get(0);
-            List<GATKRead> iOrig = null;
-            List<byte[]> iQuals = null;
-            if (iReads) {
-                iOrig = new ArrayList<>(region.getReads());
-                iQuals = new ArrayList<>(iOrig.size());
-                for (final GATKRead r : iOrig) {
-                    iQuals.add(r.getBaseQualities());
-                }
-                org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkIReads.begin();
-            }
-            java.util.Map<String, Integer> iFlags = java.util.Collections.emptyMap();
-            java.util.Map<String, java.util.TreeSet<String>> iEvents = java.util.Collections.emptyMap();
-            List<VariantContext> calls;
-            if (low != null && !activityOnly) {
-                // the lower-MAPQ stream has its own random state (its downsampler), like an engine
-                final RandomState mine = RandomState.capture();
-                lowRandom.restore();
-                final List<GATKRead> lowReads = low.overlapping(region.getPaddedSpan());
-                lowRandom = RandomState.capture();
-                mine.restore();
-                org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkLowMq.begin(lowConfig, lowReads, region);
-            }
-            try {
-                calls = activityOnly ? java.util.Collections.emptyList()
-                        : b.engine.callRegion(region, featureContext, referenceContext);
-                if (low != null) {
-                    calls = org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkLowMq.finish(calls);
-                }
-            } finally {
-                if (iReads) {
-                    iEvents = org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkIReads.events();
-                    iFlags = org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkIReads.finish();
-                }
-                org.broadinstitute.hellbender.tools.walkers.haplotypecaller.readthreading.ScantkAssemblyScreen.clear();
-                org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkLowMq.clear();
-            }
-            if (iReads) {
-                collectIReads(iOrig, iQuals, iFlags, iEvents);
-            }
-            if (debugRegion != null && region.isActive() && !activityOnly) {
-                debugRegion(b, region, featureContext, referenceContext, calls);
-            }
-            final int nhap = Math.max(0, NativePairHMM.haplotypeCount - 1);
-            for (final VariantContext vc : calls) {
-                // variant records only: reference blocks stay as GATK writes them
-                final boolean variant = vc.getAlternateAlleles().stream().anyMatch(x -> !x.isNonRefAllele());
-                b.writer.add(variant ? new htsjdk.variant.variantcontext.VariantContextBuilder(vc).attribute(HC_NHAP, nhap).make() : vc);
-            }
-            if (b.regionLog != null) {
-                b.regionLog.println(region.getContig() + "\t" + region.getStart() + "\t" + region.getEnd()
-                        + "\t" + region.isActive() + "\t" + b.pulled[0] + "\t" + region.getReads().size()
-                        + "\t" + seedBefore + "\t" + RandomState.seedFingerprint()
-                        + "\t" + NativePairHMM.haplotypeCount + "\t" + Long.toHexString(NativePairHMM.haplotypeFingerprint));
-            }
-            b.position = region.getStart();
-            if (b == branches.get(0)) {
-                progressMeter.update(region.getSpan());
-            }
-        }
-        b.random = RandomState.capture();
     }
 
     @Override
@@ -819,6 +1513,21 @@ public final class ScantkHC extends AssemblyRegionWalker {
 
     @Override
     public void closeTool() {
+        for (final Worker w : workers) {
+            if (w == main) {
+                continue;
+            }
+            for (final Branch b : w.branches) {
+                if (b.engine != null) {
+                    b.engine.shutdown();
+                }
+            }
+            w.reads.close();
+            w.reference.close();
+            if (w.features != null) {
+                w.features.close();
+            }
+        }
         if (iWriter != null) {
             iWriter.close();
             logger.info("I reads by XI flags (1 hap indel, 2 informative, 4 CIGAR indel, 8 companion): "

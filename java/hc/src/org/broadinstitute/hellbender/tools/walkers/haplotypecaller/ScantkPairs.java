@@ -39,8 +39,10 @@ public final class ScantkPairs {
     /** Set once at startup by scantk hc / combine --count-pairs-once. */
     public static volatile boolean ON = false;
 
-    /** Totals since start, for the log. */
-    public static long calls, callMismatch, refRecords, refMismatch, collapsed;
+    /** Totals since start, for the log (summed over engines; thread-safe). */
+    public static final java.util.concurrent.atomic.LongAdder calls = new java.util.concurrent.atomic.LongAdder(),
+            callMismatch = new java.util.concurrent.atomic.LongAdder(), refRecords = new java.util.concurrent.atomic.LongAdder(),
+            refMismatch = new java.util.concurrent.atomic.LongAdder(), collapsed = new java.util.concurrent.atomic.LongAdder();
 
     public static String summary() {
         return calls + " variant records (" + callMismatch + " where every-read AD differed from the engine's), "
@@ -61,9 +63,6 @@ public final class ScantkPairs {
             this.confidence = confidence;
         }
     }
-
-    /** The last variant record's best alleles per sample (for ScantkLowMq's union counts). */
-    private static final ThreadLocal<Map<String, List<Fr>>> HIGH = new ThreadLocal<>();
 
     private ScantkPairs() {
     }
@@ -139,7 +138,7 @@ public final class ScantkPairs {
      * Variant record (HaplotypeCallerGenotypingEngine, after annotation): AD and DP one per pair.
      * lk: the likelihoods the annotation used (DepthPerAlleleBySample's input).
      */
-    static VariantContext annotateCall(final VariantContext annotatedCall, final VariantContext call,
+    static VariantContext annotateCall(final ScantkEngineContext ctx, final VariantContext annotatedCall, final VariantContext call,
                                        final AlleleLikelihoods<GATKRead, Allele> lk) {
         if (!ON) {
             return annotatedCall;
@@ -147,21 +146,23 @@ public final class ScantkPairs {
         // the call's alleles, as the likelihoods have them (the annotated call's may be trimmed; same order)
         final List<Allele> alleles = call.getAlleles();
         if (alleles.size() != annotatedCall.getNAlleles()) {
-            callMismatch++;
+            callMismatch.increment();
             return annotatedCall;
         }
         // DepthPerAlleleBySample: best alleles among the call's alleles (the likelihoods marginalized to them)
         final Map<Allele, List<Allele>> subset = new java.util.LinkedHashMap<>();
         for (final Allele al : alleles) {
             if (lk.indexOfAllele(al) < 0) {
-                callMismatch++;
+                callMismatch.increment();
                 return annotatedCall;
             }
             subset.put(al, Collections.singletonList(al));
         }
         final AlleleLikelihoods<GATKRead, Allele> sub = lk.marginalize(subset);
         final Map<String, List<Fr>> high = new HashMap<>();
-        HIGH.set(high);
+        if (ctx != null) {
+            ctx.pairsHigh = high;
+        }
         final GenotypesContext gs = GenotypesContext.create(annotatedCall.getNSamples());
         boolean changed = false;
         for (final Genotype g : annotatedCall.getGenotypes()) {
@@ -175,7 +176,7 @@ public final class ScantkPairs {
             final int[] b = count(fr, alleles, true);
             final int[] ad = g.getAD();
             if (!Arrays.equals(Arrays.copyOf(a, alleles.size()), ad)) {
-                callMismatch++;
+                callMismatch.increment();
             }
             final int[] nad = new int[ad.length];
             int removed = 0;
@@ -183,7 +184,7 @@ public final class ScantkPairs {
                 nad[i] = Math.max(0, ad[i] - (a[i] - b[i]));
                 removed += a[i] - b[i];
             }
-            collapsed += removed;
+            collapsed.add(removed);
             final GenotypeBuilder gb = new GenotypeBuilder(g).AD(nad);
             if (g.hasDP()) {
                 gb.DP(Math.max(0, g.getDP() - (a[alleles.size()] - b[alleles.size()])));
@@ -191,19 +192,15 @@ public final class ScantkPairs {
             gs.add(gb.make());
             changed = true;
         }
-        calls++;
+        calls.increment();
         return changed ? new VariantContextBuilder(annotatedCall).genotypes(gs).make() : annotatedCall;
     }
 
     /** The current variant record's best alleles of a sample's reads (from annotateCall), or empty. */
-    static List<Fr> high(final String sample) {
-        final Map<String, List<Fr>> m = HIGH.get();
+    static List<Fr> high(final ScantkEngineContext ctx, final String sample) {
+        final Map<String, List<Fr>> m = ctx == null ? null : ctx.pairsHigh;
         final List<Fr> l = m == null ? null : m.get(sample);
         return l == null ? Collections.emptyList() : l;
-    }
-
-    static void clearHigh() {
-        HIGH.remove();
     }
 
     /** A pileup with each pair's two elements made one (see the class comment). */

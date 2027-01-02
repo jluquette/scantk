@@ -153,13 +153,12 @@ public final class NativePairHMM extends LoglessPairHMM {
     }
 
     /**
-     * Debug (--region-log): an order-independent fingerprint of the haplotypes
-     * scored since the last reset, and how many; every sample of a region is
-     * scored against the same haplotypes, so this names the region's set.
+     * Debug (SCANTK_DUMP_*): an order-independent fingerprint of the haplotypes
+     * scored since the last reset. Process-wide: for single-engine debugging only
+     * (the per-engine count and fingerprint are in ScantkEngineContext).
      */
     static long haplotypeFingerprint = 0;
 
-    static int haplotypeCount = 0;
 
     // Debugging (figures): SCANTK_DUMP_PREFIX and SCANTK_DUMP_POS set -> every pair-HMM call whose reference
     // haplotype spans POS appends to PREFIX.haplotypes.tsv and PREFIX.likelihoods.tsv (log10 per read x haplotype).
@@ -246,7 +245,6 @@ public final class NativePairHMM extends LoglessPairHMM {
 
     static void resetHaplotypes() {
         haplotypeFingerprint = 0;
-        haplotypeCount = 0;
     }
 
     @Override
@@ -258,7 +256,6 @@ public final class NativePairHMM extends LoglessPairHMM {
             fp += (java.util.Arrays.hashCode(h.getBases()) * 0x9E3779B97F4A7C15L) ^ h.getBases().length;
         }
         haplotypeFingerprint = fp;
-        haplotypeCount = logLikelihoods.alleles().size();
         if (processedReads.isEmpty()) {
             return;
         }

@@ -884,12 +884,18 @@ public final class ScantkCombine extends GATKTool {
         return ReadFilter.fromList(filters, header);
     }
 
+    /** The scantk context of an engine from engine(). */
+    private static org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkEngineContext ctx(final HaplotypeCallerEngine e) {
+        return org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkEngineContext.of(e);
+    }
+
     private HaplotypeCallerEngine engine(final HcArgs a, final SAMFileHeader header) {
         final VariantAnnotatorEngine ae = new VariantAnnotatorEngine(a.annotations, a.hc.dbsnp.dbsnp, a.hc.comps,
                 a.hc.emitReferenceConfidence != ReferenceConfidenceMode.NONE, false);
         final HaplotypeCallerEngine e = new HaplotypeCallerEngine(a.hc, a.region, false, false, header,
                 new CachingIndexedFastaSequenceFile(referenceArguments.getReferenceSpecifier()), ae);
         NativePairHMM.install(e);
+        org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkEngineContext.attach(e);
         if (lowMmq != null) {
             lowConfigs.put(e, new org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkLowMq.Config(e, lowMmq, lowScoringMin));
         }
@@ -1002,7 +1008,7 @@ public final class ScantkCombine extends GATKTool {
                 it = new ReadTransformingIterator(it, loadTransformer());
                 it = new ReadFilteringIterator(it, hcReadFilter(h));
                 if (a.region.maxReadsPerAlignmentStart > 0) {
-                    it = new ReadsDownsamplingIterator(it, new PositionalDownsampler(a.region.maxReadsPerAlignmentStart, h));
+                    it = new ReadsDownsamplingIterator(it, Downsampling.positional(a.region.maxReadsPerAlignmentStart, h));
                 }
                 reads = it;
                 held.clear();
@@ -1047,11 +1053,11 @@ public final class ScantkCombine extends GATKTool {
         if (lowMmq == null) {
             return e.callRegion(region, feat, ref);
         }
-        org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkLowMq.begin(lowConfigs.get(e), low.overlapping(region.getPaddedSpan()), region);
+        org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkLowMq.begin(ctx(e), lowConfigs.get(e), low.overlapping(region.getPaddedSpan()), region);
         try {
-            return org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkLowMq.finish(e.callRegion(region, feat, ref));
+            return org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkLowMq.finish(ctx(e), e.callRegion(region, feat, ref));
         } finally {
-            org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkLowMq.clear();
+            org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkLowMq.clear(ctx(e));
         }
     }
 
@@ -1071,11 +1077,11 @@ public final class ScantkCombine extends GATKTool {
         if (lowMmq == null) {
             return e.callRegion(region, feat, ref);
         }
-        org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkLowMq.begin(lowConfigs.get(e), lowReads(ds, region.getPaddedSpan()), region);
+        org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkLowMq.begin(ctx(e), lowConfigs.get(e), lowReads(ds, region.getPaddedSpan()), region);
         try {
-            return org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkLowMq.finish(e.callRegion(region, feat, ref));
+            return org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkLowMq.finish(ctx(e), e.callRegion(region, feat, ref));
         } finally {
-            org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkLowMq.clear();
+            org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkLowMq.clear(ctx(e));
         }
     }
 
@@ -1116,7 +1122,7 @@ public final class ScantkCombine extends GATKTool {
         reads = new ReadTransformingIterator(reads, loadTransformer());
         reads = new ReadFilteringIterator(reads, hcReadFilter(h));
         if (a.region.maxReadsPerAlignmentStart > 0) {
-            reads = new ReadsDownsamplingIterator(reads, new PositionalDownsampler(a.region.maxReadsPerAlignmentStart, h));
+            reads = new ReadsDownsamplingIterator(reads, Downsampling.positional(a.region.maxReadsPerAlignmentStart, h));
         }
         return new AssemblyRegionIterator(new BranchShard(shard.getIntervals(), shard.getPaddedIntervals(), reads),
                 h, ScantkEngineAccess.reference(this), features, e, a.region, false);
@@ -1130,7 +1136,7 @@ public final class ScantkCombine extends GATKTool {
         reads = new ReadTransformingIterator(reads, loadTransformer());
         reads = new ReadFilteringIterator(reads, hcReadFilter(h));
         if (a.region.maxReadsPerAlignmentStart > 0) {
-            reads = new ReadsDownsamplingIterator(reads, new PositionalDownsampler(a.region.maxReadsPerAlignmentStart, h));
+            reads = new ReadsDownsamplingIterator(reads, Downsampling.positional(a.region.maxReadsPerAlignmentStart, h));
         }
         return reads;
     }
@@ -1662,7 +1668,7 @@ public final class ScantkCombine extends GATKTool {
                 }
                 final AssemblyRegion region = new AssemblyRegion(r.span, r.paddedSpan, true, h);
                 region.addAll(cellReads(ds, r.paddedSpan, a, h));
-                ScantkHaplotypeReuse.replay(r);
+                ScantkHaplotypeReuse.replay(ctx(e), r);
                 try {
                     for (final VariantContext vc : call(e, ds, region)) {
                         if (here.contains(vc.getStart()) && !c.override.containsKey(vc.getStart())) {
@@ -1670,7 +1676,7 @@ public final class ScantkCombine extends GATKTool {
                         }
                     }
                 } finally {
-                    ScantkHaplotypeReuse.clear();
+                    ScantkHaplotypeReuse.clear(ctx(e));
                 }
                 replayed++;
             }
@@ -1712,7 +1718,7 @@ public final class ScantkCombine extends GATKTool {
         reads = new ReadTransformingIterator(reads, loadTransformer());
         reads = new ReadFilteringIterator(reads, hcReadFilter(h));
         if (a.region.maxReadsPerAlignmentStart > 0) {
-            reads = new ReadsDownsamplingIterator(reads, new PositionalDownsampler(a.region.maxReadsPerAlignmentStart, h));
+            reads = new ReadsDownsamplingIterator(reads, Downsampling.positional(a.region.maxReadsPerAlignmentStart, h));
         }
         final List<GATKRead> out = new ArrayList<>();
         reads.forEachRemaining(out::add);
@@ -1818,7 +1824,7 @@ public final class ScantkCombine extends GATKTool {
                     if (pooled) {
                         rescoreRegions++;
                         addHelpers(works, region, c, cells, all, a, rg);
-                        ScantkAssemblyScreen.setGenotypingDrop(r -> r.hasAttribute(HELPER_TAG));
+                        ScantkAssemblyScreen.setGenotypingDrop(ctx(e), r -> r.hasAttribute(HELPER_TAG));
                     }
                     try {
                         for (final VariantContext vc : call(e, ds, region)) {
@@ -1828,7 +1834,7 @@ public final class ScantkCombine extends GATKTool {
                         }
                     } finally {
                         if (pooled) {
-                            ScantkAssemblyScreen.setGenotypingDrop(null);
+                            ScantkAssemblyScreen.setGenotypingDrop(ctx(e), null);
                         }
                     }
                     if (rdiag != null) {
@@ -1935,15 +1941,15 @@ public final class ScantkCombine extends GATKTool {
                         }
                     }
                     final List<ScantkHaplotypeReuse.Region> rec = new ArrayList<>();
-                    ScantkAssemblyScreen.set(r -> s.participants.contains(ReadUtils.getSampleName(r, h)));
-                    ScantkHaplotypeReuse.record(rec);
+                    ScantkAssemblyScreen.set(ctx(ae), r -> s.participants.contains(ReadUtils.getSampleName(r, h)));
+                    ScantkHaplotypeReuse.record(ctx(ae), rec);
                     final long t0 = System.nanoTime();
                     try {
                         ae.callRegion(region, new FeatureContext(features, region.getPaddedSpan()),
                                 new ReferenceContext(reference, region.getPaddedSpan()));
                     } finally {
-                        ScantkAssemblyScreen.clear();
-                        ScantkHaplotypeReuse.clear();
+                        ScantkAssemblyScreen.clear(ctx(ae));
+                        ScantkHaplotypeReuse.clear(ctx(ae));
                     }
                     s.asmNs = System.nanoTime() - t0;
                     s.rec = rec.isEmpty() ? null : rec.get(rec.size() - 1);
@@ -1980,7 +1986,7 @@ public final class ScantkCombine extends GATKTool {
                             s.scoreReads += rs.size();
                             s.scoreSamples++;
                             if (s.rec != null) {
-                                ScantkHaplotypeReuse.replay(s.rec);
+                                ScantkHaplotypeReuse.replay(ctx(e), s.rec);
                             } else {
                                 s.fallback = true;
                                 sharedFallbacks++;  // nothing recorded: this sample's own reads assemble
@@ -1994,7 +2000,7 @@ public final class ScantkCombine extends GATKTool {
                                     }
                                 }
                             } finally {
-                                ScantkHaplotypeReuse.clear();
+                                ScantkHaplotypeReuse.clear(ctx(e));
                             }
                             s.scoreNs += System.nanoTime() - t0;
                             tCall += System.nanoTime() - t0;
@@ -2164,7 +2170,7 @@ public final class ScantkCombine extends GATKTool {
         Iterator<GATKRead> reads = tap;
         reads = new ReadFilteringIterator(reads, hcReadFilter(h));
         if (a.region.maxReadsPerAlignmentStart > 0) {
-            final PositionalDownsampler d = new PositionalDownsampler(a.region.maxReadsPerAlignmentStart, h);
+            final PositionalDownsampler d = Downsampling.positional(a.region.maxReadsPerAlignmentStart, h);
             ds.add(d);
             reads = new ReadsDownsamplingIterator(reads, d);
         }
@@ -2359,7 +2365,7 @@ public final class ScantkCombine extends GATKTool {
                             final AssemblyRegion region = iHead;
                             iHead = null;
                             final long t0 = System.nanoTime();
-                            iRng.run(() -> indelRegion(w, region, h, cells, gcursors, r -> callLow(indelEngine, lowAllF, r)));
+                            iRng.run(() -> indelRegion(w, region, h, cells, gcursors, indelEngine, r -> callLow(indelEngine, lowAllF, r)));
                             indelNs += System.nanoTime() - t0;
                         }
                     }
@@ -2434,15 +2440,15 @@ public final class ScantkCombine extends GATKTool {
             }
         }
         final List<ScantkHaplotypeReuse.Region> rec = new ArrayList<>();
-        ScantkAssemblyScreen.set(r -> s.participants.contains(ReadUtils.getSampleName(r, h)));
-        ScantkHaplotypeReuse.record(rec);
+        ScantkAssemblyScreen.set(ctx(ae), r -> s.participants.contains(ReadUtils.getSampleName(r, h)));
+        ScantkHaplotypeReuse.record(ctx(ae), rec);
         final long t0 = System.nanoTime();
         try {
             ae.callRegion(region, new FeatureContext(features, region.getPaddedSpan()),
                     new ReferenceContext(reference, region.getPaddedSpan()));
         } finally {
-            ScantkAssemblyScreen.clear();
-            ScantkHaplotypeReuse.clear();
+            ScantkAssemblyScreen.clear(ctx(ae));
+            ScantkHaplotypeReuse.clear(ctx(ae));
         }
         s.asmNs = System.nanoTime() - t0;
         s.rec = rec.isEmpty() ? null : rec.get(rec.size() - 1);
@@ -2462,7 +2468,7 @@ public final class ScantkCombine extends GATKTool {
         s.scoreReads += rs.size();
         s.scoreSamples++;
         if (s.rec != null) {
-            ScantkHaplotypeReuse.replay(s.rec);
+            ScantkHaplotypeReuse.replay(ctx(e), s.rec);
         } else {
             s.fallback = true;
             sharedFallbacks++;
@@ -2476,7 +2482,7 @@ public final class ScantkCombine extends GATKTool {
                 }
             }
         } finally {
-            ScantkHaplotypeReuse.clear();
+            ScantkHaplotypeReuse.clear(ctx(e));
         }
         s.scoreNs += System.nanoTime() - t0;
         tCall += System.nanoTime() - t0;
@@ -2519,7 +2525,7 @@ public final class ScantkCombine extends GATKTool {
         }
         try {
             while (it.hasNext()) {
-                indelRegion(w, it.next(), h, cells, cursors, r -> call(e, all, r));
+                indelRegion(w, it.next(), h, cells, cursors, e, r -> call(e, all, r));
             }
         } finally {
             cursors.values().forEach(GvcfCursor::close);
@@ -2528,8 +2534,9 @@ public final class ScantkCombine extends GATKTool {
 
     /** One indel-stage region: screens, the joint call (caller), the calls kept, diagnostics. */
     private void indelRegion(final Work w, final AssemblyRegion region, final SAMFileHeader h, final List<Cell> cells,
-                             final Map<String, GvcfCursor> cursors,
+                             final Map<String, GvcfCursor> cursors, final HaplotypeCallerEngine engine,
                              final java.util.function.Function<AssemblyRegion, List<VariantContext>> caller) {
+        final org.broadinstitute.hellbender.tools.walkers.haplotypecaller.ScantkEngineContext ec = ctx(engine);
         Set<String> screenKeep = null;
         if (!noScreen) {
             final Set<String> keep = new HashSet<>();
@@ -2539,13 +2546,13 @@ public final class ScantkCombine extends GATKTool {
                     keep.addAll(alwaysSamples);
                 }
             }
-            ScantkAssemblyScreen.set(r -> keep.contains(ReadUtils.getSampleName(r, h)));
+            ScantkAssemblyScreen.set(ec, r -> keep.contains(ReadUtils.getSampleName(r, h)));
             screenKeep = keep;
         }
         final java.util.function.Predicate<GATKRead> scoreDrop = indelScoreDrop.isEmpty() ? null
                 : scoreDropPredicate(w, region, screenKeep, h);
         if (patchMode()) {
-            ScantkHaplotypeReuse.record(w.pooled);
+            ScantkHaplotypeReuse.record(ec, w.pooled);
         }
         final Map<String, Cell> screened = new HashMap<>();
         if (screenRefGq > 0 && !patchMode()) {
@@ -2557,19 +2564,19 @@ public final class ScantkCombine extends GATKTool {
             }
             screenedCellRegions += screened.size();
             if (!screened.isEmpty()) {
-                ScantkAssemblyScreen.setGenotypingDrop(scoreDrop == null
+                ScantkAssemblyScreen.setGenotypingDrop(ec, scoreDrop == null
                         ? r -> screened.containsKey(ReadUtils.getSampleName(r, h))
                         : r -> screened.containsKey(ReadUtils.getSampleName(r, h)) || scoreDrop.test(r));
             } else if (scoreDrop != null) {
-                ScantkAssemblyScreen.setGenotypingDrop(scoreDrop);
+                ScantkAssemblyScreen.setGenotypingDrop(ec, scoreDrop);
             }
         } else if (scoreDrop != null) {
-            ScantkAssemblyScreen.setGenotypingDrop(scoreDrop);
+            ScantkAssemblyScreen.setGenotypingDrop(ec, scoreDrop);
         }
         final List<ScantkHaplotypeReuse.Region> seen = new ArrayList<>();
         final List<Object[]> snap = new ArrayList<>();
         if (!patchMode()) {
-            ScantkHaplotypeReuse.observe(seen, diag != null);
+            ScantkHaplotypeReuse.observe(ec, seen, diag != null);
         }
         if (diag != null && !patchMode()) {
             for (final GATKRead r : region.getReads()) {
@@ -2611,8 +2618,8 @@ public final class ScantkCombine extends GATKTool {
                 }
             }
         } finally {
-            ScantkAssemblyScreen.clear();
-            ScantkHaplotypeReuse.clear();
+            ScantkAssemblyScreen.clear(ec);
+            ScantkHaplotypeReuse.clear(ec);
         }
         if (diag != null) {
             final long ns = System.nanoTime() - t0;
@@ -3162,8 +3169,8 @@ public final class ScantkCombine extends GATKTool {
             logger.info(String.format("scantk combine: cell-regions screened out of joint genotyping %d of %d",
                     screenedCellRegions, cellRegions));
         }
-        logger.info("scantk combine: indel stage held at most " + ActivitySidecar.RegionIterator.maxWindow
-                + " reads in its window, " + ActivitySidecar.RegionIterator.maxRegionReads + " in one region");
+        logger.info("scantk combine: indel stage held at most " + ActivitySidecar.RegionIterator.maxWindow.get()
+                + " reads in its window, " + ActivitySidecar.RegionIterator.maxRegionReads.get() + " in one region");
         logger.info("scantk combine: BAM sequence dictionaries: " + sharedDicts.values().stream().mapToInt(List::size).sum()
                 + " distinct, " + dictsShared + " header copies shared");
         if (!indelScoreDrop.isEmpty()) {

@@ -118,10 +118,10 @@ build/test-classes/.built: build/scantk-hc.jar $(TEST_SRC)
 	$(JAVAC) --release 17 -Xlint:-options -cp "build/scantk-hc.jar:$(GATK_JAR)" -d build/test-classes $(TEST_SRC)
 	touch $@
 
-$(NATIVE_LIB): java/hc/native/pairhmm.c java/hc/native/sw.c
+$(NATIVE_LIB): java/hc/native/pairhmm.c java/hc/native/sw.c java/hc/native/fpu.c
 	@test -f "$(JAVA_HOME)/include/jni.h" || { echo "jni.h not found under JAVA_HOME=$(JAVA_HOME)" >&2; exit 2; }
 	mkdir -p build
-	$(CC) $(NATIVE_CFLAGS) -fwrapv -I"$(JAVA_HOME)/include" -I"$(JAVA_HOME)/include/$(JNI_OS)" $(SHARED) -o $@ java/hc/native/pairhmm.c java/hc/native/sw.c
+	$(CC) $(NATIVE_CFLAGS) -fwrapv -I"$(JAVA_HOME)/include" -I"$(JAVA_HOME)/include/$(JNI_OS)" $(SHARED) -o $@ java/hc/native/pairhmm.c java/hc/native/sw.c java/hc/native/fpu.c
 
 .PHONY: all test e2e clean
 # Unit tests, then the CREV checks (tests/crev/run.sh; needs samtools).
@@ -137,6 +137,7 @@ e2e: build/scantk-hc.jar $(NATIVE_LIB) build/scantk-tools
 	tests/hc/per_contig_random.sh
 	tests/hc/hc_sites.sh
 	tests/hc/pack_read_span.sh
+	tests/hc/units.sh
 
 clean:
 	rm -rf build

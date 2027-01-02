@@ -4,7 +4,8 @@
  * --panel-sample, ScantkPanel makes the run samples alone decide each call; unchanged when unset):
  * each annotated call passes through ScantkLowMq, which adds the lower-MAPQ FORMAT fields when
  * scantk has set lower-MAPQ reads for the region; and the read likelihoods go to ScantkIReads,
- * which records I reads when scantk has turned it on. With neither set it is unchanged.
+ * which records I reads when scantk has turned it on; and the haplotypes go to the engine's
+ * ScantkEngineContext (SCANTK_HC_NHAP) when one is attached. With none set it is unchanged.
  * (Guava's @VisibleForTesting annotations are removed: Guava is not on the GATK jar's API.)
  */
 package org.broadinstitute.hellbender.tools.walkers.haplotypecaller;
@@ -49,6 +50,9 @@ import java.util.stream.Collectors;
  * HaplotypeCaller's genotyping strategy implementation.
  */
 public class HaplotypeCallerGenotypingEngine extends GenotypingEngine<StandardCallerArgumentCollection> {
+
+    /** SCANTK: this engine's scantk state (ScantkEngineContext.attach); null outside scantk hc. */
+    ScantkEngineContext scantk = null;
 
     private static final Logger logger = LogManager.getLogger(HaplotypeCallerGenotypingEngine.class);
     private static final OneShotLogger DRAGENConaminationWarning = new OneShotLogger(logger);
@@ -154,10 +158,14 @@ public class HaplotypeCallerGenotypingEngine extends GenotypingEngine<StandardCa
         // that carry events among the haplotypes
         EventMap.buildEventMapsForHaplotypes(haplotypes, ref, refLoc, hcArgs.assemblerArgs.debugAssembly, maxMnpDistance);
         final SortedSet<Integer> eventStarts = EventMap.getEventStartPositions(haplotypes);
+        // SCANTK: the region's haplotypes, for SCANTK_HC_NHAP (per engine; ScantkEngineContext)
+        if (scantk != null) {
+            scantk.haplotypes(readLikelihoods.alleles());
+        }
         // SCANTK: I reads (ScantkIReads; records only when scantk turned it on for this region)
-        ScantkIReads.record(readLikelihoods);
+        ScantkIReads.record(scantk, readLikelihoods);
         // SCANTK: --count-pairs-once (ScantkPairs): the realigned reads the reference model will use
-        ScantkLowMq.genotyping(readLikelihoods, activeRegionWindow);
+        ScantkLowMq.genotyping(scantk, readLikelihoods, activeRegionWindow);
 
         // Walk along each position in the key set and create each event to be outputted
         final Set<Haplotype> calledHaplotypes = new HashSet<>();
@@ -281,9 +289,9 @@ public class HaplotypeCallerGenotypingEngine extends GenotypingEngine<StandardCa
                 VariantContext annotatedCall = makeAnnotatedCall(ref, refLoc, tracker, header, mergedVC,
                         mergedAllelesListSizeBeforePossibleTrimming, readAlleleLikelihoods, call, annotationEngine, preFilteringAlleleLikelihoods);
                 // SCANTK: --count-pairs-once (ScantkPairs; unchanged when off)
-                annotatedCall = ScantkPairs.annotateCall(annotatedCall, call, readAlleleLikelihoods);
+                annotatedCall = ScantkPairs.annotateCall(scantk, annotatedCall, call, readAlleleLikelihoods);
                 // SCANTK: lower-MAPQ reads scored against the same haplotypes (AD_MMQn/DP_MMQn)
-                annotatedCall = ScantkLowMq.annotateCall(annotatedCall, call, alleleMapper, variantCallingRelevantOverlap,
+                annotatedCall = ScantkLowMq.annotateCall(scantk, annotatedCall, call, alleleMapper, variantCallingRelevantOverlap,
                         readQualifiesForGenotypingPredicate, emitReferenceConfidence, haplotypes, refLoc, activeRegionWindow);
 
                 if (suspiciousLocations.contains(loc)){

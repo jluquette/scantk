@@ -165,7 +165,9 @@ final class ActivitySidecar {
         private GATKRead peeked;
         long positions, samplePositions;
         /** largest read window and region (reads) held, for memory diagnostics */
-        static long maxWindow, maxRegionReads;
+        /** Largest seen, for the log (thread-safe). */
+        static final java.util.concurrent.atomic.LongAccumulator maxWindow = new java.util.concurrent.atomic.LongAccumulator(Math::max, 0),
+                maxRegionReads = new java.util.concurrent.atomic.LongAccumulator(Math::max, 0);
 
         RegionIterator(final Iterator<GATKRead> reads, final List<SimpleInterval> intervals, final SAMFileHeader header,
                        final AssemblyRegionArgumentCollection args, final HaplotypeCallerEngine engine,
@@ -273,8 +275,8 @@ final class ActivitySidecar {
                     keep.add(r);
                 }
             }
-            maxWindow = Math.max(maxWindow, window.size());
-            maxRegionReads = Math.max(maxRegionReads, region.getReads().size());
+            maxWindow.accumulate(window.size());
+            maxRegionReads.accumulate(region.getReads().size());
             window.clear();
             window.addAll(keep);
         }
