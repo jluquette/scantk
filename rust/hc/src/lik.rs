@@ -2,7 +2,7 @@
 //! GATK 4.7.0.0's PairHMMLikelihoodCalculationEngine.computeReadLikelihoods(LikelihoodMatrix) computes them
 //! for one sample: modifyReadQualities (the PCR indel error model over each read's tandem repeats, then
 //! capMinimumReadQualities), StandardPairHMMInputScoreImputator's constant gap continuation penalty, and
-//! VectorLoglessPairHMM's GKL kernels (c/gkl_pairhmm, called the way IntelPairHmm.cc calls them).
+//! VectorLoglessPairHMM's GKL kernels (third_party/gkl, through c/gkl_pairhmm's entry points, called the way IntelPairHmm.cc calls them).
 //! Normalization and the poorly-modeled-read filter stay in Java for now.
 
 use std::cell::RefCell;
