@@ -162,3 +162,10 @@ are not ported: they stay runnable through Java combine until Java is removed.
   Stage 5: 58 / 111 s (Java: 40 s wall with 4 PairHMM threads on region 1). Memory is higher than it needs
   to be: the indel stage keeps every pooled read of a work interval (no store compaction yet; step 5).
   make test and make e2e pass.
+- 2027-01-02: step 5a: combine runs stages 1-6 from Rust's own state (no SCANTK_COMBINE_FROM, no Java files):
+  stage 6 takes kept/dropped and the indel intervals from the works (Java leaves them unchanged after stage 3),
+  GATK's generator at its initial seed; the header as ScantkCombine writes it (SCANTK_NHAP/HAPCAP, ##source);
+  indel_intervals.tsv and locus_metrics.tsv are written. combine_cmp: all three files SAME on both regions
+  (metrics without their timing columns). The one header difference: Java's ##scantkCommandLine lists every
+  GATK argument and a date; Rust gives its own command line. CPU 184 / 264 s, peak 3.1 / 3.5 GB
+  (Java 359 / 489 s). Next: in collate, in process, threaded; store compaction.

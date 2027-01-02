@@ -591,7 +591,46 @@ pub fn stage6_from(c: &crate::combine::Combine, dir: &str, over: Option<&[BTreeM
         ivs.push((f[0].to_string(), f[1].parse().map_err(|_| "bad interval")?, f[2].parse().map_err(|_| "bad interval")?));
     }
     let r: Vec<String> = rd("random.tsv")?.trim().split('\t').map(String::from).collect();
-    let mut rng = JRandom { seed: r[0].parse().map_err(|_| "bad seed")?, next_g: if r[1] == "true" { Some(f64::from_bits(r[2].parse::<i64>().map_err(|_| "bad gaussian")? as u64)) } else { None } };
+    let rng = JRandom { seed: r[0].parse().map_err(|_| "bad seed")?, next_g: if r[1] == "true" { Some(f64::from_bits(r[2].parse::<i64>().map_err(|_| "bad gaussian")? as u64)) } else { None } };
+    let java_over: Vec<BTreeMap<i64, String>>;
+    let over = match over {
+        Some(o) => o,
+        None => {
+            let mut v = Vec::new();
+            for cell in &c.cells {
+                let t = rd(&format!("override.{}.vcf", cell.sample))?;
+                v.push(t.lines().filter(|l| !l.starts_with('#')).enumerate().map(|(i, l)| (i as i64, l.to_string())).collect());
+            }
+            java_over = v; &java_over
+        }
+    };
+    let indel_lines: Vec<String> = match indel {
+        Some(v) => v.to_vec(),
+        None => rd("indelcalls.vcf")?.lines().filter(|l| !l.starts_with('#')).map(String::from).collect(),
+    };
+    stage6_core(c, &kept, &dropped, &ivs, rng, over, &indel_lines)
+}
+
+/// Stage 6 from Rust's own stage 1-3 bookkeeping (union, dropped alleles, indel intervals; Java leaves them
+/// unchanged through stages 4-5), GATK's generator at its initial seed, and stage 4-5's overrides and calls.
+pub fn stage6(c: &crate::combine::Combine, over: &[BTreeMap<i64, String>], indel: &[String]) -> R<(String, Counts)> {
+    use std::collections::BTreeSet;
+    let (mut kept, mut dropped): (BTreeSet<(String, i64)>, BTreeSet<(String, i64)>) = (BTreeSet::new(), BTreeSet::new());
+    let mut ivs: Vec<(String, i64, i64)> = Vec::new();
+    for w in &c.works {
+        for (p, al) in &w.union {
+            let dr = w.dropped.get(p);
+            if al.iter().any(|a| dr.map_or(true, |d| !d.contains(a))) { kept.insert((w.contig.clone(), *p)); }
+        }
+        for (p, al) in &w.dropped { if !al.is_empty() { dropped.insert((w.contig.clone(), *p)); } }
+        for x in &w.indel_intervals { ivs.push((w.contig.clone(), x.0, x.1)); }
+    }
+    stage6_core(c, &kept, &dropped, &ivs, JRandom::new(47382911), over, indel)
+}
+
+fn stage6_core(c: &crate::combine::Combine, kept: &std::collections::BTreeSet<(String, i64)>,
+               dropped: &std::collections::BTreeSet<(String, i64)>, ivs: &[(String, i64, i64)], mut rng: JRandom,
+               over: &[BTreeMap<i64, String>], indel_lines: &[String]) -> R<(String, Counts)> {
     let mut defs = Defs::default();
     let mut hlines = Vec::new();
     for cell in &c.cells { let h = text_lines(&cell.gvcf, true)?; defs.add(&h); if hlines.is_empty() { hlines = h; } }
@@ -600,10 +639,6 @@ pub fn stage6_from(c: &crate::combine::Combine, dir: &str, over: Option<&[BTreeM
                           emit_all_confident: false, keep_all: false, max_alt: 6, contig: 0 };
     let mut counts = Counts { genotyped: 0, dropped_skipped: 0, low_mismatch: 0 };
     let mut body: Vec<(i64, String)> = Vec::new();
-    let indel_lines: Vec<String> = match indel {
-        Some(v) => v.to_vec(),
-        None => rd("indelcalls.vcf")?.lines().filter(|l| !l.starts_with('#')).map(String::from).collect(),
-    };
     let mut contigs: Vec<String> = Vec::new();
     for w in &c.works {
         if !contigs.contains(&w.contig) { contigs.push(w.contig.clone()); }
@@ -613,12 +648,7 @@ pub fn stage6_from(c: &crate::combine::Combine, dir: &str, over: Option<&[BTreeM
         for (ci, cell) in c.cells.iter().enumerate() {
             let recs = GvcfStream::open(&cell.gvcf, &w.contig, w.start, w.end)?;
             let mut patch = BTreeMap::new();
-            let java;
-            let lines: Vec<&str> = match over {
-                Some(o) => o[ci].values().map(|x| x.as_str()).collect(),
-                None => { java = rd(&format!("override.{}.vcf", cell.sample))?; java.lines().filter(|l| !l.starts_with('#')).collect() }
-            };
-            for l in lines {
+            for l in over[ci].values() {
                 let g = GRec::parse(l)?;
                 if l.split('\t').next() == Some(w.contig.as_str()) { patch.insert(g.start, Rc::new(g)); }
             }
@@ -629,7 +659,7 @@ pub fn stage6_from(c: &crate::combine::Combine, dir: &str, over: Option<&[BTreeM
         let dropped_only = |p: i64| { let k = (w.contig.clone(), p); dropped.contains(&k) && !kept.contains(&k) };
         let mut out = genotype(&w.contig, (w.start, w.end), &mut cells, &inside, &dropped_only, &defs, &a, &mut rng, db.as_mut(),
                                c.o.low_mmq.is_some(), &mut counts)?;
-        for l in &indel_lines {
+        for l in indel_lines {
             let f: Vec<&str> = l.splitn(3, '\t').collect();
             let p: i64 = f[1].parse().map_err(|_| "bad indel call POS")?;
             if f[0] == w.contig && p >= w.start && p <= w.end { out.push((p, l.clone())); }
@@ -637,8 +667,97 @@ pub fn stage6_from(c: &crate::combine::Combine, dir: &str, over: Option<&[BTreeM
         out.sort_by_key(|x| x.0);
         body.extend(out);
     }
+    if let Some(f) = &c.o.indel_intervals_output {
+        let t: String = ivs.iter().map(|x| format!("{}\t{}\t{}\n", x.0, x.1, x.2)).collect();
+        std::fs::write(f, t).map_err(|e| format!("{}: {}", f, e))?;
+    }
     let samples: Vec<String> = c.cells.iter().map(|x| x.sample.clone()).collect();
-    let mut text = crate::ggvcf::out_header(&hlines.iter().filter(|l| l.starts_with("##")).cloned().collect::<Vec<_>>(), &samples.join("\t"), "scantk-hc-rs combine");
+    let mut hl: Vec<String> = hlines.iter().filter(|l| l.starts_with("##")).cloned().collect();
+    // the indel stage's INFO keys (ScantkCombine.NHAP, HAPCAP)
+    hl.push("##INFO=<ID=SCANTK_NHAP,Number=1,Type=Integer,Description=\"scantk combine: non-reference haplotypes assembled in the joint-reassembly region of this call\">".into());
+    hl.push("##INFO=<ID=SCANTK_HAPCAP,Number=0,Type=Flag,Description=\"scantk combine: the joint-reassembly region of this call reached --max-haplotypes\">".into());
+    let mut text = crate::ggvcf::out_header_as(&hl, &samples.join("\t"), "ScantkCombine", &c.o.cmdline);
     for (_, l) in body { text.push_str(&l); text.push('\n'); }
     Ok((text, counts))
+}
+
+/// ScantkCombine.adOf: a one-sample record's [ref AD, the union allele's AD, DP (-1 if none)]; None without AD.
+fn ad_of(line: Option<&String>, lr: &str, a: &str) -> Option<[i32; 3]> {
+    let f: Vec<&str> = line?.split('\t').collect();
+    if f.len() < 10 { return None; }
+    let keys: Vec<&str> = f[8].split(':').collect();
+    let vals: Vec<&str> = f[9].split(':').collect();
+    let get = |k: &str| keys.iter().position(|x| *x == k).and_then(|i| vals.get(i)).copied().filter(|v| !v.is_empty() && *v != ".");
+    let ad: Vec<i32> = get("AD")?.split(',').map(|x| x.parse::<i32>().unwrap_or(0)).collect();
+    let vr = f[3];
+    let mut alt = 0;
+    for (i, x) in f[4].split(',').enumerate() {
+        let i = i + 1;
+        if i >= ad.len() { break; }
+        let xn = if lr.len() >= vr.len() { Some(format!("{}{}", x, &lr[vr.len()..])) } else { None };
+        if xn.as_deref() == Some(a) || (lr.len() < vr.len() && format!("{}{}", a, &vr[lr.len()..]) == x) { alt = ad[i]; }
+    }
+    let dp = get("DP").and_then(|x| x.parse::<i32>().ok()).unwrap_or(-1);
+    Some([ad[0], alt, dp])
+}
+
+/// --locus-metrics (ScantkCombine.writeMetrics): one row per union allele, after stage 4.
+pub fn write_metrics(c: &crate::combine::Combine, shared: &[Vec<crate::combine4::Shared>], per: &[Vec<(usize, usize, u64)>],
+                     over: &[BTreeMap<i64, String>]) -> R<()> {
+    let Some(path) = &c.o.locus_metrics else { return Ok(()) };
+    let mut out = String::from("contig\tpos\tref\talt\ttype\tstatus\tgvcf_cells\tmax_gvcf_ad\talt_read_cells\tmax_cell_alt_reads\t\
+        sum_cell_alt_reads\tbulk\tbulk_gvcf\tbulk_alt_reads\tbulk_depth\tlacking_cells\tbulk_lacking\tregion\tregion_start\tregion_end\t\
+        region_loci\tasm_samples\tasm_finders\tasm_reads\tregion_reads\tasm_haplotypes\tasm_cap\tasm_ms\tscored_samples\tscored_reads\t\
+        score_ms\tbulk_ref_after\tbulk_alt_after\tbulk_dp_after\tmax_lacking_cell_alt_after\n");
+    let always: Vec<bool> = c.cells.iter().map(|x| c.o.always.contains(&x.sample)).collect();
+    for (wi, w) in c.works.iter().enumerate() {
+        let mut at: HashMap<i64, usize> = HashMap::new();
+        for (i, s) in shared[wi].iter().enumerate() { for &p in &s.loci { at.insert(p, i); } }
+        for s in &w.stats {
+            let p = s.pos;
+            let (mut lacking, mut max_after, mut bulk_lacking) = (0, -1, false);
+            for (ci, cell) in c.cells.iter().enumerate() {
+                let lacks = cell.lack.contains(&p) && !cell.holds(p, &s.rref, &s.alt) && (always[ci] || cell.support(p, &s.rref, &s.alt) > 0);
+                if !lacks { continue; }
+                if always[ci] { bulk_lacking |= s.bulk.map_or(false, |b| b.0 == ci); } else {
+                    lacking += 1;
+                    if let Some(ad) = ad_of(over[ci].get(&p), &s.rref, &s.alt) { max_after = max_after.max(ad[1]); }
+                }
+            }
+            let r = at.get(&p).map(|&i| (&shared[wi][i], per[wi][i]));
+            let inside = w.indel_intervals.iter().any(|&(a, b)| a <= p && p <= b);
+            let status = s.status.unwrap_or(if inside { "indel_interval" } else if lacking == 0 && !bulk_lacking { "not_lacked" }
+                                            else if r.is_some() { "rescored" } else { "lacked_not_rescored" });
+            let na = ".".to_string();
+            let mut row: Vec<String> = vec![w.contig.clone(), p.to_string(), s.rref.clone(), s.alt.clone(),
+                (if s.rref.len() == s.alt.len() { "snv" } else { "indel" }).into(), status.into(),
+                s.gvcf_cells.to_string(), s.max_gvcf_ad.to_string(), s.alt_cells.to_string(), s.max_alt.to_string(), s.sum_alt.to_string()];
+            match s.bulk {
+                None => row.extend([na.clone(), na.clone(), na.clone(), na.clone()]),
+                Some((b, h, alt, dp)) => row.extend([c.cells[b].sample.clone(), (h as i32).to_string(), alt.to_string(), dp.to_string()]),
+            }
+            row.push(lacking.to_string());
+            row.push((bulk_lacking as i32).to_string());
+            match r {
+                None => row.extend(std::iter::repeat(na.clone()).take(14)),
+                Some((x, sc)) => {
+                    let nh: i64 = x.rec.as_ref().map_or(-1, |h| h.haps.len() as i64);
+                    row.extend([x.id.to_string(), x.span.0.to_string(), x.span.1.to_string(), x.loci.len().to_string(),
+                                x.participants.len().to_string(), x.finders.len().to_string(), x.asm_reads.to_string(), x.all_reads.to_string(),
+                                if nh < 0 { na.clone() } else { nh.to_string() },
+                                if nh < 0 { na.clone() } else { ((nh + 1 >= c.o.max_haplotypes as i64) as i32).to_string() },
+                                format!("{:.1}", x.asm_ns as f64 / 1e6), sc.0.to_string(), sc.1.to_string(), format!("{:.1}", sc.2 as f64 / 1e6)]);
+                }
+            }
+            let b = s.bulk.and_then(|b| ad_of(over[b.0].get(&p), &s.rref, &s.alt));
+            match b {
+                None => row.extend([na.clone(), na.clone(), na.clone()]),
+                Some(b) => row.extend([b[0].to_string(), b[1].to_string(), if b[2] < 0 { na.clone() } else { b[2].to_string() }]),
+            }
+            row.push(if max_after < 0 { na.clone() } else { max_after.to_string() });
+            out.push_str(&row.join("\t"));
+            out.push('\n');
+        }
+    }
+    std::fs::write(path, out).map_err(|e| format!("{}: {}", path, e))
 }

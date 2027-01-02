@@ -388,7 +388,10 @@ const TOOL_LINES: &[&str] = &[
 
 /// The output header: the GVCF's lines less GVCFBlock, with GenotypeGVCFs' definitions (they replace the
 /// GVCF's of the same ID) and this command line; sorted as htsjdk writes them (contigs in input order).
-pub(crate) fn out_header(input: &[String], sample: &str, cmdline: &str) -> String {
+pub(crate) fn out_header(input: &[String], sample: &str, cmdline: &str) -> String { out_header_as(input, sample, "GenotypeGVCFs", cmdline) }
+
+/// out_header as tool `id` writes it (##source and the command line's ID).
+pub(crate) fn out_header_as(input: &[String], sample: &str, id: &str, cmdline: &str) -> String {
     let id_of = |l: &str| -> Option<String> {
         let (k, rest) = l.trim_start_matches("##").split_once("=<")?;
         let id = rest.split(',').next()?.strip_prefix("ID=")?;
@@ -402,8 +405,11 @@ pub(crate) fn out_header(input: &[String], sample: &str, cmdline: &str) -> Strin
         if lines.iter().any(|x| x == l) { continue; }
         lines.push(l.clone());
     }
-    for l in TOOL_LINES { if !lines.iter().any(|x| x == l) { lines.push(l.to_string()); } }
-    lines.push(format!("##scantkCommandLine=<ID=GenotypeGVCFs,CommandLine=\"{}\",Version=\"{}\">", cmdline.replace('"', "\\\""), env!("CARGO_PKG_VERSION")));
+    for l in TOOL_LINES {
+        let l = if l.starts_with("##source=") { format!("##source={}", id) } else { l.to_string() };
+        if !lines.iter().any(|x| *x == l) { lines.push(l); }
+    }
+    lines.push(format!("##scantkCommandLine=<ID={},CommandLine=\"{}\",Version=\"{}\">", id, cmdline.replace('"', "\\\""), env!("CARGO_PKG_VERSION")));
     // htsjdk: VCFHeaderLine order is the text's, contig lines by their input order
     let (mut contigs, mut other): (Vec<(usize, String)>, Vec<String>) = (Vec::new(), Vec::new());
     for (i, l) in lines.into_iter().enumerate() { if l.starts_with("##contig=") { contigs.push((i, l)); } else { other.push(l); } }

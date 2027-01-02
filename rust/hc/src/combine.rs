@@ -57,6 +57,8 @@ pub struct Opts {
     pub intervals: Vec<(String, i64, i64)>,
     pub reference: String,
     pub output: String,
+    /// the command line, for the output header
+    pub cmdline: String,
 }
 
 fn parse_interval(s: &str) -> R<(String, i64, i64)> {
@@ -70,7 +72,8 @@ pub fn parse(a: &[String]) -> R<Opts> {
     let mut o = Opts { gvcfs: vec![], reads: vec![], mmq: 20, low_mmq: None, max_haplotypes: 32, rescore_finders: 0,
                        min_cell_alt_reads: 0, always: vec![], panel: vec![], extra_alleles: None, locus_metrics: None,
                        indel_intervals_output: None, hc_args: "--dont-use-soft-clipped-bases --min-base-quality-score 10".into(),
-                       dbsnp: None, intervals: vec![], reference: String::new(), output: String::new() };
+                       dbsnp: None, intervals: vec![], reference: String::new(), output: String::new(),
+                       cmdline: std::iter::once("scantk-hc-rs combine".to_string()).chain(a.iter().map(|x| if x.contains(' ') { format!("'{}'", x) } else { x.clone() })).collect::<Vec<_>>().join(" ") };
     let mut rescore_assembly = String::from("none");
     let mut i = 0;
     while i < a.len() {
@@ -182,6 +185,23 @@ pub struct Work {
     pub dropped: BTreeMap<i64, BTreeSet<String>>,
     pub indel_intervals: Vec<(i64, i64)>,
     pub screen: Vec<BTreeSet<String>>,
+    /// --locus-metrics: one row per union allele, in filter order
+    pub stats: Vec<Stat>,
+}
+
+/// --locus-metrics: what stages 1-3 saw and did at one union allele (ScantkCombine.Stat).
+pub struct Stat {
+    pub pos: i64,
+    pub rref: String,
+    pub alt: String,
+    pub status: Option<&'static str>,
+    pub gvcf_cells: i32,
+    pub max_gvcf_ad: i32,
+    pub alt_cells: i32,
+    pub max_alt: i32,
+    pub sum_alt: i32,
+    /// the first always-sample: (cell, its GVCF calls the allele, its pileup alt reads, its pileup depth)
+    pub bulk: Option<(usize, bool, i32, i32)>,
 }
 
 pub(crate) fn real_alt(a: &str) -> bool { !a.starts_with('<') && a != "*" && !a.contains('[') && !a.contains(']') && a != "." }
@@ -320,7 +340,7 @@ impl Combine {
         // in sample-name order, as CombineGVCFs merges its inputs
         cells.sort_by(|a, b| a.sample.cmp(&b.sample));
         let works = o.intervals.iter().map(|(c, s, e)| Work { contig: c.clone(), start: *s, end: *e, refs: BTreeMap::new(),
-            union: BTreeMap::new(), dropped: BTreeMap::new(), indel_intervals: vec![], screen: vec![] }).collect();
+            union: BTreeMap::new(), dropped: BTreeMap::new(), indel_intervals: vec![], screen: vec![], stats: vec![] }).collect();
         Ok(Combine { o, cells, works, extra: None, extra_added: 0, locus_dropped: 0, carriers_added: 0 })
     }
 
@@ -497,6 +517,7 @@ impl Combine {
             let alleles: Vec<String> = self.works[wi].union[&p].iter().cloned().collect();
             let mut keep = BTreeSet::new();
             for a in alleles {
+                let st = if self.o.locus_metrics.is_some() { let x = self.stat(p, &lr, &a); self.works[wi].stats.push(x); Some(self.works[wi].stats.len() - 1) } else { None };
                 if self.o.min_cell_alt_reads > 0 {
                     let (mut bulk_holds, mut most) = (false, 0);
                     for c in &self.cells {
@@ -506,6 +527,7 @@ impl Combine {
                     if !bulk_holds && most < self.o.min_cell_alt_reads {
                         self.locus_dropped += 1;
                         self.works[wi].dropped.entry(p).or_default().insert(a);
+                        if let Some(i) = st { self.works[wi].stats[i].status = Some("dropped_cell_alt_reads"); }
                         continue;
                     }
                 }
@@ -515,12 +537,35 @@ impl Combine {
                 for c in &self.cells {
                     if c.holds(p, &lr, &a) { pl0 += c.cands[&p].pl0 as i64; } else if c.support(p, &lr, &a) > 0 { other_support = true; }
                 }
-                if (pl0 as f64) < MIN_FINDER_PL && !other_support { continue; }
+                if (pl0 as f64) < MIN_FINDER_PL && !other_support {
+                    if let Some(i) = st { self.works[wi].stats[i].status = Some("dropped_finder_filter"); }
+                    continue;
+                }
                 keep.insert(a);
             }
             if keep.is_empty() { self.works[wi].union.remove(&p); } else { self.works[wi].union.insert(p, keep); }
         }
         self.lack_and_intervals(wi);
+    }
+
+    /// --locus-metrics: the activity counts of union allele a at p, before any filter.
+    fn stat(&self, p: i64, lr: &str, a: &str) -> Stat {
+        let mut s = Stat { pos: p, rref: lr.to_string(), alt: a.to_string(), status: None, gvcf_cells: 0, max_gvcf_ad: 0,
+                           alt_cells: 0, max_alt: 0, sum_alt: 0, bulk: None };
+        for (ci, c) in self.cells.iter().enumerate() {
+            let sup = c.support(p, lr, a);
+            let h = c.holds(p, lr, a);
+            if self.always(&c.sample) {
+                if s.bulk.is_none() {
+                    let dp: i32 = c.pile.get(&p).map_or(0, |m| m.iter().filter(|(k, _)| !k.starts_with('+') && !k.starts_with('-')).map(|(_, v)| *v).sum());
+                    s.bulk = Some((ci, h, sup, dp));
+                }
+                continue;
+            }
+            if h { s.gvcf_cells += 1; s.max_gvcf_ad = s.max_gvcf_ad.max(c.ad_for(p, lr, a)); }
+            if sup > 0 { s.alt_cells += 1; s.max_alt = s.max_alt.max(sup); s.sum_alt += sup; }
+        }
+        s
     }
 
     fn lack_and_intervals(&mut self, wi: usize) {
@@ -699,9 +744,24 @@ pub fn combine_mode(a: &[String]) -> ! {
                   dir, n.genotyped, n.dropped_skipped, n.low_mismatch);
         std::process::exit(0)
     }
-    eprintln!("scantk-hc-rs combine: stages 1-3 done; union alleles {} (dropped by --min-cell-alt-reads {}), {} indel intervals, \
-               carriers added {}; stages 4-6 are not ported yet",
-              c.works.iter().map(|w| w.union.values().map(|x| x.len()).sum::<usize>()).sum::<usize>(), c.locus_dropped,
-              c.works.iter().map(|w| w.indel_intervals.len()).sum::<usize>(), c.carriers_added);
+    // stages 4-6 from Rust's own state
+    let t0 = std::time::Instant::now();
+    let e = crate::combine4::Engine::new(&c).unwrap_or_else(|e| die(e));
+    let (shared, st) = crate::combine4::assemble_all(&c, &e).unwrap_or_else(|e| die(e));
+    let (over, sst) = crate::combine4::score_all(&c, &shared).unwrap_or_else(|e| die(e));
+    crate::combine6::write_metrics(&c, &shared, &sst.per, &over).unwrap_or_else(|e| die(e));
+    drop(shared);
+    eprintln!("scantk-hc-rs combine: stage 4: {} regions, {} shared; {} scorings, {} overrides; {:.1} s",
+              st.regions, st.shared, sst.scorings, sst.overrides, t0.elapsed().as_secs_f64());
+    let t2 = std::time::Instant::now();
+    let mut rng = crate::ggvcf::JRandom::new(47382911);
+    let indel: Vec<String> = crate::combine5::indel_calls(&c, &e, &mut rng).unwrap_or_else(|e| die(e)).into_iter().flatten().collect();
+    drop(e);
+    eprintln!("scantk-hc-rs combine: stage 5: {} indel calls; {:.1} s", indel.len(), t2.elapsed().as_secs_f64());
+    let t3 = std::time::Instant::now();
+    let (text, n) = crate::combine6::stage6(&c, &over, &indel).unwrap_or_else(|e| die(e));
+    std::fs::write(&c.o.output, text).unwrap_or_else(|e| die(format!("{}: {}", c.o.output, e)));
+    eprintln!("scantk-hc-rs combine: stage 6: {} positions genotyped, {} skipped (alleles all dropped), low-pass allele mismatches {}; {:.1} s",
+              n.genotyped, n.dropped_skipped, n.low_mismatch, t3.elapsed().as_secs_f64());
     std::process::exit(0)
 }

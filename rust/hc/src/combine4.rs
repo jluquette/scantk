@@ -32,6 +32,9 @@ pub struct Shared {
     pub rec: Option<Recorded>,
     pub asm_reads: usize,
     pub all_reads: usize,
+    /// --locus-metrics: the finders among the participants, assembly time
+    pub finders: BTreeSet<usize>,
+    pub asm_ns: u64,
 }
 
 /// ScantkHaplotypeReuse.Region: the non-reference haplotypes of one assembly.
@@ -360,7 +363,8 @@ fn assemble_shared(c: &Combine, e: &Engine, w: &crate::combine::Work, lackers: &
     let here: Vec<(i64, &BTreeSet<usize>)> = lackers.range(reg.s..=reg.e).map(|(p, s)| (*p, s)).collect();
     if here.is_empty() { return Ok(None); }
     let mut s = Shared { id, span: (reg.s, reg.e), padded: (reg.ps, reg.pe), loci: Vec::new(), participants: BTreeSet::new(),
-                         scored: BTreeSet::new(), rec: None, asm_reads: 0, all_reads: reads.len() };
+                         scored: BTreeSet::new(), rec: None, asm_reads: 0, all_reads: reads.len(),
+                         finders: BTreeSet::new(), asm_ns: 0 };
     for (ci, cell) in c.cells.iter().enumerate() {
         if c.o.always.contains(&cell.sample) { s.participants.insert(ci); }
     }
@@ -375,12 +379,13 @@ fn assemble_shared(c: &Combine, e: &Engine, w: &crate::combine::Work, lackers: &
             let mut holders: Vec<usize> = (0..c.cells.len())
                 .filter(|&ci| !c.o.always.contains(&c.cells[ci].sample) && c.cells[ci].holds(p, lr, al)).collect();
             holders.sort_by_key(|&ci| (-c.cells[ci].ad_for(p, lr, al), -c.cells[ci].cands[&p].pl0));
-            for ci in holders.into_iter().take(c.o.rescore_finders as usize) { s.participants.insert(ci); }
+            for ci in holders.into_iter().take(c.o.rescore_finders as usize) { s.participants.insert(ci); s.finders.insert(ci); }
         }
     }
     s.asm_reads = reads.iter().filter(|r| s.participants.contains(&r.cell)).count();
     // callRegion: no reads, no assembly
     if reads.is_empty() { return Ok(Some(s)); }
+    let t_asm = std::time::Instant::now();
     let (ps, pe) = (reg.ps, reg.pe);
     let wr: Vec<crate::refconf::WRead> = reads.iter().enumerate().map(|(j, r)| {
         let mut x = crate::refconf::WRead::from_rec(&Rec::at(&r.rec).0);
@@ -405,6 +410,7 @@ fn assemble_shared(c: &Combine, e: &Engine, w: &crate::combine::Work, lackers: &
     let mut tr = crate::asm::Trace::default();
     let haps = crate::asm::assemble(&ar, &refhap, &e.asm, &mut tr)?;
     s.rec = Some(Recorded { ref_loc: (f0, f1), start_wrt_ref: ps - f0, haps: haps.into_iter().filter(|h| !h.is_ref).collect() });
+    s.asm_ns = t_asm.elapsed().as_nanos() as u64;
     Ok(Some(s))
 }
 
@@ -542,12 +548,15 @@ impl CellReads {
 
 /// Stage 4c totals.
 #[derive(Default)]
-pub struct ScoreStats { pub scorings: usize, pub overrides: usize }
+pub struct ScoreStats { pub scorings: usize, pub overrides: usize,
+                        /// --locus-metrics: per work, per shared region: samples scored, their reads, scoring ns
+                        pub per: Vec<Vec<(usize, usize, u64)>> }
 
 /// Stage 4c: each lacking cell scored against its regions' recorded haplotypes (scoreShared); the records at
 /// its lacked positions become its overrides: per cell, position -> the record's VCF line.
 pub fn score_all(c: &Combine, all: &[Vec<Shared>]) -> R<(Vec<BTreeMap<i64, String>>, ScoreStats)> {
     let mut st = ScoreStats::default();
+    st.per = all.iter().map(|x| vec![(0, 0, 0); x.len()]).collect();
     let mut over: Vec<BTreeMap<i64, String>> = vec![BTreeMap::new(); c.cells.len()];
     let min_bq = match hc_arg(&c.o.hc_args, "--min-base-quality-score") { Some(v) => v.parse().map_err(|_| "--hc-args: --min-base-quality-score")?, None => 10 };
     crate::geno::set_nhap(false);
@@ -567,7 +576,7 @@ pub fn score_all(c: &Combine, all: &[Vec<Shared>]) -> R<(Vec<BTreeMap<i64, Strin
         // each cell's engine keeps its own upstream-deletion state, from empty
         let mut upstream: (i32, Vec<(i64, i64)>) = (-1, Vec::new());
         let r = (|| -> R<()> {
-            for (w, shared) in c.works.iter().zip(all) {
+            for (wi, (w, shared)) in c.works.iter().zip(all).enumerate() {
                 let mine: Vec<&Shared> = shared.iter().filter(|x| x.scored.contains(&ci)).collect();
                 let Some(first) = mine.first() else { continue };
                 // the given alleles: the union
@@ -585,10 +594,13 @@ pub fn score_all(c: &Combine, all: &[Vec<Shared>]) -> R<(Vec<BTreeMap<i64, Strin
                 for sh in mine {
                     let (hi_r, lo_r) = cr.overlapping(sh.padded.0, sh.padded.1)?;
                     crate::geno::upstream_restore(upstream.clone());
+                    let t_sc = std::time::Instant::now();
                     let text = crate::source::score_region(s, &w.contig, sh.span, sh.padded, &hi_r, &lo_r, sh.rec.as_ref().map(|x| x.haps.as_slice()));
                     upstream = crate::geno::upstream_save();
                     let text = text?;
                     st.scorings += 1;
+                    let pr = &mut st.per[wi][sh.id];
+                    pr.0 += 1; pr.1 += hi_r.len(); pr.2 += t_sc.elapsed().as_nanos() as u64;
                     for line in text.lines() {
                         let p: i64 = line.split('\t').nth(1).and_then(|x| x.parse().ok()).ok_or("a record without POS")?;
                         if sh.loci.contains(&p) && cell.lack.contains(&p) && !over[ci].contains_key(&p) {
