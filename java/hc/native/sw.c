@@ -50,6 +50,7 @@ static int force_scalar = -1;          /* -1: read SCANTK_SW_SCALAR once */
 
 static _Thread_local sw_buf B;
 
+#if SW_NEON  /* only the NEON path uses it; unused elsewhere (an error under -Werror with GCC) */
 static int grow8(int8_t **p, size_t *cap, size_t need) {
     if (*cap >= need) return 1;
     size_t c = *cap ? *cap : 1024;
@@ -59,6 +60,7 @@ static int grow8(int8_t **p, size_t *cap, size_t need) {
     *p = q; *cap = c;
     return 1;
 }
+#endif
 
 static int grow(int32_t **p, size_t *cap, size_t need) {
     if (*cap >= need) return 1;

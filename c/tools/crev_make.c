@@ -23,7 +23,7 @@
  *   reads.cram        the kept reads, CRAM 3.1 against the given reference
  *   reads.cram.crai   its index
  */
-#define _POSIX_C_SOURCE 200809L
+#define _XOPEN_SOURCE 700   /* POSIX 2008 plus XSI: realpath() (glibc hides it under _POSIX_C_SOURCE alone) */
 #include <ctype.h>
 #include <errno.h>
 #include <getopt.h>
