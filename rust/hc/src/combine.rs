@@ -225,6 +225,41 @@ pub(crate) fn tbx_lines(path: &str, contig: &str, beg: i64, end: i64) -> R<Vec<S
     Ok(text.lines().map(String::from).collect())
 }
 
+/// Each line of a tabix-indexed file starting in contig:beg-end (1-based, inclusive; the first window also
+/// gives the lines overlapping beg), fetched 100 kb at a time so the region's text is never held whole.
+pub(crate) fn tbx_each(path: &str, contig: &str, beg: i64, end: i64, each: &mut dyn FnMut(&str) -> R<()>) -> R<()> {
+    let p = cstr(path)?;
+    let h = unsafe { sk_tbx_open(p.as_ptr()) };
+    if h.is_null() { return Err(format!("{}: cannot open it with its tabix index", path)); }
+    let c = cstr(contig)?;
+    let r = (|| -> R<()> {
+        let mut at = beg;
+        while at <= end {
+            let e = (at + 100_000 - 1).min(end);
+            let (mut out, mut len) = (std::ptr::null(), 0usize);
+            let n = unsafe { sk_tbx_fetch(h, c.as_ptr(), at - 1, e, &mut out, &mut len) };
+            if n < 0 { return Err(format!("{}: cannot read {}:{}-{}", path, contig, at, e)); }
+            if n > 0 && len > 0 {
+                let b = unsafe { std::slice::from_raw_parts(out, len) };
+                let lossy;
+                let text = match std::str::from_utf8(b) { Ok(t) => t, Err(_) => { lossy = String::from_utf8_lossy(b).into_owned(); lossy.as_str() } };
+                for l in text.lines() {
+                    if at > beg {
+                        // later windows: only the lines starting in them (the others came with an earlier window)
+                        let pos: i64 = l.split('\t').nth(1).and_then(|x| x.parse().ok()).unwrap_or(i64::MAX);
+                        if pos < at { continue; }
+                    }
+                    each(l)?;
+                }
+            }
+            at = e + 1;
+        }
+        Ok(())
+    })();
+    unsafe { sk_tbx_close(h) };
+    r
+}
+
 /// The sample a one-sample GVCF holds.
 fn gvcf_sample(path: &str) -> R<String> {
     // the header, read through htslib (bgzipped)
@@ -368,13 +403,17 @@ impl Combine {
     fn candidates(&mut self, wi: usize) -> R<()> {
         let (contig, s, e) = { let w = &self.works[wi]; (w.contig.clone(), w.start, w.end) };
         for ci in 0..self.cells.len() {
-            let lines = tbx_lines(&self.cells[ci].gvcf, &contig, s, e)?;
-            for l in &lines {
+            let gvcf = self.cells[ci].gvcf.clone();
+            let (cells, works) = (&mut self.cells, &mut self.works);
+            tbx_each(&gvcf, &contig, s, e, &mut |l: &str| -> R<()> {
+                // most lines are reference blocks: look at ALT before splitting the rest
+                let Some(alt) = l.splitn(6, '\t').nth(4) else { return Ok(()) };
+                if !alt.split(',').any(real_alt) { return Ok(()); }
                 let f: Vec<&str> = l.split('\t').collect();
-                if f.len() < 10 { continue; }
-                let pos: i64 = f[1].parse().map_err(|_| format!("{}: bad POS {}", self.cells[ci].gvcf, f[1]))?;
+                if f.len() < 10 { return Ok(()); }
+                let pos: i64 = f[1].parse().map_err(|_| format!("{}: bad POS {}", gvcf, f[1]))?;
                 let all_alts: Vec<&str> = f[4].split(',').collect();
-                if !all_alts.iter().any(|a| real_alt(a)) || pos < s { continue; }
+                if !all_alts.iter().any(|a| real_alt(a)) || pos < s { return Ok(()); }
                 let fmt: Vec<&str> = f[8].split(':').collect();
                 let g: Vec<&str> = f[9].split(':').collect();
                 let get = |k: &str| fmt.iter().position(|x| *x == k).and_then(|i| g.get(i).copied()).unwrap_or(".");
@@ -385,11 +424,12 @@ impl Combine {
                     if real_alt(a) { ads.push(gad.as_ref().and_then(|v| v.get(i + 1).copied()).unwrap_or(0)); }
                 }
                 let alts: Vec<String> = all_alts.iter().filter(|a| real_alt(a)).map(|a| a.to_string()).collect();
-                self.cells[ci].cands.insert(pos, Cand { rref: f[3].to_string(), alts, pl0: pl.as_ref().and_then(|v| v.first().copied()).unwrap_or(0), ads });
-                let w = &mut self.works[wi];
+                cells[ci].cands.insert(pos, Cand { rref: f[3].to_string(), alts, pl0: pl.as_ref().and_then(|v| v.first().copied()).unwrap_or(0), ads });
+                let w = &mut works[wi];
                 let longer = w.refs.get(&pos).map_or(true, |x| f[3].len() > x.len());
                 if longer { w.refs.insert(pos, f[3].to_string()); }
-            }
+                Ok(())
+            })?;
         }
         let ex = self.extra_in(s, e)?;
         {
@@ -620,12 +660,18 @@ impl Combine {
     /// Stages 1-3 over every work interval.
     pub fn stages123(&mut self) -> R<()> {
         let mut reads: Vec<Reads> = self.cells.iter().map(|c| Reads::open(&c.reads, &self.o.reference)).collect::<R<_>>()?;
+        let mut t = [0f64; 3];
         for wi in 0..self.works.len() {
+            let t0 = std::time::Instant::now();
             self.candidates(wi)?;
+            let t1 = std::time::Instant::now();
             self.pileup(wi, &mut reads)?;
+            let t2 = std::time::Instant::now();
             self.load_windows();
             self.filter(wi);
+            t[0] += (t1 - t0).as_secs_f64(); t[1] += (t2 - t1).as_secs_f64(); t[2] += t2.elapsed().as_secs_f64();
         }
+        eprintln!("scantk-hc-rs combine: stages 1-3: candidates {:.1} s, pileup {:.1} s, filter {:.1} s", t[0], t[1], t[2]);
         Ok(())
     }
 

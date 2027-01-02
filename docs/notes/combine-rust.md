@@ -183,3 +183,7 @@ are not ported: they stay runnable through Java combine until Java is removed.
 - 2027-01-02: step 5d: stage 6 parses GVCF records lazily (combine6::Lite: start, END, real ALT; the full
   parse only for records active at a genotyped position). Stage 6 53 -> 14.5 s; output SAME; combine CPU
   152 / 236 s (Java 359 / 489), peak 2.5 / 2.8 GB.
+- 2027-01-02: step 5e: stage 1 reads each GVCF in 100 kb tabix windows (combine::tbx_each; the region's
+  text is never held whole) and splits only lines with a real ALT. Candidates 18.5 -> 9.3 s; output SAME;
+  combine CPU 139 / 218 s (Java 359 / 489). Stage times now (part 1): stages 1-3 18 s, stage 4 20 s,
+  stage 5 59 s (likelihoods 41 s), stage 6 15 s.
