@@ -2924,3 +2924,6 @@ region assembly (AssemblyRegionIterator's read cache) is a separate later step.
   scantk-ireads (main) launcher. Joe: "make scantk preset look up scantk at call time". The hook now runs
   `command scantk`; the init line falls back to the scantk on PATH. tests/preset covers both.
 - Joe: defaults are expected, only preset overrides are printed; the `[scantk hc] defaults added` line is removed (--trace still shows the full command). `[scantk trace]` is bright magenta (dim was unreadable on black).
+- Joe: "the forced.vcf.gz file seems like something that could be computed at pack time" (it is: bulk/CHROM.forced.vcf.gz);
+  the per-cell temp file was only an extracted copy + bcftools concat (2-4 CPU s). The Rust hc now reads the
+  members in place, --alleles repeatable with the union in Rust (docs/notes/rust-hc.md, "--bulk forced sites read in place").

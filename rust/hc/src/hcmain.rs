@@ -225,7 +225,7 @@ fn die(m: &str) -> ! { eprintln!("scantk-hc-rs hc: {}", m); std::process::exit(1
 
 const USAGE: &str = "scantk-hc-rs hc -R REF.fa -I READS [-L CHROM[:START-END]|FILE ...] -O OUT.g.vcf.gz --dont-use-soft-clipped-bases \
   --emit-ref-confidence BP_RESOLUTION [--min-base-quality-score N] [--minimum-mapping-quality N] [--call-mmq N] \
-  [--count-pairs-once] [--low-mmq-scoring-min N] [--max-reads-per-alignment-start N] [--disable-sequence-dictionary-validation] [--mmq-output MMQ:OUT.g.vcf.gz ...] [--dbsnp VCF] [--alleles VCF] [-@ THREADS] [--unit-size N] \
+  [--count-pairs-once] [--low-mmq-scoring-min N] [--max-reads-per-alignment-start N] [--disable-sequence-dictionary-validation] [--mmq-output MMQ:OUT.g.vcf.gz ...] [--dbsnp VCF] [--alleles VCF ...] [-@ THREADS] [--unit-size N] \
   [--i-reads-output OUT.bam] [--unit-random-cuts SEED] [--per-contig-random-state true] [--settings RECORDED]";
 
 /// The header as ScantkHC writes it (meta lines in htsjdk's order), for one sample.
@@ -374,7 +374,7 @@ pub fn hc_mode(a: &[String]) -> ! {
             "-L" | "--intervals" => ivals.push(v),
             "-O" | "--output" => outp = Some(v),
             "--dbsnp" | "-D" => dbsnp = Some(v),
-            "--alleles" => alleles = Some(v),
+            "--alleles" => alleles = Some(match alleles { Some(a) => format!("{}\n{}", a, v), None => v }),   // repeatable: the union
             "--i-reads-output" => iout = Some(v),
             "--mmq-output" => mmq_outs.push(v),
             x => die(&format!("unknown option {}\n{}", x, USAGE)),

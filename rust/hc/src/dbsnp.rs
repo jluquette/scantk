@@ -184,34 +184,55 @@ mod tests {
 /// by splitVariantContextToEvents(vc, trimLeft = false, ...), as Events (upper case, minimal), kept when they
 /// start inside the region's span; in file order.
 pub struct Forced {
-    h: *mut c_void,
+    hs: Vec<*mut c_void>,   // one per --alleles file (several: e.g. one per bulk and chromosome)
     contig: String,
     win: (i64, i64),   // cached: records overlapping [win.0, win.1)
     recs: Vec<(i64, i64, bool, Vec<u8>, Vec<Vec<u8>>)>,   // start, end, filtered, REF, ALTs
 }
 
 impl Forced {
-    pub fn open(path: &str) -> Result<Forced, String> {
-        let c = CString::new(path).map_err(|e| e.to_string())?;
-        let h = unsafe { sk_tbx_open(c.as_ptr()) };
-        if h.is_null() { return Err(format!("cannot open {} with its tabix index", path)); }
-        Ok(Forced { h, contig: String::new(), win: (0, 0), recs: Vec::new() })
+    /// paths: one or more --alleles VCFs, joined by '\n' (a file, or a CREV member crev:BULK.crev!/bulk/CHROM.forced.vcf.gz
+    /// read in place with its stored index). Several are read as their union: records sorted by position, at one
+    /// position the files' records in the order the files were given (each file's in its own order), and a record
+    /// with the same POS, REF and ALT list as one already kept dropped.
+    pub fn open(paths: &str) -> Result<Forced, String> {
+        let mut f = Forced { hs: Vec::new(), contig: String::new(), win: (0, 0), recs: Vec::new() };
+        for path in paths.split('\n').filter(|p| !p.is_empty()) {
+            let c = CString::new(path).map_err(|e| e.to_string())?;
+            let h = unsafe { sk_tbx_open(c.as_ptr()) };
+            if h.is_null() { return Err(format!("cannot open {} with its tabix index", path)); }
+            f.hs.push(h);
+        }
+        Ok(f)
     }
 
     fn fill(&mut self, contig: &str, from: i64, to: i64) -> Result<(), String> {
         let c = CString::new(contig).map_err(|e| e.to_string())?;
-        let (mut p, mut n) = (std::ptr::null(), 0usize);
-        let r = unsafe { sk_tbx_fetch(self.h, c.as_ptr(), from - 1, to - 1, &mut p, &mut n) };
-        if r < 0 { return Err(format!("--alleles: reading {}:{} failed", contig, from)); }
-        let text = if n == 0 { &[][..] } else { unsafe { std::slice::from_raw_parts(p, n) } };
         self.recs.clear();
-        for line in text.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
-            let f: Vec<&[u8]> = line.splitn(8, |&b| b == b'\t').collect();
-            if f.len() < 7 { return Err("--alleles: a line with fewer than 7 columns".into()); }
-            let pos: i64 = std::str::from_utf8(f[1]).ok().and_then(|x| x.parse().ok()).ok_or("--alleles: bad POS")?;
-            let alts: Vec<Vec<u8>> = if f[4] == b"." { Vec::new() } else { f[4].split(|&b| b == b',').map(|a| a.to_vec()).collect() };
-            let filtered = f[6] != b"." && f[6] != b"PASS";
-            self.recs.push((pos, pos + f[3].len() as i64 - 1, filtered, f[3].to_vec(), alts));
+        for &h in &self.hs {
+            let (mut p, mut n) = (std::ptr::null(), 0usize);
+            let r = unsafe { sk_tbx_fetch(h, c.as_ptr(), from - 1, to - 1, &mut p, &mut n) };
+            if r < 0 { return Err(format!("--alleles: reading {}:{} failed", contig, from)); }
+            let text = if n == 0 { &[][..] } else { unsafe { std::slice::from_raw_parts(p, n) } };
+            for line in text.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
+                let f: Vec<&[u8]> = line.splitn(8, |&b| b == b'\t').collect();
+                if f.len() < 7 { return Err("--alleles: a line with fewer than 7 columns".into()); }
+                let pos: i64 = std::str::from_utf8(f[1]).ok().and_then(|x| x.parse().ok()).ok_or("--alleles: bad POS")?;
+                let alts: Vec<Vec<u8>> = if f[4] == b"." { Vec::new() } else { f[4].split(|&b| b == b',').map(|a| a.to_vec()).collect() };
+                let filtered = f[6] != b"." && f[6] != b"PASS";
+                self.recs.push((pos, pos + f[3].len() as i64 - 1, filtered, f[3].to_vec(), alts));
+            }
+        }
+        if self.hs.len() > 1 {
+            // the union: by position (stable: file order, then each file's order), exact duplicates dropped
+            self.recs.sort_by_key(|r| r.0);
+            let mut keep: Vec<(i64, i64, bool, Vec<u8>, Vec<Vec<u8>>)> = Vec::with_capacity(self.recs.len());
+            let mut at = 0;   // keep[at..]: the records kept at the current position
+            for r in self.recs.drain(..) {
+                if keep.last().map_or(true, |k| k.0 != r.0) { at = keep.len(); }
+                if !keep[at..].iter().any(|k| k.3 == r.3 && k.4 == r.4) { keep.push(r); }
+            }
+            self.recs = keep;
         }
         self.contig = contig.to_string();
         self.win = (from, to);
@@ -250,5 +271,5 @@ impl Forced {
 }
 
 impl Drop for Forced {
-    fn drop(&mut self) { unsafe { sk_tbx_close(self.h) }; }
+    fn drop(&mut self) { for &h in &self.hs { unsafe { sk_tbx_close(h) }; } }
 }

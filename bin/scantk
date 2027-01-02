@@ -142,7 +142,7 @@ run_java() {  # run_java <main class> <tool> args...
     if [ "$tool" = ScantkHC ] && [ "${SCANTK_RUST_HC:-}" = 1 ] && [ ! -x "$ROOT/build/scantk-hc-rs" ]; then
         die "SCANTK_RUST_HC=1: build/scantk-hc-rs not built (make build/scantk-hc-rs)"
     fi
-    if [ "$tool" = ScantkHC ] && [ "${SCANTK_RUST_HC:-}" != 0 ] && [ "${SCANTK_RUST_READS:-}" != 1 ] && [ -x "$ROOT/build/scantk-hc-rs" ]; then
+    if [ "$tool" = ScantkHC ] && rust_hc; then
         # -Dscantk.* properties select Java-hc test modes (e.g. -Dscantk.downsampling=random): never ignore them
         case " $user_opts " in *" -Dscantk."*) die "--java-options $user_opts: -Dscantk.* options are for the Java hc (set SCANTK_RUST_HC=0)" ;; esac
         shift
@@ -186,7 +186,7 @@ iv_bounds() {  # iv_bounds CHROM[:START[-END]]: "START END" (END 0: to the chrom
 # sites into this sample's calling: the union of every bulk's bulk/CHROM.forced.vcf.gz (written by
 # scantk pack --is-bulk) for the chromosomes named by -L goes to HaplotypeCaller's --alleles, so each site is
 # active and its alleles are assembled and scored even where this sample's own reads would not
-# trigger it. Needs -L, bcftools and tabix.
+# trigger it. Needs -L. The Rust hc reads the members in place; the Java hc (extracted, merged) needs bcftools and tabix.
 #
 # Defaults (SCAN2's settings; each is added only when the command line does not set that option,
 # by its long or short name; --arguments_file contents are not checked):
@@ -198,6 +198,8 @@ iv_bounds() {  # iv_bounds CHROM[:START[-END]]: "START END" (END 0: to the chrom
 #                                          --mmq-output is given, and only with ERC BP_RESOLUTION or NONE
 # (So a GATK-style run that sets --minimum-mapping-quality itself gets no --call-mmq.)
 # The defaults are not printed (--trace shows the full command).
+# rust_hc: true when scantk hc runs the Rust hc (see run_java)
+rust_hc() { [ "${SCANTK_RUST_HC:-}" != 0 ] && [ "${SCANTK_RUST_READS:-}" != 1 ] && [ -x "$ROOT/build/scantk-hc-rs" ]; }
 hc_main() {
     local bulks=() args=() ivals=() a
     local has_sc= has_mmq= has_mbq= has_erc= has_call= has_mo= erc=BP_RESOLUTION
@@ -234,30 +236,26 @@ hc_main() {
     fi
     for a in ${args[@]+"${args[@]}"}; do [ "$a" != --alleles ] || die "--bulk and --alleles cannot be combined"; done
     [ ${#ivals[@]} -gt 0 ] || die "--bulk needs -L (the chromosomes whose bulk sites are forced)"
-    for t in bcftools tabix; do command -v $t > /dev/null || die "--bulk needs $t on PATH"; done
     local chroms=() L c
     for L in "${ivals[@]}"; do
         [ ! -f "$L" ] || die "--bulk needs -L CHROM or CHROM:START-END, not an interval file ($L)"
         c=$(printf '%s\n' "$L" | sed -E 's/:[0-9,]+(-[0-9,]+)?$//')
         case " ${chroms[*]-} " in *" $c "*) ;; *) chroms+=("$c") ;; esac
     done
-    # The members are extracted (the CREV is a zip): bcftools builds may not load the crev: plugin.
-    local W; W=$(mktemp -d "${TMPDIR:-/tmp}/scantk-hc.XXXXXX")
-    trace "(--bulk: the bulks' forced sites go to HaplotypeCaller's --alleles; work directory $W, removed at the end)"
-    local parts=() b i=0
+    # Each bulk, each chromosome: its member bulk/CHROM.forced.vcf.gz (and .tbi) must exist, and the bulk must cover -L.
+    local b members
     for b in "${bulks[@]}"; do
-        [ -f "$b" ] || { rm -rf "$W"; die "bulk CREV $b not found"; }
+        [ -f "$b" ] || die "bulk CREV $b not found"
+        members=$(unzip -Z1 "$b" 2> /dev/null) || die "$b: not a CREV (zip) file"
         for c in "${chroms[@]}"; do
-            i=$((i + 1))
-            trace "$(q unzip -p "$b" "bulk/$c.forced.vcf.gz") > $(q "$W/$i.vcf.gz")"
-            if ! { unzip -p "$b" "bulk/$c.forced.vcf.gz" > "$W/$i.vcf.gz" 2> /dev/null && [ -s "$W/$i.vcf.gz" ]; }; then
-                local old; old=$(unzip -Z1 "$b" 2> /dev/null | grep "^bulk/${c}_[0-9].*\.forced\.vcf\.gz$" | head -1 || true)
-                rm -rf "$W"
+            if ! grep -qxF "bulk/$c.forced.vcf.gz" <<< "$members" || ! grep -qxF "bulk/$c.forced.vcf.gz.tbi" <<< "$members"; then
+                local old; old=$(grep "^bulk/${c}_[0-9].*\.forced\.vcf\.gz$" <<< "$members" | head -1 || true)
                 [ -z "$old" ] || die "$b has $old: an older scantk bulk named a part of chromosome $c that way. Pack the bulk again with scantk pack --is-bulk."
-                die "$b has no bulk/$c.forced.vcf.gz: pack the bulk with scantk pack --is-bulk (with a GVCF for $c)"
+                die "$b has no bulk/$c.forced.vcf.gz (with its .tbi): pack the bulk with scantk pack --is-bulk (with a GVCF for $c)"
             fi
             # the part of the chromosome the bulk covers (bulk/CHROM.interval.txt; absent: the whole chromosome)
-            local biv; biv=$(unzip -p "$b" "bulk/$c.interval.txt" 2> /dev/null | head -1 || true)
+            local biv=
+            ! grep -qxF "bulk/$c.interval.txt" <<< "$members" || biv=$(unzip -p "$b" "bulk/$c.interval.txt" 2> /dev/null | head -1 || true)
             if [ -n "$biv" ]; then
                 local bs be L2 cs ce
                 read -r bs be < <(iv_bounds "$biv")
@@ -265,11 +263,33 @@ hc_main() {
                     [ "$(printf '%s\n' "$L2" | sed -E 's/:[0-9,]+(-[0-9,]+)?$//')" = "$c" ] || continue
                     read -r cs ce < <(iv_bounds "$L2")
                     if [ "$cs" -lt "$bs" ] || { [ "$be" -ne 0 ] && { [ "$ce" -eq 0 ] || [ "$ce" -gt "$be" ]; }; }; then
-                        rm -rf "$W"
                         die "the bulk $b covers only $biv (its GVCF from scantk hc -L $biv), and -L $L2 reaches outside it. Give -L inside $biv, or pack the bulk with a GVCF for all of chromosome $c."
                     fi
                 done
             fi
+        done
+    done
+    # The Rust hc reads the members in place (crev:BULK!/bulk/CHROM.forced.vcf.gz with its stored index), one
+    # --alleles per bulk and chromosome, and takes their union itself.
+    if rust_hc; then
+        local ab
+        for b in "${bulks[@]}"; do
+            ab=$(cd "$(dirname "$b")" && pwd)/$(basename "$b")
+            for c in "${chroms[@]}"; do args+=(--alleles "crev:$ab!/bulk/$c.forced.vcf.gz"); done
+        done
+        run_java io.github.jluquette.scantk.hc.ScantkMain ScantkHC ${args[@]+"${args[@]}"}
+    fi
+    # The Java hc takes one --alleles file: the members are extracted and merged (bcftools builds may not load
+    # the crev: plugin).
+    for t in bcftools tabix; do command -v $t > /dev/null || die "--bulk with the Java hc needs $t on PATH"; done
+    local W; W=$(mktemp -d "${TMPDIR:-/tmp}/scantk-hc.XXXXXX")
+    trace "(--bulk: the bulks' forced sites go to HaplotypeCaller's --alleles; work directory $W, removed at the end)"
+    local parts=() i=0
+    for b in "${bulks[@]}"; do
+        for c in "${chroms[@]}"; do
+            i=$((i + 1))
+            trace "$(q unzip -p "$b" "bulk/$c.forced.vcf.gz") > $(q "$W/$i.vcf.gz")"
+            unzip -p "$b" "bulk/$c.forced.vcf.gz" > "$W/$i.vcf.gz" || { rm -rf "$W"; die "could not read bulk/$c.forced.vcf.gz from $b"; }
             trace "$(q tabix -p vcf "$W/$i.vcf.gz")"
             tabix -p vcf "$W/$i.vcf.gz"; parts+=("$W/$i.vcf.gz")
         done

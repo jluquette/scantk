@@ -185,7 +185,15 @@ void *sk_tbx_open(const char *path) {
     sk_tbx *t = calloc(1, sizeof(sk_tbx));
     if (!t) return NULL;
     t->fp = hts_open(path, "r");
-    t->tbx = t->fp ? tbx_index_load3(path, NULL, HTS_IDX_SAVE_REMOTE) : NULL;
+    if (t->fp && strncmp(path, "crev:", 5) == 0) {
+        /* a CREV member (crev:FILE!/MEMBER): its index is the member MEMBER.tbi, read in place (htslib would
+         * otherwise treat the path as remote and look for a local copy of the index) */
+        kstring_t ix = {0, 0, NULL};
+        t->tbx = ksprintf(&ix, "%s.tbi", path) >= 0 ? tbx_index_load3(path, ix.s, 0) : NULL;
+        free(ix.s);
+    } else {
+        t->tbx = t->fp ? tbx_index_load3(path, NULL, HTS_IDX_SAVE_REMOTE) : NULL;
+    }
     if (!t->tbx) {
         if (t->fp) hts_close(t->fp);
         free(t);

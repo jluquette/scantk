@@ -1077,3 +1077,19 @@ Against the lean JVM hc at 8 threads (613.3 CPU s): 79%. 32 threads cost 11% mor
   for some graph (counted once per region).
 - Workers keep their slot in a thread-local (no shared lock per region). PTA 10 Mb at -@4: records and I
   reads identical to the JVM's; CPU 131.3 s (130.0 before).
+
+## --bulk forced sites read in place (2027-01-02)
+
+`scantk hc --bulk B.crev` with the Rust hc passes one `--alleles crev:/abs/B.crev!/bulk/CHROM.forced.vcf.gz` per
+bulk and -L chromosome; no temp directory, unzip, tabix or bcftools. The members are stored (not deflated) in the
+zip, so htslib reads them through the crev: plugin; sk_tbx_open loads the stored `.tbi` member by name (without
+HTS_IDX_SAVE_REMOTE, which looked for a local copy). `--alleles` is repeatable in scantk-hc-rs: the union of the
+files, sorted by position; at one position the files' records in the order given (each file's in its own
+order); a record with the same POS, REF and ALT list as one already kept is dropped. (bcftools concat -a -D, the
+old path, orders and keeps duplicates in a way that depends on the file order and htslib's synced reader; not
+mimicked.) A single file is read as is. The launcher still checks each member and its .tbi exist and that the
+bulk's interval.txt covers -L. The Java hc keeps the extract + concat path (one --alleles file).
+
+Check (runs/rusthc/wt/inplace.sh, 10 Mb, -@ 4): 4643_neuron1-3 (+4643_liver) and 1465_neuron12 (+1465_heart)
+GVCFs identical to the temp-file path; 4643_neuron1 with both bulks identical to the concat -a -D file as one
+--alleles (and different from one bulk). The per-cell extract/index/concat cost was 2-4 CPU s (bcftools concat).
