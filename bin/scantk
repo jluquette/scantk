@@ -57,7 +57,7 @@ note() {
     local tag=$1; shift
     if [ -t 2 ] && [ -z "${NO_COLOR:-}" ]; then
         local c='36'   # cyan: presets and defaults
-        case $tag in "scantk trace") c='2;35' ;; esac   # dim magenta: trace
+        case $tag in "scantk trace") c='95' ;; esac   # bright magenta: trace
         printf '\033[%sm[%s]\033[0m %s\n' "$c" "$tag" "$*" >&2
     else
         printf '[%s] %s\n' "$tag" "$*" >&2

@@ -19,7 +19,7 @@ SCANTK=$(dirname "$0")/../bin/scantk
 q() { local a o=; for a in "$@"; do [ "$a" = "$SCANTK" ] && a=scantk; if [[ $a =~ ^[A-Za-z0-9_./=:,+@%^-]+$ ]]; then o+=" $a"; else o+=" '${a//\'/\'\\\'\'}'"; fi; done; printf '%s' "${o# }"; }
 trace() {   # as bin/scantk's note: "[scantk trace] ...", in color on a terminal
     [ -n "${SCANTK_TRACE:-}" ] || return 0
-    if [ -t 2 ] && [ -z "${NO_COLOR:-}" ]; then printf '\033[2;35m[scantk trace]\033[0m %s\n' "$*" >&2
+    if [ -t 2 ] && [ -z "${NO_COLOR:-}" ]; then printf '\033[95m[scantk trace]\033[0m %s\n' "$*" >&2
     else printf '[scantk trace] %s\n' "$*" >&2; fi
 }
 
